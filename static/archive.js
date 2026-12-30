@@ -139,15 +139,25 @@ function archiveHighlight(value,keyword){
 async function archiveRecords(n,body){
  const [sources,tasks,cfg]=await Promise.all([api("/archive/sources"),api("/backfill"),api("/settings")]);if(!archiveHere(n,"records"))return;
  const initial={chat:"",sender:"",q:"",...archiveRange(archiveToday(cfg.timezone),"7"),range:"7",scope:"all",task:"",sort:"desc",offset:0};
- const saved=stateGet("archive-records",{});let filters={...initial,...saved};if(!saved.range&&saved.task)filters.range="custom";if(!ARCHIVE_RANGES.some(([x])=>x===filters.range))filters.range="7";if(filters.range!=="custom")Object.assign(filters,archiveRange(archiveToday(cfg.timezone),filters.range));if(!["all","live","history"].includes(filters.scope))filters.scope="all";if(!["asc","desc"].includes(filters.sort))filters.sort="desc";if(filters.chat&&!sources.some(x=>x.chat===filters.chat))filters.chat="";if(filters.task&&(!tasks.some(x=>x.id===filters.task)||filters.scope!=="history"))filters.task="";if(filters.task)filters.chat=tasks.find(x=>x.id===filters.task).chat;
- const taskOpts='<option value="">全部历史任务</option>'+tasks.map(t=>'<option value="'+esc(t.id)+'" '+(t.id===filters.task?"selected":"")+'>'+esc(t.title+" · "+t.start+" 至 "+t.end)+'</option>').join("");
- body.innerHTML=card("聊天记录",'<form id="record-search"><div class="record-toolbar"><div class="record-keyword">'+field("搜索消息","q",filters.q,"text","输入消息关键词、文件名或发送者")+'</div><label>记录类型<select name="scope"><option value="all">全部记录</option><option value="live">实时归档</option><option value="history">历史同步</option></select></label><label>来源<select name="chat">'+archiveOptions(sources,filters.chat,"全部来源")+'</select></label><label>日期范围<select name="range">'+archiveRangeOptions(filters.range)+'</select></label>'+field("开始日期","start",filters.start,"date")+field("结束日期","end",filters.end,"date")+'<div class="record-search-actions"><button class="primary">搜索</button><button id="record-reset" type="button">重置</button></div></div><div id="record-task-wrap" class="'+(filters.scope==="history"?"":"hidden")+'"><label>历史任务<select name="task">'+taskOpts+'</select></label></div><div class="toolbar"><span id="record-active-filters" class="hint"></span><span class="spacer"></span><button type="button" data-record-export="txt" disabled>导出 TXT</button><button type="button" data-record-export="json" disabled>导出 JSON</button><button type="button" data-record-export="html" disabled>导出 HTML</button></div></form><div id="record-result-summary" class="hint" aria-live="polite"></div><div class="table-wrap record-table"><table><thead><tr><th><button id="record-sort" class="table-head-btn" aria-label="切换时间排序">时间 <span id="record-sort-arrow"></span></button></th><th><button id="record-filter" class="table-head-btn" aria-label="筛选来源和发送者">来源 / 发送者 <span class="filter-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8L4 5Z"/></svg></span></button></th><th>记录类型</th><th>消息</th></tr></thead><tbody id="record-rows"></tbody></table></div><div class="toolbar"><button id="record-prev">上一页</button><span id="record-page"></span><button id="record-next">下一页</button></div>');
+ const saved=stateGet("archive-records",{});let filters={...initial,...saved};if(!saved.range&&saved.task)filters.range="custom";if(!ARCHIVE_RANGES.some(([x])=>x===filters.range))filters.range="7";if(filters.range!=="custom")Object.assign(filters,archiveRange(archiveToday(cfg.timezone),filters.range));if(!["all","live","history"].includes(filters.scope))filters.scope="all";if(!["asc","desc"].includes(filters.sort))filters.sort="desc";if(filters.chat&&!sources.some(x=>x.chat===filters.chat))filters.chat="";if(filters.task&&(!tasks.some(x=>x.id===filters.task&&(!filters.chat||x.chat===filters.chat))||filters.scope!=="history")){filters.task="";if(filters.scope==="history"){filters.range="all";filters.start="";filters.end=""}}if(filters.task)filters.chat=tasks.find(x=>x.id===filters.task).chat;
+ function matchingTasks(){return tasks.filter(t=>!filters.chat||t.chat===filters.chat)}
+ function taskOptions(){
+  const list=matchingTasks();
+  return '<option value="">'+(list.length?"全部历史任务":filters.chat?"该来源暂无历史任务":"暂无历史任务")+'</option>'+list.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.title+" · "+t.start+" 至 "+t.end+" · 创建 "+dt(t.created)+" · #"+t.id.slice(-6))+'</option>').join("");
+ }
+ body.innerHTML=card("聊天记录",'<form id="record-search"><div class="record-toolbar"><div class="record-keyword">'+field("搜索消息","q",filters.q,"text","输入消息关键词、文件名或发送者")+'</div><label>记录类型<select name="scope"><option value="all">全部记录</option><option value="live">实时归档</option><option value="history">历史同步</option></select></label><label>来源<select name="chat">'+archiveOptions(sources,filters.chat,"全部来源")+'</select></label><label>日期范围<select name="range">'+archiveRangeOptions(filters.range)+'</select></label>'+field("开始日期","start",filters.start,"date")+field("结束日期","end",filters.end,"date")+'<div class="record-search-actions"><button class="primary">搜索</button><button id="record-reset" type="button">重置</button></div></div><div id="record-task-wrap" class="'+(filters.scope==="history"?"":"hidden")+'"><label>历史任务<select name="task">'+taskOptions()+'</select></label></div><div class="toolbar"><span id="record-active-filters" class="hint"></span><span class="spacer"></span><button type="button" data-record-export="txt" disabled>导出 TXT</button><button type="button" data-record-export="json" disabled>导出 JSON</button><button type="button" data-record-export="html" disabled>导出 HTML</button></div></form><div id="record-result-summary" class="hint" aria-live="polite"></div><div class="table-wrap record-table"><table><thead><tr><th><button id="record-sort" class="table-head-btn" aria-label="切换时间排序">时间 <span id="record-sort-arrow"></span></button></th><th><button id="record-filter" class="table-head-btn" aria-label="筛选来源和发送者">来源 / 发送者 <span class="filter-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8L4 5Z"/></svg></span></button></th><th>记录类型</th><th>消息</th></tr></thead><tbody id="record-rows"></tbody></table></div><div class="toolbar"><button id="record-prev">上一页</button><span id="record-page"></span><button id="record-next">下一页</button></div>');
  const form=$("#record-search");
  let total=0,seq=0,searching=0,debounce=null,lastResult="";
  function syncForm(){
+  const matches=matchingTasks();
+  if(filters.task&&!matches.some(t=>t.id===filters.task)){filters.task="";if(filters.scope==="history")setRange("all")}
+  const task=form.elements.task;task.innerHTML=taskOptions();task.disabled=filters.scope!=="history"||!matches.length;
   for(const k of ["q","scope","chat","range","task","start","end"])form.elements[k].value=filters[k]||"";
   $("#record-task-wrap").classList.toggle("hidden",filters.scope!=="history");
-  const all=filters.range==="all";form.elements.start.disabled=all;form.elements.end.disabled=all;
+  const all=filters.range==="all";
+  for(const [key,label] of [["start","开始日期"],["end","结束日期"]]){
+    const el=form.elements[key];el.disabled=all;el.parentElement.firstChild.textContent=label+(all?"（不限）":"");
+  }
  }
  syncForm();
  function save(){stateSet("archive-records",filters)}
@@ -156,9 +166,9 @@ async function archiveRecords(n,body){
  function setRange(key){filters.range=key;const dates=archiveRange(archiveToday(cfg.timezone),key);if(dates)Object.assign(filters,dates);else if(!filters.start&&!filters.end)Object.assign(filters,archiveRange(archiveToday(cfg.timezone),"7"))}
  function run(){clearTimeout(debounce);debounce=null;filters.offset=0;syncForm();search().catch(e=>toast(e.message))}
  function selectTask(id){
-  filters.task=id;filters.sender="";const t=tasks.find(x=>x.id===id);
+  const t=matchingTasks().find(x=>x.id===id);filters.task=t?t.id:"";filters.sender="";
   if(t){filters.chat=t.chat;filters.range="custom";filters.start=t.start;filters.end=t.end}
-  else{filters.chat="";setRange("all")}
+  else{setRange("all")}
  }
  function filterText(){const source=sources.find(x=>x.chat===filters.chat);$("#record-active-filters").textContent=(source?"来源："+source.title:"全部来源")+(filters.sender?" · 发送者："+filters.sender:"");$("#record-filter").classList.toggle("filter-active",Boolean(filters.chat||filters.sender));$("#record-sort-arrow").textContent=filters.sort==="asc"?"↑ 旧→新":"↓ 新→旧"}
  async function search(silent=false){
@@ -179,7 +189,7 @@ async function archiveRecords(n,body){
  }
  bindForm("#record-search",async()=>{clearTimeout(debounce);debounce=null;fromForm();filters.offset=0;await search()});
  form.elements.q.oninput=()=>{filters.q=form.elements.q.value;filters.offset=0;save();seq++;exportEnabled(false);$("#record-result-summary").textContent="正在筛选…";clearTimeout(debounce);debounce=setTimeout(()=>{debounce=null;search().catch(e=>toast(e.message))},300)};
- form.elements.scope.onchange=()=>{const previous=filters.scope;filters.scope=form.elements.scope.value;filters.task="";filters.sender="";if(previous==="history")filters.chat="";setRange(filters.scope==="history"?"all":"7");run()};
+ form.elements.scope.onchange=()=>{filters.scope=form.elements.scope.value;filters.task="";filters.sender="";setRange(filters.scope==="history"?"all":"7");run()};
  form.elements.chat.onchange=()=>{filters.chat=form.elements.chat.value;filters.sender="";if(filters.task&&tasks.find(x=>x.id===filters.task)?.chat!==filters.chat){filters.task="";setRange("all")}run()};
  form.elements.task.onchange=()=>{selectTask(form.elements.task.value);run()};
  form.elements.range.onchange=()=>{setRange(form.elements.range.value);run()};
