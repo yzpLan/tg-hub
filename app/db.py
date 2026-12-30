@@ -1,0 +1,104 @@
+import hashlib, hmac, json, os, secrets, sqlite3, time
+from pathlib import Path
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+DATA=Path(os.getenv("TG_HUB_DATA","/data"))
+DOWNLOADS=Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
+DB=DATA/"hub.sqlite3"
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"max_file_mib":4096}
+def utcnow(): return datetime.now(timezone.utc).isoformat()
+@contextmanager
+def conn():
+    c=sqlite3.connect(DB,timeout=10)
+    c.row_factory=sqlite3.Row
+    c.execute("PRAGMA busy_timeout=10000")
+    c.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield c
+        c.commit()
+    except BaseException:
+        c.rollback();raise
+    finally:c.close()
+
+def init():
+    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
+    DOWNLOADS.mkdir(mode=0o700,parents=True,exist_ok=True)
+    for name in ["files","photos","videos","audios","texts"]:
+        (DOWNLOADS/name).mkdir(mode=0o700,exist_ok=True)
+    with conn() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,csrf TEXT NOT NULL,expires REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS sources(chat TEXT PRIMARY KEY,title TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,keyword TEXT NOT NULL DEFAULT '',last_id INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS messages(chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(chat,mid));
+        CREATE INDEX IF NOT EXISTS message_date ON messages(date);
+        CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,account TEXT NOT NULL,peer TEXT NOT NULL,mid INTEGER NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0,total INTEGER NOT NULL DEFAULT 0,path TEXT NOT NULL DEFAULT '',sha256 TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,UNIQUE(account,peer,mid,kind));
+        CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,name TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,include TEXT NOT NULL,exclude TEXT NOT NULL,prefix TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY,name TEXT NOT NULL,target TEXT NOT NULL,message TEXT NOT NULL,cron TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY,kind TEXT NOT NULL,created TEXT NOT NULL,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT NOT NULL,level TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
+        """)
+        c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status='running'")
+        c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
+        for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
+        if not c.execute("SELECT 1 FROM settings WHERE key='password_hash'").fetchone():
+            initial=os.getenv("TG_HUB_ADMIN_PASSWORD") or secrets.token_urlsafe(24)
+            if len(initial)<12: raise RuntimeError("Admin password must have at least 12 characters")
+            c.execute("INSERT INTO settings VALUES('password_hash',?)",(json.dumps(hash_password(initial)),))
+            if not os.getenv("TG_HUB_ADMIN_PASSWORD"):
+                p=DATA/"initial-admin-password.txt"
+                fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,"w") as f:f.write(initial+"\n")
+    os.chmod(DB,0o600)
+
+def hash_password(p):
+    salt=secrets.token_hex(16)
+    return salt+":"+hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
+def verify_password(p,stored):
+    try:
+        salt,h=stored.split(":")
+        result=hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
+        return hmac.compare_digest(h,result)
+    except (ValueError,TypeError):return False
+def settings():
+    with conn() as c:return {r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings")}
+def save_settings(data):
+    with conn() as c:
+        c.executemany("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[(k,json.dumps(v)) for k,v in data.items()])
+def new_session():
+    token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(24)
+    with conn() as c:
+        c.execute("DELETE FROM sessions WHERE expires<?",(time.time(),))
+        c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),csrf,time.time()+86400*7))
+    return token,csrf
+def session(token):
+    if not token:return None
+    with conn() as c:
+        r=c.execute("SELECT csrf FROM sessions WHERE token=? AND expires>?",(hashlib.sha256(token.encode()).hexdigest(),time.time())).fetchone()
+        return r["csrf"] if r else None
+def logout(token):
+    with conn() as c:c.execute("DELETE FROM sessions WHERE token=?",(hashlib.sha256(token.encode()).hexdigest(),))
+def rows(sql,args=()):
+    with conn() as c:return [dict(x) for x in c.execute(sql,args)]
+def write(sql,args=()):
+    with conn() as c:return c.execute(sql,args).rowcount
+def log(kind,detail,level="info"):
+    # Only controlled status strings. No message contents, tokens or exception repr.
+    with conn() as c:
+        c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(utcnow(),level,kind,detail[:400]))
+        c.execute("DELETE FROM events WHERE id < (SELECT COALESCE(MAX(id),0)-5000 FROM events)")
+def reserve(key,kind):
+    return write("INSERT OR IGNORE INTO dispatch VALUES(?,?,?,'sending','')",(key,kind,utcnow()))==1
+def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,error[:100],key))
+def enqueue(account,peer,mid,kind,name="",total=0):
+    jid=secrets.token_hex(12); now=utcnow()
+    with conn() as c:
+        c.execute("INSERT OR IGNORE INTO jobs(id,account,peer,mid,kind,name,status,total,created,updated) VALUES(?,?,?,?,?,?,'queued',?,?,?)",(jid,account,str(peer),mid,kind,name,total,now,now))
+        return dict(c.execute("SELECT * FROM jobs WHERE account=? AND peer=? AND mid=? AND kind=?",(account,str(peer),mid,kind)).fetchone())
+def set_job(jid,**values):
+    allowed={"status","bytes","total","name","path","sha256","error","attempts"}
+    assert set(values)<=allowed
+    values["updated"]=utcnow()
+    write("UPDATE jobs SET "+",".join(k+"=?" for k in values)+" WHERE id=?",(*values.values(),jid))

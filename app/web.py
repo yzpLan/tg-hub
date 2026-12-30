@@ -1,0 +1,315 @@
+import asyncio, html, json, os, re, time, secrets
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+from fastapi import FastAPI, HTTPException, Request, Depends
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from croniter import croniter
+from . import db
+from .engine import Engine, UserError, KINDS, peer_ref, parse_link, regex_match
+
+engine=Engine(); attempts={}; backfills={}; inspect_cache={}
+COOKIE_SECURE=os.getenv("TG_HUB_SECURE_COOKIE","0")=="1"
+@asynccontextmanager
+async def life(app):
+    old=os.umask(0o077)
+    db.init()
+    await engine.start()
+    try:yield
+    finally:
+        for item in backfills.values():
+            if item.get("task") and not item["task"].done():item["task"].cancel()
+        await engine.stop()
+        os.umask(old)
+app=FastAPI(title="TG Hub",version="0.1.0",docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
+
+@app.middleware("http")
+async def security(request,call_next):
+    if request.method not in ("GET","HEAD","OPTIONS") and request.headers.get("origin"):
+        origin=urlsplit(request.headers["origin"])
+        if origin.netloc.lower()!=request.headers.get("host","").lower():
+            return JSONResponse({"detail":"请求来源不一致"},status_code=403)
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["Content-Security-Policy"]="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    response.headers["Cache-Control"]="no-store"
+    return response
+@app.exception_handler(UserError)
+async def user_error(request,e):return JSONResponse({"detail":str(e)},status_code=400)
+@app.get("/healthz")
+async def health():return {"ok":True,"version":"0.1.0"}
+def auth(request:Request):
+    token=request.cookies.get("tghub_session","")
+    csrf=db.session(token)
+    if not csrf:raise HTTPException(401,"请先登录")
+    if request.method not in ("GET","HEAD") and not secrets.compare_digest(request.headers.get("x-csrf-token",""),csrf):
+        raise HTTPException(403,"无效的操作令牌")
+    return csrf
+
+class Login(BaseModel):password:str=Field(min_length=1,max_length=256)
+@app.post("/api/login")
+async def login(body:Login,request:Request):
+    addr=request.client.host
+    now=time.monotonic()
+    times=[x for x in attempts.get(addr,[]) if now-x<300]
+    if len(times)>=8:raise HTTPException(429,"尝试过多，请五分钟后重试")
+    if not await asyncio.to_thread(db.verify_password,body.password,db.settings()["password_hash"]):
+        attempts[addr]=times+[now];raise HTTPException(401,"密码错误")
+    attempts.pop(addr,None)
+    token,csrf=db.new_session()
+    r=JSONResponse({"csrf":csrf})
+    r.set_cookie("tghub_session",token,httponly=True,samesite="strict",secure=COOKIE_SECURE,max_age=604800,path="/")
+    return r
+@app.get("/api/session")
+async def get_session(csrf=Depends(auth)):return {"csrf":csrf}
+@app.post("/api/logout")
+async def logout(request:Request,csrf=Depends(auth)):
+    db.logout(request.cookies["tghub_session"])
+    r=JSONResponse({"ok":True});r.delete_cookie("tghub_session");return r
+class PasswordChange(BaseModel):old:str=Field(min_length=1,max_length=256);new:str=Field(min_length=12,max_length=256)
+@app.post("/api/password")
+async def password_change(body:PasswordChange,csrf=Depends(auth)):
+    if not db.verify_password(body.old,db.settings()["password_hash"]):raise HTTPException(400,"旧密码错误")
+    db.save_settings({"password_hash":db.hash_password(body.new)})
+    db.write("DELETE FROM sessions")
+    p=db.DATA/"initial-admin-password.txt"
+    if p.is_file():p.unlink()
+    return {"ok":True}
+def public_config():
+    cfg=db.settings();cfg.pop("password_hash",None)
+    for key in ("api_hash","bot_token","proxy"):
+        cfg[key+"_configured"]=bool(cfg.pop(key,None))
+    return cfg
+@app.get("/api/dashboard")
+async def dashboard(csrf=Depends(auth)):
+    stats={k:db.rows(q)[0]["n"] for k,q in {
+        "messages":"SELECT count(*) n FROM messages","sources":"SELECT count(*) n FROM sources WHERE enabled=1",
+        "queued":"SELECT count(*) n FROM jobs WHERE status IN ('queued','running','paused')",
+        "completed":"SELECT count(*) n FROM jobs WHERE status='complete'","failed":"SELECT count(*) n FROM jobs WHERE status='failed'",
+        "rules":"SELECT count(*) n FROM rules WHERE enabled=1","schedules":"SELECT count(*) n FROM schedules WHERE enabled=1",
+        "bytes":"SELECT COALESCE(sum(bytes),0) n FROM jobs WHERE status='complete'"}.items()}
+    import shutil
+    disk=shutil.disk_usage(db.DOWNLOADS)
+    return {"stats":stats,"engine":engine.state(),"config":public_config(),"disk":{"free":disk.free,"total":disk.total},
+            "events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 12")}
+class Settings(BaseModel):
+    api_id:int|None=None
+    api_hash:str|None=Field(default=None,max_length=64)
+    bot_token:str|None=Field(default=None,max_length=256)
+    allowed_ids:list[int]|None=None
+    proxy:str|None=Field(default=None,max_length=512)
+    user_enabled:bool|None=None;bot_enabled:bool|None=None;archive_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
+    timezone:str|None=None;retention_days:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096)
+@app.get("/api/settings")
+async def get_settings(csrf=Depends(auth)):return public_config()
+@app.post("/api/settings")
+async def save_settings(body:Settings,csrf=Depends(auth)):
+    data=body.model_dump(exclude_none=True);old=db.settings()
+    for secret in ("api_hash","bot_token","proxy"):
+        if secret in data and not data[secret]:data.pop(secret)
+    merged={**old,**data}
+    if merged["api_id"] and not 1<=merged["api_id"]<2**31:raise UserError("API ID 无效")
+    if merged["api_hash"] and not re.fullmatch(r"[0-9a-fA-F]{32}",merged["api_hash"]):raise UserError("API Hash 格式不正确")
+    if merged["bot_token"] and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}",merged["bot_token"]):raise UserError("Bot Token 格式不正确")
+    if merged["allowed_ids"] and any(i<=0 for i in merged["allowed_ids"]):raise UserError("仅接受个人用户的正数 ID")
+    if merged["bot_enabled"] and (not merged["bot_token"] or not merged["allowed_ids"] or not merged["api_id"] or not merged["api_hash"]):raise UserError("启用 Bot 前必须配置 API、Token 及允许使用的用户 ID")
+    if merged["user_enabled"] and (not merged["api_id"] or not merged["api_hash"]):raise UserError("启用个人账号前请填写 API ID 和 Hash")
+    try:ZoneInfo(merged["timezone"])
+    except Exception:raise UserError("时区不正确")
+    if merged["proxy"]:
+        u=urlsplit(merged["proxy"])
+        try:valid=u.scheme in ("socks5","socks4","http") and u.hostname and u.port
+        except ValueError:valid=False
+        if not valid:raise UserError("代理地址格式不正确")
+    db.save_settings(data);return public_config()
+@app.post("/api/account/qr")
+async def start_qr(csrf=Depends(auth)):return await engine.begin_qr()
+class Code(BaseModel):password:str=Field(max_length=256)
+@app.post("/api/account/2fa")
+async def account_2fa(body:Code,csrf=Depends(auth)):
+    try:return await engine.password(body.password)
+    except UserError:raise
+    except Exception:raise UserError("两步验证失败")
+@app.get("/api/account/state")
+async def account_state(csrf=Depends(auth)):return engine.state()
+@app.get("/api/dialogs")
+async def dialogs(csrf=Depends(auth)):return await engine.dialogs()
+class Source(BaseModel):
+    ref:str=Field(min_length=1,max_length=120);title:str=Field(default="",max_length=150);keyword:str=Field(default="",max_length=200);enabled:bool=True
+@app.get("/api/sources")
+async def sources(csrf=Depends(auth)):return db.rows("SELECT * FROM sources ORDER BY title")
+@app.post("/api/sources")
+async def source_add(body:Source,csrf=Depends(auth)):
+    v=await engine.resolve(body.ref)
+    db.write("INSERT INTO sources(chat,title,keyword,enabled) VALUES(?,?,?,?) ON CONFLICT(chat) DO UPDATE SET title=excluded.title,keyword=excluded.keyword,enabled=excluded.enabled",(v["chat"],body.title or v["title"],body.keyword,int(body.enabled)))
+    return v
+class Toggle(BaseModel):enabled:bool
+@app.post("/api/sources/{chat}/toggle")
+async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
+    if body.enabled:
+        current=db.rows("SELECT * FROM sources WHERE chat=?",(chat,))
+        if not current:raise UserError("来源不存在")
+        resolved=await engine.resolve(chat)
+        if resolved["chat"]!=chat:
+            row=current[0]
+            with db.conn() as c:
+                c.execute("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled) VALUES(?,?,?,1)",(resolved["chat"],resolved["title"],row["keyword"]))
+                c.execute("DELETE FROM sources WHERE chat=? AND enabled=0",(chat,))
+            chat=resolved["chat"]
+    db.write("UPDATE sources SET enabled=? WHERE chat=?",(int(body.enabled),chat));return {"ok":True}
+def query_messages(chat="",q="",start="",end="",limit=100,offset=0):
+    args=[];where=[]
+    tz=ZoneInfo(db.settings()["timezone"])
+    try:
+        lo=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc).isoformat() if start else ""
+        hi=(datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=tz)+timedelta(days=1)).astimezone(timezone.utc).isoformat() if end else ""
+    except ValueError:raise UserError("日期格式无效")
+    for field,value,op in (("chat",chat,"="),("date",lo,">="),("date",hi,"<")):
+        if value:where.append(field+op+"?");args.append(value)
+    if q:where.append("(body LIKE ? OR filename LIKE ? OR sender LIKE ?)");args.extend(["%"+q+"%"]*3)
+    return db.rows("SELECT * FROM messages"+(" WHERE "+" AND ".join(where) if where else "")+" ORDER BY date DESC,mid DESC LIMIT ? OFFSET ?",(*args,limit,offset))
+@app.get("/api/messages")
+async def messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,csrf=Depends(auth)):
+    return query_messages(chat,q[:300],start,end,max(1,min(200,limit)),max(0,offset))
+@app.get("/api/messages/export")
+async def export(chat:str="",q:str="",start:str="",end:str="",format:str="txt",csrf=Depends(auth)):
+    data=query_messages(chat,q[:300],start,end,50001,0)
+    if len(data)>50000:raise UserError("导出范围太大，请缩小日期范围")
+    data.reverse()
+    if format=="json":content=json.dumps(data,ensure_ascii=False,indent=2);typ="application/json"
+    elif format=="html":content="<!doctype html><meta charset=utf-8><title>TG Hub</title><h1>归档聊天记录</h1>"+''.join("<article><p>"+html.escape(f'{m["date"]} • {m["title"]} • {m["sender"]}')+"</p><pre>"+html.escape(m["body"] or m["filename"])+"</pre></article>" for m in data);typ="text/html"
+    elif format=="txt":content="\n\n".join(f'{m["date"]} | {m["title"]} | {m["sender"]}\n{m["body"] or m["filename"]}' for m in data);typ="text/plain"
+    else:raise UserError("格式仅支持 TXT、JSON、HTML")
+    return Response(content,media_type=typ,headers={"Content-Disposition":f'attachment; filename="tg-hub-export.{format}"'})
+class Backfill(BaseModel):
+    chat:str;start:date;end:date;limit:int=Field(default=5000,ge=1,le=10000)
+@app.post("/api/backfill")
+async def backfill(body:Backfill,csrf=Depends(auth)):
+    if body.end<body.start or (body.end-body.start).days>366:raise UserError("日期范围须在一年以内")
+    if any(x["status"]=="running" for x in backfills.values()):raise UserError("已有补采任务运行")
+    engine.require_user()
+    jid=secrets.token_hex(8);row={"id":jid,"status":"running","count":0};backfills[jid]=row
+    async def run():
+        try:row["count"]=await engine.backfill(body.chat,str(body.start),str(body.end),body.limit);row["status"]="complete"
+        except Exception as e:row["status"]="failed";row["error"]=str(e) if isinstance(e,UserError) else type(e).__name__
+    row["task"]=asyncio.create_task(run())
+    return {"id":jid}
+@app.get("/api/backfill")
+async def backfill_status(csrf=Depends(auth)):return [{k:v for k,v in x.items() if k!="task"} for x in backfills.values()]
+class Link(BaseModel):url:str=Field(max_length=512)
+@app.post("/api/download/inspect")
+async def inspect_link(body:Link,csrf=Depends(auth)):
+    v=await engine.inspect(body.url);key=secrets.token_hex(16)
+    for k,x in list(inspect_cache.items()):
+        if time.monotonic()-x["time"]>600:inspect_cache.pop(k,None)
+    inspect_cache[key]={"time":time.monotonic(),"value":v}
+    return {"id":key,**v}
+class DownloadRequest(BaseModel):id:str; kinds:list[str]
+@app.post("/api/download/queue")
+async def queue(body:DownloadRequest,csrf=Depends(auth)):
+    p=inspect_cache.get(body.id)
+    if not p or time.monotonic()-p["time"]>600:raise UserError("预览已过期，请重新解析")
+    v=p["value"];chosen=set(body.kinds)
+    if not chosen or not chosen<=KINDS:raise UserError("请选择下载类别")
+    jobs=[db.enqueue("user",v["peer"],v["mid"],x["kind"],x["name"],x["size"]) for x in v["items"] if x["kind"] in chosen]
+    if not jobs:raise UserError("不存在所选类别")
+    return {"jobs":jobs}
+@app.get("/api/jobs")
+async def jobs(status:str="",csrf=Depends(auth)):
+    return db.rows("SELECT * FROM jobs"+(" WHERE status=?" if status else "")+" ORDER BY created DESC LIMIT 500",(status,) if status else ())
+class JobAction(BaseModel):action:str
+@app.post("/api/jobs/{jid}")
+async def job_action(jid:str,body:JobAction,csrf=Depends(auth)):
+    mapping={"pause":("paused",("running","queued")),"resume":("queued",("paused","failed")),"cancel":("cancelled",("running","queued","paused","failed"))}
+    if body.action not in mapping:raise UserError("不支持的操作")
+    target,states=mapping[body.action]
+    count=db.write("UPDATE jobs SET status=?,updated=? WHERE id=? AND status IN ("+",".join("?" for _ in states)+")",(target,db.utcnow(),jid,*states))
+    if not count:raise UserError("任务当前无法执行此操作")
+    return {"ok":True}
+class Rule(BaseModel):
+    id:str|None=None;name:str=Field(min_length=1,max_length=100);source:str;target:str;include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);prefix:str=Field(default="",max_length=300);enabled:bool=False
+@app.get("/api/rules")
+async def rules(csrf=Depends(auth)):return db.rows("SELECT * FROM rules ORDER BY name")
+@app.post("/api/rules")
+async def rule_save(body:Rule,csrf=Depends(auth)):
+    peer_ref(body.source);peer_ref(body.target)
+    if body.source.lstrip("@").lower()==body.target.lstrip("@").lower():raise UserError("来源与目标不能相同")
+    for p in [body.include,body.exclude]:
+        try:re.compile(p)
+        except re.error:raise UserError("正则表达式格式错误")
+    source=await engine.resolve(body.source)
+    dest=await engine.resolve(body.target)
+    if source["chat"]==dest["chat"]:raise UserError("来源与目标不能相同")
+    rid=body.id or secrets.token_hex(8)
+    db.write("INSERT INTO rules(id,name,source,target,include,exclude,prefix,enabled) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=excluded.source,target=excluded.target,include=excluded.include,exclude=excluded.exclude,prefix=excluded.prefix,enabled=excluded.enabled",(rid,body.name,source["chat"],dest["chat"],body.include,body.exclude,body.prefix,int(body.enabled)))
+    return {"id":rid}
+class RuleTest(BaseModel):include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);text:str=Field(max_length=20000)
+@app.post("/api/rules/test")
+async def rule_test(body:RuleTest,csrf=Depends(auth)):
+    try:return {"matches":regex_match(body.include,body.text) and not (body.exclude and regex_match(body.exclude,body.text))}
+    except re.error:raise UserError("正则表达式格式错误")
+@app.post("/api/rules/{rid}/toggle")
+async def rule_toggle(rid:str,body:Toggle,csrf=Depends(auth)):
+    if body.enabled:
+        r=db.rows("SELECT * FROM rules WHERE id=?",(rid,))
+        if not r:raise UserError("规则不存在")
+        a=await engine.resolve(r[0]["source"]);b=await engine.resolve(r[0]["target"])
+        if a["chat"]==b["chat"]:raise UserError("来源与目标相同")
+        db.write("UPDATE rules SET source=?,target=? WHERE id=?",(a["chat"],b["chat"],rid))
+    db.write("UPDATE rules SET enabled=? WHERE id=?",(int(body.enabled),rid));return {"ok":True}
+class Schedule(BaseModel):
+    id:str|None=None;name:str=Field(min_length=1,max_length=100);target:str;message:str=Field(min_length=1,max_length=4096);cron:str;enabled:bool=False
+@app.get("/api/schedules")
+async def schedules(csrf=Depends(auth)):
+    tz=ZoneInfo(db.settings()["timezone"]);now=datetime.now(tz)
+    out=db.rows("SELECT * FROM schedules ORDER BY name")
+    for row in out:row["next"]=croniter(row["cron"],now).get_next(datetime).isoformat() if row["enabled"] and db.settings()["schedule_enabled"] else None
+    return out
+@app.post("/api/schedules")
+async def schedule_save(body:Schedule,csrf=Depends(auth)):
+    peer_ref(body.target)
+    if len(body.cron.split())!=5 or not croniter.is_valid(body.cron):raise UserError("请输入五段 Cron 表达式")
+    # Limit to no more than one automatic message every five minutes per rule.
+    cron=croniter(body.cron,datetime.now())
+    a=cron.get_next(datetime);b=cron.get_next(datetime)
+    if (b-a).total_seconds()<300:raise UserError("定时发送间隔不得少于五分钟")
+    dest=await engine.resolve(body.target);sid=body.id or secrets.token_hex(8)
+    db.write("INSERT INTO schedules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,target=excluded.target,message=excluded.message,cron=excluded.cron,enabled=excluded.enabled",(sid,body.name,dest["chat"],body.message,body.cron,int(body.enabled)))
+    return {"id":sid}
+@app.post("/api/schedules/{sid}/toggle")
+async def schedule_toggle(sid:str,body:Toggle,csrf=Depends(auth)):
+    if body.enabled:
+        r=db.rows("SELECT * FROM schedules WHERE id=?",(sid,))
+        if not r:raise UserError("任务不存在")
+        dest=await engine.resolve(r[0]["target"])
+        db.write("UPDATE schedules SET target=? WHERE id=?",(dest["chat"],sid))
+    db.write("UPDATE schedules SET enabled=? WHERE id=?",(int(body.enabled),sid));return {"ok":True}
+@app.get("/api/events")
+async def events(csrf=Depends(auth)):
+    return {"events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 200"),"dispatch":db.rows("SELECT * FROM dispatch ORDER BY created DESC LIMIT 100")}
+@app.get("/api/config/export")
+async def config_export(csrf=Depends(auth)):
+    config=public_config()
+    for k in list(config):
+        if k.endswith("_configured") or k.endswith("_enabled") or k in ("api_id","allowed_ids"):config.pop(k)
+    dump={"version":1,"settings":config,"sources":db.rows("SELECT chat,title,keyword,0 as enabled FROM sources"),"rules":db.rows("SELECT id,name,source,target,include,exclude,prefix,0 AS enabled FROM rules"),"schedules":db.rows("SELECT id,name,target,message,cron,0 AS enabled FROM schedules")}
+    return Response(json.dumps(dump,ensure_ascii=False,indent=2),media_type="application/json",headers={"Content-Disposition":'attachment; filename="tg-hub-config.json"'})
+class ConfigImport(BaseModel):
+    content:str=Field(max_length=120000)
+@app.post("/api/config/import/preview")
+async def import_preview(body:ConfigImport,csrf=Depends(auth)):
+    from .migration import preview
+    return preview(body.content)
+@app.post("/api/config/import/apply")
+async def import_apply(body:ConfigImport,csrf=Depends(auth)):
+    from .migration import apply
+    return apply(body.content)
+app.mount("/static",StaticFiles(directory=Path(__file__).resolve().parent.parent/"static"),name="static")
+@app.get("/")
+async def index():return FileResponse(Path(__file__).resolve().parent.parent/"static"/"index.html")
