@@ -34,7 +34,7 @@ try:
     assert req(a,"/api/session")["password_is_default"]
     for path in ("/api/dashboard","/api/settings","/api/messages","/api/config/export","/api/account/state"):
         req(a,path)
-    req(a,"/api/settings",{"archive_enabled":True},code=403)
+    req(a,"/api/settings",{"archive_default_retention":9},code=403)
     import io,base64
     from PIL import Image
     out=io.BytesIO();Image.new("RGB",(60,40),"purple").save(out,format="PNG")

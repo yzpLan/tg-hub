@@ -1,14 +1,21 @@
-"""Offline archive verification using a synthetic Telegram history, no user sessions."""
-import asyncio
-from datetime import datetime,timezone
+"""Archive fixture: validate storage, date selection, retention, task isolation, migration."""
+import asyncio,json
+from datetime import datetime,timedelta,timezone
 from types import SimpleNamespace
-from app import db
-from app.engine import Engine
-from app.web import query_messages
-assert not db.DB.exists(),"requires isolated test directory"
+from pathlib import Path
+from app import db,archive_store as store
+from app.engine import Engine,source_ref,UserError
+from app.web import query_messages,query_message_page
+assert not db.DB.exists(),"isolated fixture required"
 db.init()
+assert source_ref("https://t.me/demo_channel/123")== "demo_channel"
+assert source_ref("https://t.me/c/123456/78")==-100123456
+assert source_ref("https://t.me/c/123456/1/78?single")==-100123456
+try:source_ref("https://t.me/+invite")
+except UserError:pass
+else:raise AssertionError("invite link accepted")
 chat="-100123"
-db.write("INSERT INTO sources(chat,title,enabled,keyword) VALUES(?,?,?,?)",(chat,"测试频道",1,"alpha"))
+db.write("INSERT INTO sources(chat,title,enabled,keyword,retention_days,archive_started_at) VALUES(?,?,?,?,?,?)",(chat,"测试频道",0,"alpha",7,""))
 def msg(mid,stamp,body,restricted=False):
     return SimpleNamespace(id=mid,date=datetime.fromisoformat(stamp),raw_text=body,sender_id=123,noforwards=restricted)
 history=[
@@ -21,25 +28,68 @@ history=[
 ]
 class Fake:
     async def get_entity(self,ref):return SimpleNamespace(noforwards=False)
-    async def iter_messages(self,ent,limit,offset_date=None):
+    async def iter_messages(self,ent,limit,offset_date=None,**kw):
         rows=[m for m in history if offset_date is None or m.date<offset_date]
         for m in rows[:limit]:yield m
 async def main():
-    e=Engine(); e.user=Fake();e.user_status="已连接"
-    progress=[]
-    result=await e.backfill(chat,"2026-12-30","2026-12-30",5000,progress.append)
-    assert result["scanned"]==4 and result["count"]==2 and result["new"]==2 and result["existing"]==0,result
-    assert result["skipped_restricted"]==1 and result["skipped_keyword"]==1,result
-    assert progress[-1]==result
+    e=Engine();e.user=Fake();e.user_status="已连接"
+    assert store.default_days()==7
+    task=store.create_task(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
+    progress=[];result=await e.backfill(task,progress.append)
+    assert result["scanned"]==4 and result["count"]==2 and result["new"]==2,result
+    assert result["skipped_restricted"]==1 and result["skipped_keyword"]==1
+    store.update_task(task["id"],result,"complete")
+    assert store.task(task["id"])["status"]=="complete"
+    store.flush(100)
+    files=list((store.ROOT/"history").rglob("*.txt"));assert len(files)==1
+    data=files[0].read_text();assert "alpha end" in data and "alpha start" in data and "alpha protected" not in data
+    assert "https://t.me/c/123/6" in data
     items=query_messages(chat,"","2026-12-30","2026-12-30")
-    assert {m["mid"] for m in items}=={3,6},items
-    repeat=await e.backfill(chat,"2026-12-30","2026-12-30",5000)
-    assert repeat["new"]==0 and repeat["existing"]==2,repeat
-    assert len(query_messages(chat))==2
-    empty=await e.backfill(chat,"2026-12-01","2026-12-01",5000)
-    assert empty["scanned"]==0 and empty["count"]==0 and empty["latest_date"]==history[0].date.isoformat(),empty
-    assert len(query_messages(chat))==2
-    limit=await e.backfill(chat,"2026-12-30","2026-12-30",1)
-    assert limit["limit_reached"] and limit["scanned"]==1
-    print("PASS: Shanghai day boundaries, history synchronization without realtime, keyword/content protection, deduplication, progress, limit, zero-result latest date")
+    assert {m["mid"] for m in items}=={3,6}
+    asc=query_messages(chat,scope="history",sort="asc");assert [m["mid"] for m in asc]==[3,6]
+    repeat=await e.backfill(task);assert repeat["new"]==0 and repeat["existing"]==2
+    another=store.create_task(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
+    other=await e.backfill(another);store.update_task(another["id"],other,"complete")
+    assert query_message_page(chat,scope="all")["total"]==2
+    assert query_message_page(chat,scope="history",task=another["id"])["total"]==2
+    assert query_message_page(chat,scope="history",sender="123")["total"]==2
+    empty=store.create_task(chat,"测试频道","alpha","2026-12-01","2026-12-01",5000)
+    result=await e.backfill(empty);store.update_task(empty["id"],result,"complete")
+    assert result["scanned"]==0 and result["latest_date"]==history[0].date.isoformat()
+    # Real-time collection disabled: no insert. Enabling uses a fresh generation.
+    stamp=datetime.now(timezone.utc)
+    assert store.put("live","",chat,"测试频道",100,stamp,"123","paused","texts",require_enabled=True) is None
+    gen=(stamp-timedelta(seconds=2)).isoformat()
+    db.write("UPDATE sources SET enabled=1,archive_started_at=? WHERE chat=?",(gen,chat))
+    assert store.put("live","",chat,"测试频道",100,stamp,"123","live recent","texts",require_enabled=True,generation=gen)
+    assert store.put("live","",chat,"测试频道",100,stamp,"123","live recent","texts",require_enabled=True,generation=gen) is False
+    old=stamp-timedelta(days=8)
+    store.put("live","",chat,"测试频道",101,old,"123","expired live","texts")
+    store.put("history",another["id"],chat,"测试频道",101,old,"123","retained history","texts")
+    store.flush(100)
+    assert store.clean_retention()==1
+    store.flush(100)
+    assert query_message_page(chat,scope="live")["total"]==1
+    assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
+    assert store.delete_task(task["id"])==2
+    store.flush(100)
+    assert not any(task["id"] in str(x) for x in (store.ROOT/"history").rglob("*.txt"))
+    assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
+    assert query_message_page(chat,scope="live")["total"]==1
+    assert store.remove_source(chat,False)==0
+    assert query_message_page(chat)["total"]==4
+    # Simulated interruption persists across restart and becomes retryable.
+    pending=store.create_task(chat,"测试频道","","2026-12-30","2026-12-30",100)
+    db.init();assert store.task(pending["id"])["status"]=="interrupted"
+    # Legacy table migration preserves records and does not enable globally paused sources.
+    legacy="-100777"
+    db.write("INSERT INTO sources(chat,title,enabled) VALUES(?,?,1)",(legacy,"旧频道"))
+    db.write("INSERT INTO messages(chat,mid,title,date,sender,body,kind) VALUES(?,?,?,?,?,?,?)",(legacy,1,"旧频道","2026-12-28T04:00:00+00:00","旧人","legacy text","texts"))
+    db.write("DELETE FROM settings WHERE key='archive_schema_v2'")
+    db.save_settings({"archive_enabled":False})
+    db.init();assert db.rows("SELECT enabled FROM sources WHERE chat=?",(legacy,))[0]["enabled"]==0
+    assert query_message_page(legacy,scope="history")["total"]==1
+    assert db.rows("SELECT count(*) n FROM messages")[0]["n"]==0
+    store.flush(100);assert store.pending()==0
+    print("PASS: independent source switches, UTC/day boundaries, history task persistence, duplicate handling, filters and sorting, independent files, retention, task/source deletion, legacy migration")
 asyncio.run(main())

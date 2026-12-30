@@ -1,0 +1,265 @@
+"""Durable, independently managed live and manual-history archives.
+
+SQLite is the authoritative searchable index. A transactionally maintained dirty
+queue projects each source/day to a local text file. A crash during projection
+leaves a pending job; retry rewrites the same file atomically, never appends
+duplicates. Use the management UI to remove local data.
+"""
+import hashlib,json,os,re,tempfile,threading
+from datetime import date,datetime,timedelta,timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from . import db
+
+ROOT=Path(os.getenv("TG_HUB_ARCHIVES",str(db.DATA/"archives")))
+LOCK=threading.Lock()
+STAT_DEFAULT={"scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
+
+def zone():
+    return ZoneInfo(db.settings().get("timezone","Asia/Shanghai"))
+
+def day_for(stamp,tz=None):
+    if isinstance(stamp,str):stamp=datetime.fromisoformat(stamp)
+    if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(tz or zone()).date().isoformat()
+
+def default_days():
+    return int(db.settings().get("archive_default_retention",7))
+
+def folder(c,chat,title):
+    row=c.execute("SELECT folder FROM archive_folders WHERE chat=?",(str(chat),)).fetchone()
+    if row:return row["folder"]
+    slug=re.sub(r'[\x00-\x1f<>:"/\\|?*]',"_",str(title or "会话")).strip(". ")
+    slug=(slug[:60] or "会话")+" ["+re.sub(r'[^0-9A-Za-z_-]',"_",str(chat))+"]"
+    c.execute("INSERT OR IGNORE INTO archive_folders VALUES(?,?)",(str(chat),slug))
+    return c.execute("SELECT folder FROM archive_folders WHERE chat=?",(str(chat),)).fetchone()["folder"]
+
+def dirty(c,scope,batch,chat,day):
+    c.execute("INSERT INTO archive_dirty(scope,batch,chat,day,revision) VALUES(?,?,?,?,1) ON CONFLICT(scope,batch,chat,day) DO UPDATE SET revision=revision+1",(scope,batch,str(chat),day))
+
+def initialize():
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    for item in ("live","history"):(ROOT/item).mkdir(mode=0o700,exist_ok=True)
+    cfg=db.settings()
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        cols={r["name"] for r in c.execute("PRAGMA table_info(sources)")}
+        if "retention_days" not in cols:c.execute("ALTER TABLE sources ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 7")
+        if "archive_started_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN archive_started_at TEXT NOT NULL DEFAULT ''")
+        if "last_error" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS archive_folders(chat TEXT PRIMARY KEY,folder TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS archive_records(scope TEXT NOT NULL CHECK(scope IN ('live','history')),batch TEXT NOT NULL DEFAULT '',chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,day TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(scope,batch,chat,mid));
+        CREATE INDEX IF NOT EXISTS archive_date ON archive_records(date);
+        CREATE INDEX IF NOT EXISTS archive_source_day ON archive_records(scope,chat,day);
+        CREATE INDEX IF NOT EXISTS archive_batch ON archive_records(scope,batch,chat);
+        CREATE TABLE IF NOT EXISTS archive_dirty(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
+        CREATE TABLE IF NOT EXISTS archive_tasks(id TEXT PRIMARY KEY,chat TEXT NOT NULL,title TEXT NOT NULL,keyword TEXT NOT NULL DEFAULT '',start TEXT NOT NULL,end TEXT NOT NULL,scan_limit INTEGER NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL);
+        """)
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("INSERT OR IGNORE INTO settings VALUES('archive_default_retention',?)",(json.dumps(7),))
+        # An old version had one table without a realtime/history discriminator.
+        # Preserve those records as a dedicated legacy history task, never silently
+        # enable a previously globally paused source or prune ambiguous data.
+        if not c.execute("SELECT 1 FROM settings WHERE key='archive_schema_v2'").fetchone():
+            if not cfg.get("archive_enabled",False):
+                c.execute("UPDATE sources SET enabled=0")
+            c.execute("UPDATE sources SET retention_days=7,archive_started_at=CASE WHEN enabled=1 THEN ? ELSE '' END",(db.utcnow(),))
+            tz=ZoneInfo(cfg.get("timezone","Asia/Shanghai"))
+            for group in c.execute("SELECT chat,MAX(title) title,MIN(date) first,MAX(date) last,COUNT(*) n FROM messages GROUP BY chat").fetchall():
+                chat=group["chat"];title=group["title"];jid="legacy-"+hashlib.sha256(chat.encode()).hexdigest()[:16]
+                start=day_for(group["first"],tz);end=day_for(group["last"],tz)
+                summary={**STAT_DEFAULT,"count":group["n"],"new":group["n"]}
+                now=db.utcnow()
+                c.execute("INSERT INTO archive_tasks(id,chat,title,keyword,start,end,scan_limit,status,result,error,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(jid,chat,title,"",start,end,group["n"],"complete",json.dumps(summary),"旧版记录未区分实时与历史，已保留为独立历史任务",now,now))
+                folder(c,chat,title)
+                rows=c.execute("SELECT * FROM messages WHERE chat=?",(chat,)).fetchall()
+                for m in rows:
+                    d=day_for(m["date"],tz)
+                    c.execute("INSERT INTO archive_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",("history",jid,chat,m["mid"],m["title"],m["date"],d,m["sender"],m["body"],m["kind"],m["filename"],m["size"],m["reply_id"]))
+                    dirty(c,"history",jid,chat,d)
+            old=c.execute("SELECT count(*) FROM messages").fetchone()[0]
+            copied=c.execute("SELECT count(*) FROM archive_records WHERE scope='history' AND batch LIKE 'legacy-%'").fetchone()[0]
+            if old!=copied:raise RuntimeError("Legacy archive migration count mismatch")
+            c.execute("DELETE FROM messages")
+            c.execute("INSERT INTO settings VALUES('archive_schema_v2','true')")
+        c.execute("UPDATE archive_tasks SET status='interrupted',error='服务重启，同步已中断，可重新同步',updated=? WHERE status='running'",(db.utcnow(),))
+
+def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None):
+    chat=str(chat)
+    if scope=="live":batch=""
+    if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
+    stamp=stamp.astimezone(timezone.utc)
+    day=day_for(stamp)
+    values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id)
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if require_enabled:
+            row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
+            if not row or not row["enabled"] or (generation is not None and row["archive_started_at"]!=generation):return None
+            if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]):return None
+        folder(c,chat,title)
+        existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
+        if existing:
+            if tuple(existing)!=(day,title,values[5],sender,body,kind,filename,size,reply_id):
+                c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
+                dirty(c,scope,batch,chat,existing["day"]);dirty(c,scope,batch,chat,day)
+            return False
+        c.execute("INSERT INTO archive_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
+        dirty(c,scope,batch,chat,day)
+        return True
+
+def has_live(chat,mid):
+    return bool(db.rows("SELECT 1 FROM archive_records WHERE scope='live' AND chat=? AND mid=?",(str(chat),mid)))
+
+def delete_where(c,where,args):
+    groups=c.execute("SELECT DISTINCT scope,batch,chat,day FROM archive_records WHERE "+where,args).fetchall()
+    n=c.execute("DELETE FROM archive_records WHERE "+where,args).rowcount
+    for g in groups:dirty(c,g["scope"],g["batch"],g["chat"],g["day"])
+    return n
+
+def delete_live_message(chat,mid):
+    with db.conn() as c:
+        src=c.execute("SELECT enabled FROM sources WHERE chat=?",(str(chat),)).fetchone()
+        if src and src["enabled"]:return delete_where(c,"scope='live' AND chat=? AND mid=?",(str(chat),mid))
+    return 0
+
+def clean_retention():
+    today=datetime.now(zone()).date()
+    with db.conn() as c:
+        count=0
+        for row in c.execute("SELECT chat,retention_days FROM sources WHERE retention_days>0").fetchall():
+            cutoff=(today-timedelta(days=row["retention_days"]-1)).isoformat()
+            count+=delete_where(c,"scope='live' AND chat=? AND day<?",(row["chat"],cutoff))
+    if count:db.log("archive",f"实时归档过期清理：{count} 条")
+    return count
+
+def remove_source(chat,erase=False):
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM sources WHERE chat=?",(chat,)).fetchone():return None
+        if erase and c.execute("SELECT 1 FROM archive_tasks WHERE chat=? AND status='running'",(chat,)).fetchone():return "busy"
+        c.execute("DELETE FROM sources WHERE chat=?",(chat,))
+        n=0
+        if erase:
+            n=delete_where(c,"chat=?",(chat,))
+            c.execute("DELETE FROM archive_tasks WHERE chat=?",(chat,))
+        return n
+
+def source_rows():
+    return db.rows("""SELECT s.*,(SELECT count(*) FROM archive_records m WHERE m.scope='live' AND m.chat=s.chat) AS live_count,
+        (SELECT max(date) FROM archive_records m WHERE m.scope='live' AND m.chat=s.chat) AS last_capture
+        FROM sources s ORDER BY s.title""")
+
+def available_sources():
+    return db.rows("""SELECT chat,COALESCE(MAX(current_title),MAX(title)) AS title FROM (
+       SELECT chat,title,title AS current_title FROM sources
+       UNION ALL SELECT chat,title,NULL AS current_title FROM archive_records
+       UNION ALL SELECT chat,title,NULL AS current_title FROM archive_tasks
+    ) GROUP BY chat ORDER BY title""")
+
+def create_task(chat,title,keyword,start,end,limit):
+    import secrets
+    jid=secrets.token_hex(8);now=db.utcnow()
+    db.write("INSERT INTO archive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(jid,chat,title,keyword,start,end,limit,"running",json.dumps(STAT_DEFAULT),"",now,now))
+    return task(jid)
+
+def task(jid):
+    rows=db.rows("SELECT * FROM archive_tasks WHERE id=?",(jid,))
+    if not rows:return None
+    row=rows[0];row.update(json.loads(row.pop("result")));return row
+
+def tasks():
+    out=db.rows("SELECT * FROM archive_tasks ORDER BY created DESC,id DESC LIMIT 500")
+    for row in out:row.update(json.loads(row.pop("result")))
+    return out
+
+def retry_task(jid):
+    n=db.write("UPDATE archive_tasks SET status='running',result=?,error='',updated=? WHERE id=? AND status!='running'",(json.dumps(STAT_DEFAULT),db.utcnow(),jid))
+    return task(jid) if n else None
+
+def update_task(jid,result,status=None,error=""):
+    if status:
+        db.write("UPDATE archive_tasks SET result=?,status=?,error=?,updated=? WHERE id=?",(json.dumps(result),status,error[:300],db.utcnow(),jid))
+    else:
+        db.write("UPDATE archive_tasks SET result=?,updated=? WHERE id=? AND status='running'",(json.dumps(result),db.utcnow(),jid))
+
+def delete_task(jid):
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT status FROM archive_tasks WHERE id=?",(jid,)).fetchone()
+        if not row:return None
+        if row["status"]=="running":return "busy"
+        n=delete_where(c,"scope='history' AND batch=?",(jid,))
+        c.execute("DELETE FROM archive_tasks WHERE id=?",(jid,))
+        return n
+
+def pending(batch=None):
+    where=" WHERE batch=?" if batch is not None else ""
+    return db.rows("SELECT count(*) n FROM archive_dirty"+where,(batch,) if batch is not None else ())[0]["n"]
+
+def message_link(chat,mid):
+    if str(chat).startswith("-100") and str(chat)[4:].isdigit():return f"https://t.me/c/{str(chat)[4:]}/{mid}"
+    return f"消息 ID：{mid}"
+
+def log_text(m,tz,include_date=True):
+    stamp=datetime.fromisoformat(m["date"])
+    if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
+    day=stamp.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S" if include_date else "%H:%M:%S")
+    body=m["body"] or (f"[{m['kind']}] "+m["filename"] if m["filename"] else f"[{m['kind']}]")
+    return f"{message_link(m['chat'],m['mid'])}\n{day}|{m['sender']}：{body}\n\n"
+
+def file_path(row,folder_name):
+    # Folder names are generated from source metadata and stable IDs, while task
+    # IDs / dates are internal values; still validate the final resolved path.
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",row["day"]):raise ValueError("invalid archive day")
+    base=ROOT.resolve()
+    if row["scope"]=="live":path=base/"live"/folder_name/(row["day"]+".txt")
+    elif row["scope"]=="history" and re.fullmatch(r"[A-Za-z0-9_-]{1,100}",row["batch"]):
+        path=base/"history"/folder_name/row["batch"]/(row["day"]+".txt")
+    else:raise ValueError("invalid archive scope")
+    resolved=path.resolve()
+    if not resolved.is_relative_to(base) or resolved!=path:raise ValueError("unsafe archive path")
+    return path
+
+def flush(limit=100,batch=None):
+    """Atomically rewrite a source/day; generation checks preserve concurrent changes."""
+    if not LOCK.acquire(blocking=False):return 0
+    done=0
+    try:
+        tz=zone()
+        where=" WHERE batch=?" if batch is not None else ""
+        select_args=(batch,limit) if batch is not None else (limit,)
+        items=db.rows("SELECT * FROM archive_dirty"+where+" ORDER BY scope,batch,chat,day LIMIT ?",select_args)
+        for row in items:
+            args=(row["scope"],row["batch"],row["chat"],row["day"])
+            temp=None
+            try:
+                with db.conn() as c:
+                    c.execute("BEGIN")
+                    f=c.execute("SELECT folder FROM archive_folders WHERE chat=?",(row["chat"],)).fetchone()
+                    if not f:raise ValueError("archive folder missing")
+                    messages=[dict(x) for x in c.execute("SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=? ORDER BY date,mid",args)]
+                path=file_path(row,f["folder"])
+                if messages:
+                    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+                    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=path.parent,prefix=".archive-",delete=False) as fp:
+                        temp=Path(fp.name)
+                        for m in messages:fp.write(log_text(m,tz,False))
+                        fp.flush();os.fsync(fp.fileno())
+                    os.replace(temp,path);temp=None
+                else:
+                    path.unlink(missing_ok=True)
+                    parent=path.parent;stop=ROOT.resolve()/row["scope"]
+                    while parent!=stop and parent.is_relative_to(stop):
+                        try:parent.rmdir()
+                        except OSError:break
+                        parent=parent.parent
+                db.write("DELETE FROM archive_dirty WHERE scope=? AND batch=? AND chat=? AND day=? AND revision=?",(*args,row["revision"]))
+                done+=1
+            except (OSError,ValueError):
+                if temp is not None:temp.unlink(missing_ok=True)
+                # Leave outbox entry pending; retry on a subsequent worker pass.
+                continue
+    finally:LOCK.release()
+    return done

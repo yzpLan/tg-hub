@@ -9,10 +9,10 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
-from . import db
+from . import db, archive_store
 from .engine import Engine, UserError, KINDS, peer_ref, parse_link, regex_match
 
-engine=Engine(); attempts={}; backfills={}; inspect_cache={}
+engine=Engine(); attempts={}; history_active={}; inspect_cache={}
 COOKIE_SECURE=os.getenv("TG_HUB_SECURE_COOKIE","0")=="1"
 def origin_key(value):
     try:
@@ -52,8 +52,9 @@ async def life(app):
     await engine.start()
     try:yield
     finally:
-        for item in backfills.values():
-            if item.get("task") and not item["task"].done():item["task"].cancel()
+        active=list(history_active.values())
+        for task in active:task.cancel()
+        await asyncio.gather(*active,return_exceptions=True)
         await engine.stop()
         os.umask(old)
 app=FastAPI(title="TG Hub",version="0.1.0",docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
@@ -146,14 +147,14 @@ async def save_admin_profile(body:ProfileChange,request:Request,csrf=Depends(aut
         r=JSONResponse(result);r.delete_cookie("tghub_session",path="/");return r
     return {**result,**await admin_profile(csrf)}
 def public_config():
-    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None)
+    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None)
     for key in ("api_hash","bot_token","proxy"):
         cfg[key+"_configured"]=bool(cfg.pop(key,None))
     return cfg
 @app.get("/api/dashboard")
 async def dashboard(csrf=Depends(auth)):
     stats={k:db.rows(q)[0]["n"] for k,q in {
-        "messages":"SELECT count(*) n FROM messages","sources":"SELECT count(*) n FROM sources WHERE enabled=1",
+        "messages":"SELECT count(*) n FROM (SELECT DISTINCT chat,mid FROM archive_records)","sources":"SELECT count(*) n FROM sources",
         "queued":"SELECT count(*) n FROM jobs WHERE status IN ('queued','running','paused')",
         "completed":"SELECT count(*) n FROM jobs WHERE status='complete'","failed":"SELECT count(*) n FROM jobs WHERE status='failed'",
         "rules":"SELECT count(*) n FROM rules WHERE enabled=1","schedules":"SELECT count(*) n FROM schedules WHERE enabled=1",
@@ -168,8 +169,8 @@ class Settings(BaseModel):
     bot_token:str|None=Field(default=None,max_length=256)
     allowed_ids:list[int]|None=None
     proxy:str|None=Field(default=None,max_length=512)
-    user_enabled:bool|None=None;bot_enabled:bool|None=None;archive_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
-    timezone:str|None=None;retention_days:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096)
+    user_enabled:bool|None=None;bot_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
+    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096)
 @app.get("/api/settings")
 async def get_settings(csrf=Depends(auth)):return public_config()
 @app.post("/api/settings")
@@ -205,90 +206,175 @@ async def account_state(csrf=Depends(auth)):return engine.state()
 @app.get("/api/dialogs")
 async def dialogs(csrf=Depends(auth)):return await engine.dialogs()
 class Source(BaseModel):
-    ref:str=Field(min_length=1,max_length=120);title:str=Field(default="",max_length=150);keyword:str=Field(default="",max_length=200);enabled:bool=True
+    ref:str=Field(min_length=1,max_length=512)
+    title:str=Field(default="",max_length=150)
+    keyword:str=Field(default="",max_length=200)
+class ResolveSource(BaseModel):
+    ref:str=Field(min_length=1,max_length=512)
+class SourceEdit(BaseModel):
+    title:str=Field(min_length=1,max_length=150)
+    keyword:str=Field(default="",max_length=200)
+    retention_days:int=Field(ge=0,le=3650)
+class Toggle(BaseModel):enabled:bool
+class RemoveSource(BaseModel):erase:bool=False
+@app.get("/api/archive/info")
+async def archive_info(csrf=Depends(auth)):
+    return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"connected":engine.user_status=="已连接"}
 @app.get("/api/sources")
-async def sources(csrf=Depends(auth)):return db.rows("SELECT * FROM sources ORDER BY title")
+async def sources(csrf=Depends(auth)):
+    rows=archive_store.source_rows()
+    for r in rows:
+        r["status"]="已暂停" if not r["enabled"] else "账号未连接" if engine.user_status!="已连接" else "采集异常" if r["last_error"] else "实时采集中"
+    return rows
+@app.get("/api/archive/sources")
+async def archived_sources(csrf=Depends(auth)):return archive_store.available_sources()
+@app.post("/api/sources/resolve")
+async def source_resolve(body:ResolveSource,csrf=Depends(auth)):return await engine.resolve(body.ref)
 @app.post("/api/sources")
 async def source_add(body:Source,csrf=Depends(auth)):
     v=await engine.resolve(body.ref)
-    db.write("INSERT INTO sources(chat,title,keyword,enabled) VALUES(?,?,?,?) ON CONFLICT(chat) DO UPDATE SET title=excluded.title,keyword=excluded.keyword,enabled=excluded.enabled",(v["chat"],body.title or v["title"],body.keyword,int(body.enabled)))
+    n=db.write("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled,retention_days,archive_started_at) VALUES(?,?,?,0,?,'')",(v["chat"],body.title.strip() or v["title"],body.keyword,archive_store.default_days()))
+    if not n:raise UserError("该来源已存在，请在列表中编辑")
     return v
-class Toggle(BaseModel):enabled:bool
+@app.post("/api/sources/{chat}/edit")
+async def source_edit(chat:str,body:SourceEdit,csrf=Depends(auth)):
+    if not body.title.strip():raise UserError("显示名称不能为空")
+    if not db.write("UPDATE sources SET title=?,keyword=?,retention_days=? WHERE chat=?",(body.title.strip(),body.keyword,body.retention_days,chat)):raise UserError("来源不存在")
+    await asyncio.to_thread(archive_store.clean_retention)
+    await asyncio.to_thread(archive_store.flush,100)
+    return {"ok":True}
 @app.post("/api/sources/{chat}/toggle")
 async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
-    if body.enabled:
-        current=db.rows("SELECT * FROM sources WHERE chat=?",(chat,))
-        if not current:raise UserError("来源不存在")
+    current=db.rows("SELECT * FROM sources WHERE chat=?",(chat,))
+    if not current:raise UserError("来源不存在")
+    if body.enabled and not current[0]["enabled"]:
         resolved=await engine.resolve(chat)
-        if resolved["chat"]!=chat:
-            row=current[0]
-            with db.conn() as c:
-                c.execute("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled) VALUES(?,?,?,1)",(resolved["chat"],resolved["title"],row["keyword"]))
-                c.execute("DELETE FROM sources WHERE chat=? AND enabled=0",(chat,))
-            chat=resolved["chat"]
-    db.write("UPDATE sources SET enabled=? WHERE chat=?",(int(body.enabled),chat));return {"ok":True}
-def message_filters(chat="",q="",start="",end=""):
+        checkpoint=await engine.latest_checkpoint(resolved["chat"])
+        generation=db.utcnow()
+        with db.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if resolved["chat"]!=chat:
+                if c.execute("SELECT 1 FROM sources WHERE chat=?",(resolved["chat"],)).fetchone():raise UserError("该会话已存在，请直接启用已有来源")
+                c.execute("UPDATE sources SET chat=? WHERE chat=? AND enabled=0",(resolved["chat"],chat))
+                chat=resolved["chat"]
+            c.execute("UPDATE sources SET enabled=1,last_id=?,archive_started_at=?,last_error='' WHERE chat=? AND enabled=0",(checkpoint,generation,chat))
+    elif not body.enabled:
+        db.write("UPDATE sources SET enabled=0,last_error='' WHERE chat=?",(chat,))
+    return {"ok":True}
+@app.post("/api/sources/{chat}/remove")
+async def source_remove(chat:str,body:RemoveSource,csrf=Depends(auth)):
+    n=archive_store.remove_source(chat,body.erase)
+    if n is None:raise UserError("来源不存在")
+    if n=="busy":raise UserError("此会话有正在运行的历史任务，请完成后再清理")
+    if body.erase:await asyncio.to_thread(archive_store.flush,500)
+    return {"ok":True,"deleted_records":n}
+def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
     args=[];where=[]
     tz=ZoneInfo(db.settings()["timezone"])
+    if scope not in ("all","live","history"):raise UserError("记录类型无效")
     try:
         lo=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc).isoformat() if start else ""
         hi=(datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=tz)+timedelta(days=1)).astimezone(timezone.utc).isoformat() if end else ""
     except ValueError:raise UserError("日期格式无效")
     if lo and hi and lo>=hi:raise UserError("开始日期不能晚于结束日期")
-    for field,value,op in (("chat",chat,"="),("date",lo,">="),("date",hi,"<")):
+    for field,value,op in (("chat",chat,"="),("date",lo,">="),("date",hi,"<"),("sender",sender,"="),("scope",scope if scope!="all" else "","="),("batch",task,"=")):
         if value:where.append(field+op+"?");args.append(value)
-    if q:where.append("(body LIKE ? OR filename LIKE ? OR sender LIKE ?)");args.extend(["%"+q+"%"]*3)
+    if q:where.append("(body LIKE ? OR filename LIKE ? OR sender LIKE ?)");args.extend(["%"+q[:300]+"%"]*3)
     return (" WHERE "+" AND ".join(where) if where else ""),args
-def query_messages(chat="",q="",start="",end="",limit=100,offset=0):
-    where,args=message_filters(chat,q,start,end)
-    return db.rows("SELECT * FROM messages"+where+" ORDER BY date DESC,mid DESC LIMIT ? OFFSET ?",(*args,limit,offset))
-@app.get("/api/messages")
-async def messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,csrf=Depends(auth)):
-    return query_messages(chat,q[:300],start,end,max(1,min(200,limit)),max(0,offset))
-@app.get("/api/messages/search")
-async def search_messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,csrf=Depends(auth)):
-    where,args=message_filters(chat,q[:300],start,end)
+def query_message_page(chat="",q="",start="",end="",limit=100,offset=0,scope="all",sender="",task="",sort="desc"):
+    where,args=message_filters(chat,q,start,end,scope,sender,task)
+    direction="ASC" if sort=="asc" else "DESC"
+    cte="""WITH filtered AS (SELECT * FROM archive_records"""+where+"""), ranked AS (
+      SELECT *,ROW_NUMBER() OVER(PARTITION BY chat,mid ORDER BY CASE scope WHEN 'live' THEN 0 ELSE 1 END,batch DESC) AS rn,
+      MAX(CASE WHEN scope='live' THEN 1 ELSE 0 END) OVER(PARTITION BY chat,mid) AS has_live,
+      MAX(CASE WHEN scope='history' THEN 1 ELSE 0 END) OVER(PARTITION BY chat,mid) AS has_history
+      FROM filtered) """
     with db.conn() as c:
         c.execute("BEGIN")
-        total=c.execute("SELECT count(*) FROM messages"+where,args).fetchone()[0]
-        items=[dict(x) for x in c.execute("SELECT * FROM messages"+where+" ORDER BY date DESC,mid DESC LIMIT ? OFFSET ?",(*args,max(1,min(200,limit)),max(0,offset)))]
-    return {"items":items,"total":total}
+        total=c.execute(cte+"SELECT count(*) FROM ranked WHERE rn=1",args).fetchone()[0]
+        rows=[dict(x) for x in c.execute(cte+"SELECT * FROM ranked WHERE rn=1 ORDER BY date "+direction+",chat "+direction+",mid "+direction+" LIMIT ? OFFSET ?",(*args,limit,offset))]
+    for row in rows:row.pop("rn",None)
+    return {"items":rows,"total":total}
+def query_messages(chat="",q="",start="",end="",limit=100,offset=0,scope="all",sender="",task="",sort="desc"):
+    return query_message_page(chat,q,start,end,limit,offset,scope,sender,task,sort)["items"]
+@app.get("/api/messages")
+async def messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
+    return query_messages(chat,q,start,end,max(1,min(200,limit)),max(0,offset),scope,sender,task,sort)
+@app.get("/api/messages/search")
+async def search_messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
+    return query_message_page(chat,q,start,end,max(1,min(200,limit)),max(0,offset),scope,sender,task,sort)
+@app.get("/api/messages/senders")
+async def message_senders(chat:str="",scope:str="all",task:str="",q:str="",csrf=Depends(auth)):
+    where,args=message_filters(chat=chat,scope=scope,task=task)
+    where+=(" AND " if where else " WHERE ")+"sender LIKE ?";args.append("%"+q[:100]+"%")
+    return db.rows("SELECT sender,count(DISTINCT chat||':'||mid) n FROM archive_records"+where+" GROUP BY sender ORDER BY n DESC,sender LIMIT 200",args)
 @app.get("/api/messages/export")
-async def export(chat:str="",q:str="",start:str="",end:str="",format:str="txt",csrf=Depends(auth)):
-    data=query_messages(chat,q[:300],start,end,50001,0)
-    if not data:raise UserError("所选范围没有已同步聊天记录，请先同步或调整筛选条件")
-    if len(data)>50000:raise UserError("导出范围太大，请缩小日期范围")
-    data.reverse()
+async def export(chat:str="",q:str="",start:str="",end:str="",format:str="txt",scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
+    result=query_message_page(chat,q,start,end,50001,0,scope,sender,task,sort);data=result["items"]
+    if not data:raise UserError("所选范围没有记录，请先同步或调整筛选条件")
+    if result["total"]>50000:raise UserError("导出范围太大，请缩小筛选范围")
+    tz=archive_store.zone()
     if format=="json":content=json.dumps(data,ensure_ascii=False,indent=2);typ="application/json"
-    elif format=="html":content="<!doctype html><meta charset=utf-8><title>TG Hub</title><h1>归档聊天记录</h1>"+''.join("<article><p>"+html.escape(f'{m["date"]} • {m["title"]} • {m["sender"]}')+"</p><pre>"+html.escape(m["body"] or m["filename"])+"</pre></article>" for m in data);typ="text/html"
-    elif format=="txt":content="\n\n".join(f'{m["date"]} | {m["title"]} | {m["sender"]}\n{m["body"] or m["filename"]}' for m in data);typ="text/plain"
+    elif format=="html":content="<!doctype html><meta charset=utf-8><title>TG Hub</title><h1>归档聊天记录</h1>"+''.join("<article><p>"+html.escape(f'{datetime.fromisoformat(m["date"]).astimezone(tz).isoformat()} • {m["title"]} • {m["sender"]}')+"</p><pre>"+html.escape(m["body"] or m["filename"])+"</pre></article>" for m in data);typ="text/html"
+    elif format=="txt":content="".join(archive_store.log_text(m,tz) for m in data);typ="text/plain"
     else:raise UserError("格式仅支持 TXT、JSON、HTML")
     return Response(content,media_type=typ,headers={"Content-Disposition":f'attachment; filename="tg-hub-export.{format}"'})
 class Backfill(BaseModel):
     chat:str;start:date;end:date;limit:int=Field(default=5000,ge=1,le=10000)
+async def launch_history(task):
+    jid=task["id"]
+    result=dict(archive_store.STAT_DEFAULT)
+    last=0
+    def progress(p):
+        nonlocal last
+        result.update(p)
+        if p["scanned"]-last>=25:
+            archive_store.update_task(jid,result)
+            last=p["scanned"]
+    try:
+        result.update(await engine.backfill(task,progress))
+        for _ in range(10):
+            if not archive_store.pending(jid):break
+            if not await asyncio.to_thread(archive_store.flush,100,jid):break
+        archive_store.update_task(jid,result,"complete")
+    except asyncio.CancelledError:
+        archive_store.update_task(jid,result,"interrupted","同步已中断，可重新同步");raise
+    except Exception as ex:
+        archive_store.update_task(jid,result,"failed",str(ex) if isinstance(ex,UserError) else "同步失败（"+type(ex).__name__+"）")
+    finally:
+        history_active.pop(jid,None)
 @app.post("/api/backfill")
 async def backfill(body:Backfill,csrf=Depends(auth)):
     if body.end<body.start or (body.end-body.start).days>366:raise UserError("日期范围须在一年以内，开始日期不能晚于结束日期")
-    if any(x["status"]=="running" for x in backfills.values()):raise UserError("已有同步任务正在运行")
+    if history_active:raise UserError("已有历史同步任务运行")
     engine.require_user()
-    src=db.rows("SELECT title FROM sources WHERE chat=?",(body.chat,))
+    src=db.rows("SELECT title,keyword FROM sources WHERE chat=?",(body.chat,))
     if not src:raise UserError("请选择一个已添加的来源")
-    while len(backfills)>=20:backfills.pop(next(iter(backfills)))
-    jid=secrets.token_hex(8)
-    row={"id":jid,"chat":body.chat,"title":src[0]["title"],"start":str(body.start),"end":str(body.end),"status":"running","scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
-    backfills[jid]=row
-    async def run():
-        try:
-            row.update(await engine.backfill(body.chat,str(body.start),str(body.end),body.limit,lambda p:row.update(p)))
-            row["status"]="complete"
-        except asyncio.CancelledError:
-            row["status"]="interrupted";raise
-        except Exception as e:
-            row["status"]="failed";row["error"]=str(e) if isinstance(e,UserError) else "同步失败（"+type(e).__name__+"）"
-    row["task"]=asyncio.create_task(run())
-    return {"id":jid}
+    task=archive_store.create_task(body.chat,src[0]["title"],src[0]["keyword"],str(body.start),str(body.end),body.limit)
+    history_active[task["id"]]=asyncio.create_task(launch_history(task))
+    return {"id":task["id"]}
 @app.get("/api/backfill")
-async def backfill_status(csrf=Depends(auth)):return [{k:v for k,v in x.items() if k!="task"} for x in reversed(list(backfills.values()))]
+async def backfill_status(csrf=Depends(auth)):
+    rows=archive_store.tasks()
+    pending={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_dirty WHERE scope='history' GROUP BY batch")}
+    for row in rows:row["files_pending"]=pending.get(row["id"],0)
+    return rows
+@app.post("/api/backfill/{jid}/retry")
+async def history_retry(jid:str,csrf=Depends(auth)):
+    if history_active:raise UserError("已有历史同步任务运行")
+    engine.require_user()
+    if jid.startswith("legacy-"):raise UserError("旧版导入任务请通过新的历史同步重新读取")
+    task=archive_store.retry_task(jid)
+    if not task:raise UserError("任务不存在或正在运行")
+    history_active[jid]=asyncio.create_task(launch_history(task))
+    return {"id":jid}
+@app.post("/api/backfill/{jid}/delete")
+async def history_delete(jid:str,csrf=Depends(auth)):
+    n=archive_store.delete_task(jid)
+    if n is None:raise UserError("任务不存在")
+    if n=="busy":raise UserError("正在同步的任务不能删除")
+    await asyncio.to_thread(archive_store.flush,500,jid)
+    return {"ok":True,"deleted_records":n,"files_pending":archive_store.pending(jid)}
 class Link(BaseModel):url:str=Field(max_length=512)
 @app.post("/api/download/inspect")
 async def inspect_link(body:Link,csrf=Depends(auth)):
@@ -385,7 +471,7 @@ async def config_export(csrf=Depends(auth)):
     config=public_config()
     for k in list(config):
         if k.endswith("_configured") or k.endswith("_enabled") or k in ("api_id","allowed_ids","admin_username","password_is_default","admin_avatar"):config.pop(k)
-    dump={"version":1,"settings":config,"sources":db.rows("SELECT chat,title,keyword,0 as enabled FROM sources"),"rules":db.rows("SELECT id,name,source,target,include,exclude,prefix,0 AS enabled FROM rules"),"schedules":db.rows("SELECT id,name,target,message,cron,0 AS enabled FROM schedules")}
+    dump={"version":1,"settings":config,"sources":db.rows("SELECT chat,title,keyword,retention_days,0 as enabled FROM sources"),"rules":db.rows("SELECT id,name,source,target,include,exclude,prefix,0 AS enabled FROM rules"),"schedules":db.rows("SELECT id,name,target,message,cron,0 AS enabled FROM schedules")}
     return Response(json.dumps(dump,ensure_ascii=False,indent=2),media_type="application/json",headers={"Content-Disposition":'attachment; filename="tg-hub-config.json"'})
 class ConfigImport(BaseModel):
     content:str=Field(max_length=120000)

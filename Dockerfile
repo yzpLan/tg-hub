@@ -9,7 +9,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY static ./static
 COPY tools ./tools
-RUN mkdir -p /data /downloads && chown -R 1000:1001 /data /downloads /opt/tg-hub
+RUN mkdir -p /data /downloads /archives && chown -R 1000:1001 /data /downloads /archives /opt/tg-hub
 USER 1000:1001
 EXPOSE 8786
 HEALTHCHECK --interval=30s --timeout=4s --start-period=10s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8786/healthz', timeout=2)"

@@ -5,7 +5,7 @@
 ## 功能
 
 - 独立个人账号与 Bot 会话，网页 QR 登录、两步验证。
-- 明确选择的群组/频道实时归档、历史补采、关键词搜索与 TXT/JSON/HTML 导出。
+- 聊天归档分为来源管理、历史同步、聊天记录；来源独立实时启停、默认7个自然日（可单独修改），历史每次任务独立存放。
 - 指定消息链接预览及分类下载；Bot 接收转发与相册，类型多选后才入队。
 - 分类路径 files/photos/videos/audios/texts；完整文件校验、重名保护、队列状态和部分文件恢复。
 - 自动转发规则、包含/排除正则、可选命令前缀与测试预览；按五段 Cron 定时发送。
@@ -14,7 +14,7 @@
 ## 部署
 
 ```sh
-mkdir -p data downloads
+mkdir -p data downloads archives
 # 将目录所有者设为 Compose 中的 PUID/PGID（默认 1000:1001）。
 docker compose build
 docker compose up -d
@@ -25,14 +25,15 @@ docker compose up -d
 仅在可信本地网络初始化；如需预设凭据可通过 `TG_HUB_ADMIN_USERNAME` 和 `TG_HUB_ADMIN_PASSWORD`指定，只在全新数据目录初始化时生效。旧版已有密码保持不变，默认用户名为 root。
 如通过 HTTPS 反向代理访问，保留原始 Host（含端口）优先；现代浏览器的同源请求自动兼容。若代理重写 Host 或旧浏览器缺少 Fetch Metadata，则设置 `TG_HUB_PUBLIC_ORIGINS` 为完整外部访问地址（含协议和非标准端口，多个用逗号分隔，如 `https://hub.example.com:10443,https://hub.example.net`）。程序仍校验来源及 CSRF，不信任任意转发头。HTTPS 登录自动使用 Secure Cookie；HTTPS 专用部署也可设置 `TG_HUB_SECURE_COOKIE=1`。建议通过可信私有网络或安全的 HTTPS 反代使用，不直接暴露容器端口。
 
-下载挂载可通过 TG_HUB_DOWNLOAD_DIR 指定，容器内部固定 /downloads。
+下载挂载可通过 TG_HUB_DOWNLOAD_DIR 指定，容器内 /downloads；聊天归档目录通过 TG_HUB_ARCHIVE_DIR 指定并挂载为 /archives。/archives/live 按来源和日期存 TXT 实时日志，/archives/history 按来源、任务和日期存历史同步日志。若未配置 TG_HUB_ARCHIVES，兼容旧部署，归档保存在 /data/archives。
+SQLite 是可查询的权威索引，文件是原子写入的日志副本，删除请走网页操作，以保证记录和文件一致；历史任务删除不影响实时日志。实际会话与用户数据不可提交 Git。旧版共用 messages 表会迁移为独立历史任务，原先全局暂停的来源不会被自动开启。
 data 挂载保存账号会话、设置、SQLite 数据库和归档，务必独立备份保护，切勿提交至 Git。
 应用无需 Redis、外部数据库或公开 API。
 
 ## 接入顺序
 
 1. 预览 UI，在账号管理填写自己的 Telegram API ID/Hash 并启用个人账号；扫码授权。
-2. 添加归档来源，检查聊天记录。
+2. 添加来源（默认暂停），按需开启实时归档或创建独立历史同步任务，查询、排序和导出。
 3. 配置自己的 Bot Token 和数字用户 ID 白名单；先发送 /start，再转发测试文件。
 4. 各自创建并预览转发规则和定时任务，然后逐个启用。
 5. 确认旧服务已停用相应规则后，才开启同样任务，避免重复。

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 DATA=Path(os.getenv("TG_HUB_DATA","/data"))
 DOWNLOADS=Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
 DB=DATA/"hub.sqlite3"
-DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"max_file_mib":4096}
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
 @contextmanager
 def conn():
@@ -31,7 +31,7 @@ def init():
         c.executescript("""
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,csrf TEXT NOT NULL,expires REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS sources(chat TEXT PRIMARY KEY,title TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,keyword TEXT NOT NULL DEFAULT '',last_id INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS sources(chat TEXT PRIMARY KEY,title TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,keyword TEXT NOT NULL DEFAULT '',last_id INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS messages(chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(chat,mid));
         CREATE INDEX IF NOT EXISTS message_date ON messages(date);
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,account TEXT NOT NULL,peer TEXT NOT NULL,mid INTEGER NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0,total INTEGER NOT NULL DEFAULT 0,path TEXT NOT NULL DEFAULT '',sha256 TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,UNIQUE(account,peer,mid,kind));
@@ -55,6 +55,8 @@ def init():
             c.execute("INSERT OR IGNORE INTO settings VALUES('admin_username',?)",(json.dumps("root"),))
             c.execute("INSERT OR IGNORE INTO settings VALUES('password_is_default',?)",(json.dumps(False),))
     os.chmod(DB,0o600)
+    from . import archive_store
+    archive_store.initialize()
 
 def valid_username(value):
     return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}",value) is not None

@@ -1,6 +1,7 @@
 import json, os, sys, time, subprocess, urllib.request, urllib.error, http.cookiejar
 from pathlib import Path
-from app import db
+from app import db, archive_store
+from datetime import datetime
 from app.engine import parse_link,safe_name,regex_match,UserError,publish,digest,Engine
 assert parse_link("https://t.me/SenPlayerApp/677960")==("SenPlayerApp",677960)
 assert parse_link("https://t.me/c/12345/67")==(-10012345,67)
@@ -17,7 +18,7 @@ p.write_bytes(b"hello");assert publish(p,p.parent,"test.apk",digest(p))==dest
 a=db.enqueue("user","-100123",1,"files");b=db.enqueue("user","-100123",1,"files");assert a["id"]==b["id"]
 e=Engine();e.batches["test"]={"items":[("123",1,"files","a.apk",5),("123",2,"photos","a.jpg",6),("123",3,"texts","a.txt",1)],"mask":0}
 text,buttons=e.batch_ui("test");assert "文件：1" in text and "图片：1" in text and "文字：1" in text
-db.write("INSERT INTO messages(chat,mid,title,date,sender,body,kind) VALUES(?,?,?,?,?,?,?)",("-100123",1,"测试频道","2026-12-30T04:00:00+00:00","测试","<script>safe</script>","texts"))
+archive_store.put("live","","-100123","测试频道",1,datetime.fromisoformat("2026-12-30T04:00:00+00:00"),"测试","<script>safe</script>","texts")
 p=subprocess.Popen([sys.executable,"-m","uvicorn","app.web:app","--host","127.0.0.1","--port","8786","--no-access-log"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 base="http://127.0.0.1:8786"
 opener=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -46,17 +47,17 @@ try:
     request("/api/login",{"username":"root","password":"wrong"},code=401)
     c=json.loads(request("/api/login",{"username":os.environ.get("TG_HUB_ADMIN_USERNAME","root"),"password":os.environ["TG_HUB_ADMIN_PASSWORD"]}))["csrf"]
     data=json.loads(request("/api/dashboard"));assert data["engine"]["user"]=="未配置"
-    request("/api/settings",{"archive_enabled":True},code=403)
-    request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://evil.example",code=403)
-    request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://evil.example",fetch_site="cross-site",code=403)
-    request("/api/settings",{"archive_enabled":True},csrf=c,origin="http://127.0.0.1:8786")
-    request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://rewritten.example:10443",fetch_site="same-origin")
+    request("/api/settings",{"archive_default_retention":9},code=403)
+    request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://evil.example",code=403)
+    request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://evil.example",fetch_site="cross-site",code=403)
+    request("/api/settings",{"archive_default_retention":9},csrf=c,origin="http://127.0.0.1:8786")
+    request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://rewritten.example:10443",fetch_site="same-origin")
     if os.getenv("TG_HUB_PUBLIC_ORIGINS"):
-        request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://hub.example.test:10443")
-        request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://hub.example.test:10444",code=403)
+        request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://hub.example.test:10443")
+        request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://hub.example.test:10444",code=403)
     request("/api/settings",{"bot_enabled":True},csrf=c,code=400)
-    request("/api/settings",{"archive_enabled":True},csrf=c)
-    assert json.loads(request("/api/settings"))["archive_enabled"]
+    request("/api/settings",{"archive_default_retention":9},csrf=c)
+    assert json.loads(request("/api/settings"))["archive_default_retention"]==9
     data=json.loads(request("/api/messages?q=safe"));assert len(data)==1
     results=json.loads(request("/api/messages/search?q=safe"));assert results["total"]==1 and len(results["items"])==1
     results=json.loads(request("/api/messages/search?q=not-found"));assert results["total"]==0 and not results["items"]
@@ -66,6 +67,9 @@ try:
     assert json.loads(request("/api/rules/test",{"include":"abc","exclude":"bad","text":"ABC"},csrf=c))["matches"]
     assert b"TG Hub" in request("/")
     assert b"function navigate" in request("/static/app.js")
+    assert b"function archiveSources" in request("/static/archive.js")
+    assert json.loads(request("/api/archive/info"))["default_retention"]==9
+    assert json.loads(request("/api/messages/search?scope=live"))["total"]==1
     legacy="scheduled_messages:\n- chat_id: '@ExampleBot'\n  message: '/checkin'\n  time: '09:10'\ntransfer_message:\n- source_chat: -10012345\n  target_chat: '@ExampleBot'\n  include_keywords: [test]\n"
     # YAML parser receives normal line breaks rather than literal backslash-n.
     legacy=legacy.replace("\\n","\n")

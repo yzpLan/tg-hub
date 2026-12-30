@@ -2,8 +2,8 @@ import hashlib,json,re
 from croniter import croniter
 from datetime import datetime
 import yaml
-from .engine import UserError, peer_ref
-from . import db
+from .engine import UserError, peer_ref, source_ref
+from . import db, archive_store
 
 def stable_id(kind,value):
     return hashlib.sha256((kind+json.dumps(value,sort_keys=True,ensure_ascii=True)).encode()).hexdigest()[:20]
@@ -31,13 +31,15 @@ def parse(raw):
     # Native JSON export or legacy tg-message and scheduled-message YAML.
     for v in (obj.get("sources") or [])[:300] if isinstance(obj.get("sources"),list) else []:
         try:
-            if isinstance(v,dict):ref=as_ref(v["chat"]);title=str(v.get("title",ref))[:150];key=str(v.get("keyword",""))[:200]
-            else:
-                if str(v).startswith("https://t.me/"):ref=as_ref(str(v).rstrip("/").split("/")[-1])
-                else:ref=as_ref(v)
-                title=ref;key=""
-            sources.append((ref,title,key))
-        except (KeyError,ValueError,UserError):invalid+=1
+            if isinstance(v,dict):
+                ref=str(source_ref(v["chat"]));title=str(v.get("title",ref))[:150];key=str(v.get("keyword",""))[:200]
+                days=v.get("retention_days")
+                if days is not None:
+                    days=int(days)
+                    if not 0<=days<=3650:raise UserError("保留天数无效")
+            else:ref=str(source_ref(v));title=ref;key="";days=None
+            sources.append((ref,title,key,days))
+        except (KeyError,ValueError,TypeError,UserError):invalid+=1
     data=obj.get("rules",obj.get("transfer_message",[]))
     for v in data[:300] if isinstance(data,list) else []:
         try:
@@ -63,8 +65,9 @@ def preview(raw):
     return {"sources":len(s),"rules":len(r),"schedules":len(t),"skipped":i,"credentials_imported":False}
 def apply(raw):
     s,r,t,i=parse(raw)
+    default=archive_store.default_days()
     with db.conn() as c:
-        c.executemany("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled) VALUES(?,?,?,0)",s)
+        c.executemany("INSERT OR IGNORE INTO sources(chat,title,keyword,retention_days,enabled) VALUES(?,?,?,?,0)",[(ref,title,key,default if days is None else days) for ref,title,key,days in s])
         c.executemany("INSERT OR IGNORE INTO rules(id,name,source,target,include,exclude,prefix,enabled) VALUES(?,?,?,?,?,?,?,0)",r)
         c.executemany("INSERT OR IGNORE INTO schedules(id,name,target,message,cron,enabled) VALUES(?,?,?,?,?,0)",t)
     db.log("config","导入配置，所有新增任务默认关闭")

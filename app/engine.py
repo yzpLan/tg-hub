@@ -7,7 +7,7 @@ import qrcode
 import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors
-from . import db
+from . import db, archive_store
 
 KINDS={"files","photos","videos","audios","texts"}
 LABELS={"files":"文件","photos":"图片","videos":"视频","audios":"音频","texts":"文字"}
@@ -20,6 +20,19 @@ def peer_ref(v):
     if re.fullmatch(r"-?[1-9]\d{0,18}",v):return int(v)
     if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}",v):return v.lstrip("@")
     raise UserError("会话 ID 或用户名格式不正确")
+
+def source_ref(value):
+    v=str(value).strip()
+    if not v.startswith(("http://","https://")):return peer_ref(v)
+    u=urlsplit(v)
+    if u.scheme!="https" or u.netloc.lower() not in ("t.me","telegram.me") or u.fragment:raise UserError("请填写 Telegram 消息链接、ID 或用户名")
+    parts=u.path.strip("/").split("/")
+    if len(parts) in (3,4) and parts[0]=="c" and parts[1].isdigit() and all(x.isdigit() for x in parts[2:]):
+        return peer_ref("-100"+parts[1])
+    if len(parts) in (2,3) and all(x.isdigit() for x in parts[1:]):
+        return peer_ref(parts[0])
+    if len(parts)==1 and not parts[0].startswith("+") and parts[0]!="joinchat":return peer_ref(parts[0])
+    raise UserError("请粘贴已加入会话里的消息链接，不支持自动加入邀请链接")
 
 def parse_link(url):
     u=urlsplit(url)
@@ -85,9 +98,9 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.lock=asyncio.Lock()
-        self.busy=None;self.last_minute=None
+        self.busy=None;self.last_minute=None;self.archive_retry={}
     async def start(self):
-        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop())]
+        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop())]
     async def stop(self):
         for t in self.tasks:t.cancel()
         if self.qr_task:self.qr_task.cancel()
@@ -173,7 +186,7 @@ class Engine:
         await self.user.sign_in(password=password);self.user_status="已连接";return self.state()
     async def resolve(self,ref):
         cli=self.require_user()
-        ent=await cli.get_entity(peer_ref(ref))
+        ent=await cli.get_entity(source_ref(ref))
         if getattr(ent,"noforwards",False) or getattr(ent,"left",False) or getattr(ent,"kicked",False):raise UserError("会话受限或未加入")
         return {"chat":str(utils.get_peer_id(ent)),"title":utils.get_display_name(ent)}
     async def dialogs(self):
@@ -187,28 +200,70 @@ class Engine:
         if not msg or restricted(msg,ent):raise UserError("消息不可访问或限制保存")
         # Exact message only, not adjacent unrelated messages.
         return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in kinds(msg)]}
-    async def record(self,msg,chat,title):
-        if restricted(msg):return False
+    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None):
+        if restricted(msg):return None
         kindlist=kinds(msg)
         media=next((k for k in kindlist if k!="texts"),"texts")
         name,size=meta(msg,media) if media!="texts" else ("",0)
         sender=getattr(msg,"sender",None)
         s=utils.get_display_name(sender) if sender else str(getattr(msg,"sender_id","") or "")
-        stamp=msg.date.replace(tzinfo=timezone.utc) if msg.date.tzinfo is None else msg.date.astimezone(timezone.utc)
-        values=(str(chat),msg.id,title,stamp.isoformat(),s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None))
-        with db.conn() as c:
-            inserted=c.execute("INSERT OR IGNORE INTO messages(chat,mid,title,date,sender,body,kind,filename,size,reply_id) VALUES(?,?,?,?,?,?,?,?,?,?)",values).rowcount
-            if not inserted:
-                c.execute("UPDATE messages SET title=?,date=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=? WHERE chat=? AND mid=?",(*values[2:],values[0],values[1]))
-        return bool(inserted)
+        return archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None),require_enabled,generation)
+    async def latest_checkpoint(self,ref):
+        cli=self.require_user()
+        ent=await cli.get_entity(peer_ref(ref))
+        if getattr(ent,"noforwards",False) or getattr(ent,"left",False) or getattr(ent,"kicked",False):raise UserError("会话受限或未加入")
+        async for m in cli.iter_messages(ent,limit=1):return m.id
+        return 0
+    async def archive_projection_loop(self):
+        next_clean=0
+        while True:
+            try:
+                if time.monotonic()>=next_clean:
+                    await asyncio.to_thread(archive_store.clean_retention)
+                    next_clean=time.monotonic()+1800
+                await asyncio.to_thread(archive_store.flush,100)
+            except asyncio.CancelledError:raise
+            except Exception as ex:db.log("archive","归档维护异常："+type(ex).__name__,"warning")
+            await asyncio.sleep(2)
+    async def archive_catchup_loop(self):
+        while True:
+            try:
+                if self.user and self.user_status=="已连接":
+                    for src in db.rows("SELECT * FROM sources WHERE enabled=1"):
+                        if time.monotonic()<self.archive_retry.get(src["chat"],0):continue
+                        try:
+                            cli=self.require_user();ent=await cli.get_entity(peer_ref(src["chat"]))
+                            if getattr(ent,"noforwards",False) or getattr(ent,"left",False) or getattr(ent,"kicked",False):raise UserError("会话受限或未加入")
+                            generation=src["archive_started_at"]
+                            if not generation:continue
+                            tz=archive_store.zone()
+                            cutoff=(datetime.now(tz).date()-timedelta(days=max(0,src["retention_days"]-1))).isoformat() if src["retention_days"] else None
+                            checkpoint=int(src["last_id"] or 0)
+                            async for msg in cli.iter_messages(ent,min_id=checkpoint,reverse=True,limit=1000):
+                                state=db.rows("SELECT enabled,archive_started_at,keyword,retention_days,title FROM sources WHERE chat=?",(src["chat"],))
+                                if not state or not state[0]["enabled"] or state[0]["archive_started_at"]!=generation:break
+                                current=state[0]
+                                if not restricted(msg,ent) and (not cutoff or archive_store.day_for(msg.date,tz)>=cutoff) and (not current["keyword"] or current["keyword"].lower() in (msg.raw_text or "").lower()):
+                                    await self.record(msg,src["chat"],current["title"],require_enabled=True,generation=generation)
+                                db.write("UPDATE sources SET last_id=MAX(last_id,?),last_error='' WHERE chat=? AND enabled=1 AND archive_started_at=?",(msg.id,src["chat"],generation))
+                            db.write("UPDATE sources SET last_error='' WHERE chat=? AND enabled=1 AND archive_started_at=?",(src["chat"],generation))
+                            self.archive_retry.pop(src["chat"],None)
+                        except asyncio.CancelledError:raise
+                        except errors.FloodWaitError as ex:
+                            self.archive_retry[src["chat"]]=time.monotonic()+max(60,ex.seconds)
+                            db.write("UPDATE sources SET last_error=? WHERE chat=?",("Telegram 请求限流，稍后补齐",src["chat"]))
+                        except Exception as ex:
+                            self.archive_retry[src["chat"]]=time.monotonic()+60
+                            db.write("UPDATE sources SET last_error=? WHERE chat=?",("补齐异常："+type(ex).__name__,src["chat"]))
+            except asyncio.CancelledError:raise
+            except Exception as ex:db.log("archive","实时补齐异常："+type(ex).__name__,"warning")
+            await asyncio.sleep(60)
     async def on_user(self,event):
         cfg=db.settings();msg=event.message;chat=str(event.chat_id)
         if restricted(msg,event.chat):return
-        if cfg["archive_enabled"]:
-            src=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1",(chat,))
-            if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
-                await self.record(msg,chat,src[0]["title"])
-                db.write("UPDATE sources SET last_id=MAX(last_id,?) WHERE chat=?",(msg.id,chat))
+        src=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1",(chat,))
+        if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
+            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"])
         if cfg["forward_enabled"]:
             for r in db.rows("SELECT * FROM rules WHERE source=? AND enabled=1",(chat,)):
                 try:
@@ -228,24 +283,22 @@ class Engine:
                         db.finish(key,"uncertain",type(e).__name__);db.log("forward","转发未确认："+type(e).__name__,"warning")
                 except Exception as e:db.log("forward","规则异常："+type(e).__name__,"warning")
     async def on_edit(self,event):
-        if db.settings()["archive_enabled"]:
-            found=db.rows("SELECT title FROM messages WHERE chat=? AND mid=?",(str(event.chat_id),event.id))
-            if found and not restricted(event.message,event.chat):await self.record(event.message,event.chat_id,found[0]["title"])
+        chat=str(event.chat_id)
+        src=db.rows("SELECT title,archive_started_at FROM sources WHERE chat=? AND enabled=1",(chat,))
+        if src and archive_store.has_live(chat,event.id) and not restricted(event.message,event.chat):
+            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"])
     async def on_deleted(self,event):
         if event.chat_id:
-            for mid in event.deleted_ids:db.write("DELETE FROM messages WHERE chat=? AND mid=?",(str(event.chat_id),mid))
-    async def backfill(self,chat,start,end,limit,progress=None):
+            for mid in event.deleted_ids:archive_store.delete_live_message(event.chat_id,mid)
+    async def backfill(self,task,progress=None):
         cli=self.require_user()
-        src=db.rows("SELECT * FROM sources WHERE chat=?",(chat,))
-        if not src:raise UserError("请先添加该归档来源")
+        chat,start,end,limit=task["chat"],task["start"],task["end"],task["scan_limit"]
         ent=await cli.get_entity(peer_ref(chat))
-        if getattr(ent,"noforwards",False):raise UserError("该会话限制保存")
-        tz=ZoneInfo(db.settings()["timezone"])
+        if getattr(ent,"noforwards",False) or getattr(ent,"left",False) or getattr(ent,"kicked",False):raise UserError("该会话受限或未加入")
+        tz=archive_store.zone()
         begin=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc)
         stop=(datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=tz)+timedelta(days=1)).astimezone(timezone.utc)
-        result={"scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
-        reached_begin=False
-        fetched=0
+        result=dict(archive_store.STAT_DEFAULT);reached_begin=False;fetched=0
         async for msg in cli.iter_messages(ent,limit=limit,offset_date=stop):
             fetched+=1
             stamp=msg.date.replace(tzinfo=timezone.utc) if msg.date.tzinfo is None else msg.date.astimezone(timezone.utc)
@@ -253,19 +306,17 @@ class Engine:
             if stamp>=stop:continue
             result["scanned"]+=1
             if restricted(msg,ent):result["skipped_restricted"]+=1
-            elif src[0]["keyword"] and src[0]["keyword"].lower() not in (msg.raw_text or "").lower():result["skipped_keyword"]+=1
+            elif task["keyword"] and task["keyword"].lower() not in (msg.raw_text or "").lower():result["skipped_keyword"]+=1
             else:
-                fresh=await self.record(msg,chat,src[0]["title"])
-                result["count"]+=1
-                result["new" if fresh else "existing"]+=1
+                fresh=await self.record(msg,chat,task["title"],scope="history",batch=task["id"])
+                if fresh is not None:
+                    result["count"]+=1;result["new" if fresh else "existing"]+=1
             if progress:progress(dict(result))
         result["limit_reached"]=fetched>=limit and not reached_begin
         if result["scanned"]==0:
-            # Only examine the most recent message's timestamp; never save it outside the requested range.
             try:
                 async for msg in cli.iter_messages(ent,limit=1):
-                    if not restricted(msg,ent) and msg.date:
-                        result["latest_date"]=msg.date.isoformat()
+                    if not restricted(msg,ent) and msg.date:result["latest_date"]=msg.date.isoformat()
                     break
             except Exception:pass
         if progress:progress(dict(result))
@@ -415,9 +466,7 @@ class Engine:
                             await self.user.send_message(peer_ref(row["target"]),row["message"],link_preview=False)
                             db.finish(key,"sent");db.log("schedule","定时任务发送成功")
                         except Exception as e:db.finish(key,"uncertain",type(e).__name__);db.log("schedule","发送结果未确认："+type(e).__name__,"warning")
-                if now.minute%15==0 and cfg["retention_days"]>0:
-                    cutoff=(datetime.now(timezone.utc)-timedelta(days=cfg["retention_days"])).isoformat()
-                    db.write("DELETE FROM messages WHERE date<?",(cutoff,))
+
             except asyncio.CancelledError:raise
             except Exception as e:db.log("schedule","调度异常："+type(e).__name__,"warning")
             await asyncio.sleep(10)
