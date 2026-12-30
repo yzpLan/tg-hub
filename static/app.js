@@ -8,15 +8,15 @@ const workspaceId=(()=>{const id=new URLSearchParams(location.search).get("works
 const workspaceStatePrefix=workspaceId==="main"?"tghub:":"tghub:"+workspaceId+":";
 let workspaceList=[];
 function apiPath(path){return (workspaceId==="main"||/^\/(login|logout|session|admin\/profile|workspaces)(?:\/|$)/.test(path)?"":"/w/"+workspaceId)+"/api"+path}
-function workspaceName(r){return r.label||(r.username?"@"+r.username:r.name|| (r.id==="main"?"默认账号":"新账号"))}
+function workspaceName(r){return r.label||r.username||r.name||(r.id==="main"?"默认账号":"新账号")}
 function switchWorkspace(id,route="home"){if(!/^(main|[0-9a-f]{16})$/.test(id))return;localStorage.setItem("tghub-workspace",id);location.assign("/?workspace="+encodeURIComponent(id)+"#"+route)}
 function renderWorkspaceSelect(){
  for(const s of [$("#workspace-select"),$("#mobile-workspace-select")]){
  s.replaceChildren();
- for(const r of workspaceList.filter(x=>x.state==="active")){const opt=document.createElement("option");opt.value=r.id;opt.textContent=workspaceName(r)+(r.username&&workspaceName(r)!=="@"+r.username?" · @"+r.username:"");s.append(opt)}
+ for(const r of workspaceList.filter(x=>x.state==="active")){const opt=document.createElement("option");opt.value=r.id;opt.textContent=workspaceName(r);s.append(opt)}
  s.value=workspaceId;
  }
- const current=workspaceList.find(r=>r.id===workspaceId);$("#workspace-detail").textContent=current?.username?"@"+current.username:current?.user_id?"ID "+current.user_id:"尚未登录 Telegram";
+ const current=workspaceList.find(r=>r.id===workspaceId);$("#workspace-detail").textContent=current?.user_id?"ID "+current.user_id:"尚未登录 Telegram";
 }
 async function loadWorkspaces(){workspaceList=await api("/workspaces");renderWorkspaceSelect();return workspaceList}
 async function openWorkspaces(){
