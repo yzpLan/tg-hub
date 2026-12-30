@@ -42,8 +42,8 @@ try:
             time.sleep(.25)
     else:raise RuntimeError("server did not start")
     request("/api/dashboard",code=401)
-    request("/api/login",{"password":"wrong"},code=401)
-    c=json.loads(request("/api/login",{"password":os.environ["TG_HUB_ADMIN_PASSWORD"]}))["csrf"]
+    request("/api/login",{"username":"root","password":"wrong"},code=401)
+    c=json.loads(request("/api/login",{"username":os.environ.get("TG_HUB_ADMIN_USERNAME","root"),"password":os.environ["TG_HUB_ADMIN_PASSWORD"]}))["csrf"]
     data=json.loads(request("/api/dashboard"));assert data["engine"]["user"]=="未配置"
     request("/api/settings",{"archive_enabled":True},code=403)
     request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://evil.example",code=403)

@@ -6,6 +6,8 @@ services:
     user: "${PUID:-1000}:${PGID:-1001}"
     environment:
       TZ: Asia/Shanghai
+      TG_HUB_ADMIN_USERNAME: "${TG_HUB_ADMIN_USERNAME:-root}"
+      TG_HUB_ADMIN_PASSWORD: "${TG_HUB_ADMIN_PASSWORD:-}"
       TG_HUB_DATA: /data
       TG_HUB_DOWNLOADS: /downloads
       TG_HUB_SECURE_COOKIE: "${TG_HUB_SECURE_COOKIE:-0}"

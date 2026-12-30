@@ -14,8 +14,9 @@ function field(label,name,value="",type="text",placeholder=""){return '<label cl
 function checkbox(label,name,checked=false){return '<label class="check"><input name="'+esc(name)+'" type="checkbox" '+(checked?"checked":"")+'>'+esc(label)+'</label>'}
 function formData(form){const out={};for(const e of form.elements){if(!e.name)continue;out[e.name]=e.type==="checkbox"?e.checked:e.value}return out}
 async function api(url,body){let opt={credentials:"same-origin",headers:{}};if(body!==undefined){opt.method="POST";opt.headers={"Content-Type":"application/json","X-CSRF-Token":csrf};opt.body=JSON.stringify(body)}const r=await fetch("/api"+url,opt);const data=await r.json();if(!r.ok){if(r.status===401&&url!=="/login"){showLogin();throw new Error("登录已失效")}let e=data.detail;throw new Error(typeof e==="string"?e:"请检查输入内容")}return data}
-function showLogin(){drawer(false);$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");clearInterval(timer);csrf=""}
-function showApp(){$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");navigate("home")}
+let profile={username:"root",avatar:"",password_is_default:false};
+function showLogin(){drawer(false);closeProfileMenu();if($("#profile-dialog").open)$("#profile-dialog").close();$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");$("#profile-form").reset();clearInterval(timer);csrf="";$("#login-form input[name=username]").value=localStorage.getItem("tghub-username")||"root"}
+function showApp(r){csrf=r.csrf;profile={username:r.username,avatar:"",password_is_default:r.password_is_default};$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");renderProfile();loadProfile().catch(()=>{});navigate("home")}
 function bindForm(id,handler){const f=$(id);if(f)f.onsubmit=async e=>{e.preventDefault();try{await handler(formData(f));}catch(err){toast(err.message)}}}
 function statusPage(data){$("#status").textContent="个人账号："+data.user;$("#status").className="badge "+(data.user==="已连接"?"ok":"")}
 function bindButtons(sel,handler){document.querySelectorAll(sel).forEach(b=>b.onclick=async()=>{try{await handler(b.dataset)}catch(e){toast(e.message)}})}
@@ -26,7 +27,7 @@ $("#menu-toggle").onclick=()=>drawer(!document.body.classList.contains("drawer-o
 $("#nav-backdrop").onclick=()=>drawer(false);
 document.addEventListener("keydown",e=>{if(e.key==="Escape")drawer(false)});
 nav.onclick=e=>{const b=e.target.closest("[data-page]");if(b){navigate(b.dataset.page);drawer(false)}};
-$("#main").addEventListener("click",e=>{const b=e.target.closest("[data-go]");if(b)navigate(b.dataset.go)});
+$("#main").addEventListener("click",e=>{const b=e.target.closest("[data-go]");if(b)navigate(b.dataset.go);if(e.target.closest("[data-profile]"))openProfile()});
 function navigate(p){page=p;clearInterval(timer);refreshVersion++;$("#title").textContent=pages.find(x=>x[0]===p)[2];document.querySelectorAll(".nav-btn").forEach(b=>{b.classList.toggle("active",b.dataset.page===p);if(b.dataset.page===p)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")});$("#main").innerHTML='<div class="card loading"><div class="loading-line"></div><div class="loading-line shorter"></div></div>';window.scrollTo(0,0);render(p).catch(e=>{$("#main").innerHTML=empty(e.message)})}
 async function render(p){const n=refreshVersion;const renderers={home,accounts,archive,downloads,forward,schedule,logs,settings};await renderers[p](n)}
 function put(n,content){if(n!==refreshVersion)return false;$("#main").innerHTML=content;return true}
@@ -94,20 +95,39 @@ async function schedule(n){
 }
 function logRows(r){return r.length?r.map(x=>'<div class="log"><span class="muted">'+esc(dt(x.date))+'</span><span class="badge">'+esc(x.kind)+'</span><span>'+esc(x.detail)+'</span></div>').join(""):empty("暂无运行记录")}
 async function logs(n){const r=await api("/events");if(n!==refreshVersion)return;put(n,card("运行日志",logRows(r.events))+card("发送与转发记录",r.dispatch.length?'<div class="table-wrap"><table><thead><tr><th>时间</th><th>类型</th><th>状态</th><th>结果</th></tr></thead><tbody>'+r.dispatch.map(x=>'<tr><td>'+esc(dt(x.created))+'</td><td>'+esc(x.kind)+'</td><td>'+badge(x.status)+'</td><td>'+esc(x.error)+'</td></tr>').join("")+'</tbody></table></div>':empty("暂无发送记录")))}
-async function settings(n){const c=await api("/settings");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">下载根目录由 Docker Compose 挂载，容器内固定为 /downloads。</p><div class="info-strip">数据、登录会话和数据库都只保存在本地 /data。</div><form id="system-form">'+field("执行时区","timezone",c.timezone)+field("聊天记录保留天数（0=不限）","retention_days",c.retention_days,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+'<button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出不含登录凭据的配置，任务默认禁用，迁移后需要确认。</p><button id="config-export">导出配置 JSON</button><div class="divider"></div><p class="hint">兼容旧版定时签到 YAML、tg-message JSON 和本项目的配置。所有导入项默认停用，凭据不会导入。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("管理密码",'<form id="pw-form">'+field("当前密码","old","","password")+field("新密码（至少12位）","new","","password")+'<button class="primary">修改密码并重新登录</button></form>')+card("关于",'<p>TG Hub 0.1.0 alpha · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
+async function settings(n){const c=await api("/settings");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">下载根目录由 Docker Compose 挂载，容器内固定为 /downloads。</p><div class="info-strip">数据、登录会话和数据库都只保存在本地 /data。</div><form id="system-form">'+field("执行时区","timezone",c.timezone)+field("聊天记录保留天数（0=不限）","retention_days",c.retention_days,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+'<button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出不含登录凭据的配置，任务默认禁用，迁移后需要确认。</p><button id="config-export">导出配置 JSON</button><div class="divider"></div><p class="hint">兼容旧版定时签到 YAML、tg-message JSON 和本项目的配置。所有导入项默认停用，凭据不会导入。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("管理员账号",'<p class="muted">在右上角个人信息中修改头像、用户名及管理员密码。</p><button data-profile="1" class="primary">打开个人信息</button>')+card("关于",'<p>TG Hub 0.1.0 alpha · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
  bindForm("#system-form",async d=>{d.retention_days=Number(d.retention_days);d.max_file_mib=Number(d.max_file_mib);await api("/settings",d);toast("设置已保存")});
- bindForm("#pw-form",async d=>{await api("/password",d);showLogin()});$("#config-export").onclick=()=>location.href="/api/config/export";
+ $("#config-export").onclick=()=>location.href="/api/config/export";
  let importText="";
  $("#import-preview").onclick=async()=>{try{const f=$("#config-file").files[0];if(!f||f.size>120000)throw Error("请选择小于 120 KB 的配置文件");importText=await f.text();const r=await api("/config/import/preview",{content:importText});$("#import-result").textContent="待导入："+r.sources+" 个来源，"+r.rules+" 条转发，"+r.schedules+" 个定时任务，跳过 "+r.skipped+" 项。";$("#import-apply").disabled=false}catch(e){toast(e.message)}};
  $("#config-file").onchange=()=>{$("#import-apply").disabled=true;importText=""};
  $("#import-apply").onclick=async()=>{try{if(!importText)return;await api("/config/import/apply",{content:importText});$("#import-result").textContent="已导入，新增规则均处于关闭状态。";$("#import-apply").disabled=true;importText="";toast("导入完成")}catch(e){toast(e.message)}};
 
 }
-$("#login-form").onsubmit=async e=>{e.preventDefault();try{const r=await api("/login",formData(e.target));csrf=r.csrf;$("#login-error").textContent="";e.target.reset();showApp()}catch(e){$("#login-error").textContent=e.message}}
-$("#logout").onclick=async()=>{try{await api("/logout",{})}finally{showLogin()}}
-$("#mobile-logout").onclick=$("#logout").onclick;
-function applyTheme(light){document.body.classList.toggle("light",light);$("#theme").innerHTML=icon(light?"moon":"sun")+'<span>主题</span>';$("#mobile-theme").innerHTML=icon(light?"moon":"sun");}
-function toggleTheme(){const light=!document.body.classList.contains("light");applyTheme(light);localStorage.setItem("tghub-theme",light?"light":"dark")}
-$("#theme").onclick=toggleTheme;$("#mobile-theme").onclick=toggleTheme;
-applyTheme(localStorage.getItem("tghub-theme")==="light"||(!localStorage.getItem("tghub-theme")&&matchMedia("(prefers-color-scheme: light)").matches))
-api("/session").then(r=>{csrf=r.csrf;showApp()}).catch(()=>showLogin())
+function avatarInto(el){
+ el.replaceChildren();if(profile.avatar&&/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(profile.avatar)){const img=document.createElement("img");img.alt="管理员头像";img.src=profile.avatar;el.append(img)}else el.textContent=(profile.username||"R").charAt(0).toUpperCase()
+}
+function renderProfile(){["#header-avatar","#menu-avatar","#edit-avatar"].forEach(sel=>avatarInto($(sel)));$("#profile-name").textContent=profile.username;$("#default-warning").classList.toggle("hidden",!profile.password_is_default);$("#profile-warning").classList.toggle("hidden",!profile.password_is_default)}
+async function loadProfile(){profile=await api("/admin/profile");renderProfile()}
+function closeProfileMenu(){$("#profile-menu").classList.add("hidden");$("#profile-toggle").setAttribute("aria-expanded","false")}
+function openProfileMenu(){$("#profile-menu").classList.remove("hidden");$("#profile-toggle").setAttribute("aria-expanded","true")}
+$("#profile-toggle").onclick=()=>$("#profile-menu").classList.contains("hidden")?openProfileMenu():closeProfileMenu();
+document.addEventListener("click",e=>{if(!e.target.closest("#profile-menu,#profile-toggle"))closeProfileMenu()});
+document.addEventListener("keydown",e=>{if(e.key==="Escape")closeProfileMenu()});
+async function openProfile(){closeProfileMenu();$("#profile-form").reset();$("#profile-error").textContent="";$("#profile-form input[name=username]").value=profile.username;renderProfile();if(!$("#profile-dialog").open)$("#profile-dialog").showModal();try{await loadProfile();if($("#profile-dialog").open)$("#profile-form input[name=username]").value=profile.username}catch(e){toast(e.message)}}
+$("#open-profile").onclick=openProfile;$("#default-warning").onclick=openProfile;
+$("#profile-close").onclick=()=>$("#profile-dialog").close();$("#profile-dialog").addEventListener("click",e=>{if(e.target===$("#profile-dialog"))$("#profile-dialog").close()});
+$("#open-settings").onclick=()=>{closeProfileMenu();navigate("settings")};$("#open-about").onclick=()=>{closeProfileMenu();navigate("settings");setTimeout(()=>{const cards=[...document.querySelectorAll("#main .card")],c=cards.find(x=>x.querySelector("h2")?.textContent==="关于");if(c)c.scrollIntoView({block:"start"})},350)};
+document.querySelectorAll("[data-icon]").forEach(el=>el.innerHTML=icon(el.dataset.icon));
+async function saveCredentials(d){if(d.new!==d.confirm)throw Error("两次输入的新密码不一致");delete d.confirm;await api("/admin/credentials",d);localStorage.setItem("tghub-username",d.username);showLogin();toast("管理员账号已更新，请重新登录")}
+$("#login-form").onsubmit=async e=>{e.preventDefault();try{const r=await api("/login",formData(e.target));localStorage.setItem("tghub-username",r.username);$("#login-error").textContent="";e.target.reset();showApp(r)}catch(e){$("#login-error").textContent=e.message}};
+$("#profile-form").onsubmit=async e=>{e.preventDefault();try{await saveCredentials(formData(e.target))}catch(err){$("#profile-error").textContent=err.message}};
+$("#avatar-file").onchange=async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>2*1024*1024)throw Error("头像不能超过 2MB");const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file)});const r=await api("/admin/profile/avatar",{content:String(data).split(",")[1]});profile.avatar=r.avatar;renderProfile();toast("头像已更新")}catch(err){toast(err.message||"头像处理失败")}finally{e.target.value=""}};
+$("#avatar-clear").onclick=async()=>{try{const r=await api("/admin/profile/avatar",{content:""});profile.avatar=r.avatar;renderProfile();toast("已恢复默认头像")}catch(err){toast(err.message)}};
+$("#logout").onclick=async()=>{try{await api("/logout",{})}finally{showLogin()}};
+const themeMedia=matchMedia("(prefers-color-scheme: light)");
+function applyTheme(mode){document.body.classList.toggle("light",mode==="light"||(mode==="system"&&themeMedia.matches));$("#theme-select").value=mode}
+const savedTheme=localStorage.getItem("tghub-theme");applyTheme(["light","dark","system"].includes(savedTheme)?savedTheme:"system");
+$("#theme-select").onchange=e=>{localStorage.setItem("tghub-theme",e.target.value);applyTheme(e.target.value)};
+themeMedia.addEventListener("change",()=>{if($("#theme-select").value==="system")applyTheme("system")});
+api("/session").then(r=>showApp(r)).catch(()=>showLogin())

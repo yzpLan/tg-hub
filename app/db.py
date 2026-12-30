@@ -1,4 +1,4 @@
-import hashlib, hmac, json, os, secrets, sqlite3, time
+import hashlib, hmac, json, os, re, secrets, sqlite3, time
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -43,16 +43,22 @@ def init():
         c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status='running'")
         c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
+        c.execute("INSERT OR IGNORE INTO settings VALUES('admin_avatar',?)",(json.dumps(""),))
         if not c.execute("SELECT 1 FROM settings WHERE key='password_hash'").fetchone():
-            initial=os.getenv("TG_HUB_ADMIN_PASSWORD") or secrets.token_urlsafe(24)
-            if len(initial)<12: raise RuntimeError("Admin password must have at least 12 characters")
-            c.execute("INSERT INTO settings VALUES('password_hash',?)",(json.dumps(hash_password(initial)),))
-            if not os.getenv("TG_HUB_ADMIN_PASSWORD"):
-                p=DATA/"initial-admin-password.txt"
-                fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-                with os.fdopen(fd,"w") as f:f.write(initial+"\n")
+            username=os.getenv("TG_HUB_ADMIN_USERNAME") or "root"
+            if not valid_username(username):raise RuntimeError("Invalid initial administrator username")
+            initial=os.getenv("TG_HUB_ADMIN_PASSWORD")
+            if initial and len(initial)<12:raise RuntimeError("Custom initial admin password must have at least 12 characters")
+            values={"admin_username":username,"password_hash":hash_password(initial or "admin"),"password_is_default":not bool(initial)}
+            c.executemany("INSERT OR IGNORE INTO settings VALUES(?,?)",[(k,json.dumps(v)) for k,v in values.items()])
+        else:
+            # Upgrade older password-only databases without resetting their password.
+            c.execute("INSERT OR IGNORE INTO settings VALUES('admin_username',?)",(json.dumps("root"),))
+            c.execute("INSERT OR IGNORE INTO settings VALUES('password_is_default',?)",(json.dumps(False),))
     os.chmod(DB,0o600)
 
+def valid_username(value):
+    return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}",value) is not None
 def hash_password(p):
     salt=secrets.token_hex(16)
     return salt+":"+hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
@@ -67,9 +73,29 @@ def settings():
 def save_settings(data):
     with conn() as c:
         c.executemany("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[(k,json.dumps(v)) for k,v in data.items()])
-def new_session():
+def admin_credentials():
+    keys=("admin_username","password_hash","password_is_default")
+    with conn() as c:return {r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings WHERE key IN (?,?,?)",keys)}
+def change_credentials(expected_hash,expected_username,username,new_hash=None):
+    with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        current={r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings WHERE key IN ('admin_username','password_hash','password_is_default')")}
+        if current["password_hash"]!=expected_hash or current["admin_username"]!=expected_username:return False
+        updates={"admin_username":username}
+        if new_hash is not None:updates.update(password_hash=new_hash,password_is_default=False)
+        c.executemany("UPDATE settings SET value=? WHERE key=?",[(json.dumps(v),k) for k,v in updates.items()])
+        c.execute("DELETE FROM sessions")
+    if new_hash is not None:
+        p=DATA/"initial-admin-password.txt"
+        if p.is_file():p.unlink(missing_ok=True)
+    return True
+def new_session(expected_hash=None,expected_username=None):
     token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(24)
     with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if expected_hash is not None:
+            current={r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings WHERE key IN ('admin_username','password_hash')")}
+            if current["password_hash"]!=expected_hash or current["admin_username"]!=expected_username:return None
         c.execute("DELETE FROM sessions WHERE expires<?",(time.time(),))
         c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),csrf,time.time()+86400*7))
     return token,csrf

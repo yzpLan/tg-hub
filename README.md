@@ -21,7 +21,8 @@ docker compose up -d
 ```
 
 默认仅绑定 127.0.0.1:8786。若需局域网访问，将 TG_HUB_BIND 设置成 NAS 的私有地址。
-首次启动随机管理密码保存在 data/initial-admin-password.txt（权限 0600），登录后修改密码。
+新安装默认管理员用户名 `root`，密码 `admin`。默认密码可以直接登录；界面持续提醒管理员尽快修改（新密码至少12位）。右上角头像菜单的个人信息中可随时修改用户名、密码和本地头像，保存账号凭据后旧登录会话全部失效。
+仅在可信本地网络初始化；如需预设凭据可通过 `TG_HUB_ADMIN_USERNAME` 和 `TG_HUB_ADMIN_PASSWORD`（至少12位）指定，只在全新数据目录初始化时生效。旧版已有密码保持不变，默认用户名为 root。
 如使用 HTTPS 反代，设置 TG_HUB_SECURE_COOKIE=1。不要裸露在公网。
 
 下载挂载可通过 TG_HUB_DOWNLOAD_DIR 指定，容器内部固定 /downloads。

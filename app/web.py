@@ -1,4 +1,4 @@
-import asyncio, html, json, os, re, time, secrets
+import asyncio, base64, binascii, html, io, json, os, re, time, secrets
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -44,45 +44,87 @@ async def security(request,call_next):
 async def user_error(request,e):return JSONResponse({"detail":str(e)},status_code=400)
 @app.get("/healthz")
 async def health():return {"ok":True,"version":"0.1.0"}
-def auth(request:Request):
+def auth_session(request:Request):
     token=request.cookies.get("tghub_session","")
     csrf=db.session(token)
     if not csrf:raise HTTPException(401,"请先登录")
     if request.method not in ("GET","HEAD") and not secrets.compare_digest(request.headers.get("x-csrf-token",""),csrf):
         raise HTTPException(403,"无效的操作令牌")
     return csrf
+def auth(csrf=Depends(auth_session)):
+    return csrf
 
-class Login(BaseModel):password:str=Field(min_length=1,max_length=256)
+class Login(BaseModel):
+    username:str=Field(min_length=1,max_length=32)
+    password:str=Field(min_length=1,max_length=256)
+def session_details(csrf):
+    cfg=db.admin_credentials()
+    return {"csrf":csrf,"username":cfg["admin_username"],"password_is_default":cfg["password_is_default"]}
 @app.post("/api/login")
 async def login(body:Login,request:Request):
     addr=request.client.host
     now=time.monotonic()
     times=[x for x in attempts.get(addr,[]) if now-x<300]
     if len(times)>=8:raise HTTPException(429,"尝试过多，请五分钟后重试")
-    if not await asyncio.to_thread(db.verify_password,body.password,db.settings()["password_hash"]):
-        attempts[addr]=times+[now];raise HTTPException(401,"密码错误")
+    cfg=db.admin_credentials()
+    ok=await asyncio.to_thread(db.verify_password,body.password,cfg["password_hash"])
+    if not (ok and secrets.compare_digest(body.username.encode(),cfg["admin_username"].encode())):
+        attempts[addr]=times+[now];raise HTTPException(401,"用户名或密码错误")
     attempts.pop(addr,None)
-    token,csrf=db.new_session()
-    r=JSONResponse({"csrf":csrf})
+    created=db.new_session(cfg['password_hash'],cfg['admin_username'])
+    if created is None:raise HTTPException(409,"管理员信息已变化，请重新登录")
+    token,csrf=created
+    r=JSONResponse(session_details(csrf))
     r.set_cookie("tghub_session",token,httponly=True,samesite="strict",secure=COOKIE_SECURE,max_age=604800,path="/")
     return r
 @app.get("/api/session")
-async def get_session(csrf=Depends(auth)):return {"csrf":csrf}
+async def get_session(csrf=Depends(auth_session)):return session_details(csrf)
 @app.post("/api/logout")
-async def logout(request:Request,csrf=Depends(auth)):
+async def logout(request:Request,csrf=Depends(auth_session)):
     db.logout(request.cookies["tghub_session"])
-    r=JSONResponse({"ok":True});r.delete_cookie("tghub_session");return r
-class PasswordChange(BaseModel):old:str=Field(min_length=1,max_length=256);new:str=Field(min_length=12,max_length=256)
-@app.post("/api/password")
-async def password_change(body:PasswordChange,csrf=Depends(auth)):
-    if not db.verify_password(body.old,db.settings()["password_hash"]):raise HTTPException(400,"旧密码错误")
-    db.save_settings({"password_hash":db.hash_password(body.new)})
-    db.write("DELETE FROM sessions")
-    p=db.DATA/"initial-admin-password.txt"
-    if p.is_file():p.unlink()
-    return {"ok":True}
+    r=JSONResponse({"ok":True});r.delete_cookie("tghub_session",path="/");return r
+class CredentialChange(BaseModel):
+    username:str=Field(min_length=1,max_length=32)
+    old:str=Field(min_length=1,max_length=256)
+    new:str=Field(default="",max_length=256)
+@app.post("/api/admin/credentials")
+async def credential_change(body:CredentialChange,csrf=Depends(auth_session)):
+    if not db.valid_username(body.username):raise UserError("用户名仅支持字母、数字、点、下划线、横线，最多32位")
+    cfg=db.admin_credentials()
+    if not await asyncio.to_thread(db.verify_password,body.old,cfg["password_hash"]):raise UserError("当前密码错误")
+    if body.new and (len(body.new)<12 or body.new==body.old):raise UserError("新密码至少12位，且必须不同于当前密码")
+    if not body.new and body.username==cfg["admin_username"]:raise UserError("未修改用户名或密码")
+    new_hash=await asyncio.to_thread(db.hash_password,body.new) if body.new else None
+    if not db.change_credentials(cfg["password_hash"],cfg["admin_username"],body.username,new_hash):raise HTTPException(409,"管理员信息已变化，请重新登录")
+    db.log("auth","管理员账号信息已更新")
+    r=JSONResponse({"ok":True});r.delete_cookie("tghub_session",path="/");return r
+@app.get("/api/admin/profile")
+async def admin_profile(csrf=Depends(auth)):
+    cfg=db.settings()
+    return {"username":cfg["admin_username"],"avatar":cfg.get("admin_avatar",""),"password_is_default":cfg["password_is_default"]}
+class AvatarChange(BaseModel):
+    content:str=Field(default="",max_length=2800000)
+def process_avatar(content):
+    from PIL import Image,ImageOps
+    if not content:return ""
+    try:
+        data=base64.b64decode(content,validate=True)
+        if len(data)>2*1024*1024:raise ValueError("size")
+        with Image.open(io.BytesIO(data)) as im:
+            if im.format not in ("PNG","JPEG","WEBP") or im.width*im.height>16000000 or max(im.size)>4096:raise ValueError("format")
+            im.load()
+            clean=ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"),(192,192),method=Image.Resampling.LANCZOS)
+            reencoded=Image.new("RGB",(192,192));reencoded.paste(clean)
+            out=io.BytesIO();reencoded.save(out,format="PNG",optimize=True)
+        return "data:image/png;base64,"+base64.b64encode(out.getvalue()).decode("ascii")
+    except (ValueError,binascii.Error,OSError,Image.DecompressionBombError):raise UserError("请选择 2MB 以内的 PNG、JPEG 或 WebP 图片")
+@app.post("/api/admin/profile/avatar")
+async def admin_avatar(body:AvatarChange,csrf=Depends(auth)):
+    avatar=await asyncio.to_thread(process_avatar,body.content)
+    db.save_settings({"admin_avatar":avatar})
+    return {"avatar":avatar}
 def public_config():
-    cfg=db.settings();cfg.pop("password_hash",None)
+    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None)
     for key in ("api_hash","bot_token","proxy"):
         cfg[key+"_configured"]=bool(cfg.pop(key,None))
     return cfg
@@ -297,7 +339,7 @@ async def events(csrf=Depends(auth)):
 async def config_export(csrf=Depends(auth)):
     config=public_config()
     for k in list(config):
-        if k.endswith("_configured") or k.endswith("_enabled") or k in ("api_id","allowed_ids"):config.pop(k)
+        if k.endswith("_configured") or k.endswith("_enabled") or k in ("api_id","allowed_ids","admin_username","password_is_default","admin_avatar"):config.pop(k)
     dump={"version":1,"settings":config,"sources":db.rows("SELECT chat,title,keyword,0 as enabled FROM sources"),"rules":db.rows("SELECT id,name,source,target,include,exclude,prefix,0 AS enabled FROM rules"),"schedules":db.rows("SELECT id,name,target,message,cron,0 AS enabled FROM schedules")}
     return Response(json.dumps(dump,ensure_ascii=False,indent=2),media_type="application/json",headers={"Content-Disposition":'attachment; filename="tg-hub-config.json"'})
 class ConfigImport(BaseModel):
