@@ -19,10 +19,12 @@ def init_registry(c):
     CREATE UNIQUE INDEX IF NOT EXISTS workspace_user_unique ON workspaces(user_id) WHERE user_id!='';
     CREATE TABLE IF NOT EXISTS workspace_bots(bot_id TEXT PRIMARY KEY,workspace TEXT NOT NULL REFERENCES workspaces(id));
     """)
+    cols={row["name"] for row in c.execute("PRAGMA table_info(workspaces)")}
+    if "state" not in cols:c.execute("ALTER TABLE workspaces ADD COLUMN state TEXT NOT NULL DEFAULT 'active'")
     c.execute("INSERT OR IGNORE INTO workspaces(id,created) VALUES(?,?)",(PRIMARY,main_db.utcnow()))
 
 def rows():
-    return main_db.rows("SELECT * FROM workspaces ORDER BY CASE id WHEN 'main' THEN 0 ELSE 1 END,created,id")
+    return main_db.rows("SELECT * FROM workspaces WHERE state!='deleted' ORDER BY CASE id WHEN 'main' THEN 0 ELSE 1 END,created,id")
 
 def get(wid):
     if not main_db.DB.is_file():return None
@@ -36,7 +38,7 @@ def create(label):
     if len(label)>60:raise WorkspaceError("名称最多 60 字")
     with main_db.conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        if c.execute("SELECT count(*) FROM workspaces").fetchone()[0]>=MAX_WORKSPACES:raise WorkspaceError("最多支持 12 个 Telegram 工作空间")
+        if c.execute("SELECT count(*) FROM workspaces WHERE state!='deleted'").fetchone()[0]>=MAX_WORKSPACES:raise WorkspaceError("最多支持 12 个 Telegram 工作空间")
         wid=secrets.token_hex(8)
         c.execute("INSERT INTO workspaces(id,label,created) VALUES(?,?,?)",(wid,label,main_db.utcnow()))
     return wid
@@ -44,7 +46,7 @@ def create(label):
 def rename(wid,label):
     label=label.strip()
     if len(label)>60:raise WorkspaceError("名称最多 60 字")
-    if not main_db.write("UPDATE workspaces SET label=? WHERE id=?",(label,wid)):raise WorkspaceError("工作空间不存在")
+    if not main_db.write("UPDATE workspaces SET label=? WHERE id=? AND state='active'",(label,wid)):raise WorkspaceError("工作空间不存在")
 
 def identity_folder(identity):
     uid=str(identity["id"])
@@ -58,7 +60,7 @@ def claim_user(wid,identity):
     with main_db.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         row=c.execute("SELECT * FROM workspaces WHERE id=?",(wid,)).fetchone()
-        if not row:raise WorkspaceError("工作空间不存在")
+        if not row or row["state"]!="active":raise WorkspaceError("工作空间不存在或已删除")
         if row["user_id"] and row["user_id"]!=uid:raise WorkspaceError("此工作空间已绑定其他账号，请新建工作空间")
         other=c.execute("SELECT id FROM workspaces WHERE user_id=? AND id!=?",(uid,wid)).fetchone()
         if other:raise WorkspaceError("这个 Telegram 账号已在其他工作空间登录，请切换使用")
@@ -113,3 +115,85 @@ def move_storage(wid,db_mod,archives_mod):
         except BaseException:
             for dst,src in reversed(moves):dst.rename(src)
             raise
+
+def begin_delete(wid):
+    with main_db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT * FROM workspaces WHERE id=? AND state!='deleted'",(wid,)).fetchone()
+        if not row:raise WorkspaceError("工作空间不存在")
+        if row["state"]=="active" and c.execute("SELECT count(*) FROM workspaces WHERE state='active'").fetchone()[0]<=1:
+            raise WorkspaceError("至少保留一个工作空间，请先添加另一个账号")
+        c.execute("UPDATE workspaces SET state='deleting' WHERE id=?",(wid,))
+        return dict(row)
+
+def cancel_delete(wid):
+    main_db.write("UPDATE workspaces SET state='active' WHERE id=? AND state='deleting'",(wid,))
+
+def finish_delete(wid):
+    with main_db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM workspace_bots WHERE workspace=?",(wid,))
+        if wid==PRIMARY:
+            c.execute("UPDATE workspaces SET state='deleted',label='',folder='',user_id='',username='',name='' WHERE id=?",(wid,))
+        else:c.execute("DELETE FROM workspaces WHERE id=? AND state='deleting'",(wid,))
+
+def checked_path(base,path):
+    if base.resolve()!=base or path.resolve()!=path or path==base or not path.is_relative_to(base):
+        raise WorkspaceError("数据路径异常，拒绝删除")
+    return path
+
+def purge(row,delete_downloads):
+    """Erase only the explicitly selected, stopped account. Keep Web auth.
+    Failed deletions stay stopped and visible for authenticated retry.
+    """
+    import shutil
+    wid=row["id"];folder=row["folder"]
+    ar,dr=base_paths();olda,oldd=locations(wid)
+    if wid!=PRIMARY and not re.fullmatch(r"[0-9a-f]{16}",wid):raise WorkspaceError("无效工作空间")
+    if folder and not re.fullmatch(r"[A-Za-z0-9_]+ \[[1-9]\d{0,19}\]",folder):raise WorkspaceError("无效账号目录")
+    def remove(base,p):
+        checked_path(base,p)
+        if p.exists():
+            if not p.is_dir():raise WorkspaceError("数据目录异常")
+            shutil.rmtree(p)
+    def retain(base,p,suffix=None):
+        checked_path(base,p)
+        if not p.exists():return
+        if not p.is_dir():raise WorkspaceError("下载目录异常")
+        if not any(p.iterdir()):p.rmdir();return
+        target=base/"已保留下载"/((folder or "未登录")+" ["+wid+"]")
+        if suffix:target=target/suffix
+        checked_path(base,target);target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if target.exists():raise WorkspaceError("保留下载目录已存在，拒绝覆盖")
+        p.rename(target)
+    if folder:
+        remove(ar,ar/folder)
+        if delete_downloads:remove(dr,dr/folder)
+        else:retain(dr,dr/folder)
+    if wid==PRIMARY:
+        for kind in ARCHIVE_KINDS:remove(ar,ar/kind)
+        for kind in DOWNLOAD_KINDS:
+            if delete_downloads:remove(dr,dr/kind)
+            else:retain(dr,dr/kind,kind)
+        names=("sources","messages","jobs","rules","schedules","dispatch","events","archive_folders","archive_records","archive_dirty","archive_file_stats","archive_hidden","archive_suppressed","archive_tasks")
+        keep=(*GLOBAL_KEYS,"admin_username","admin_avatar","password_hash","password_is_default")
+        with main_db.conn() as c:
+            c.execute("PRAGMA secure_delete=ON")
+            c.execute("BEGIN IMMEDIATE")
+            existing={x["name"] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for name in names:
+                if name in existing:c.execute("DELETE FROM "+name)
+            c.execute("DELETE FROM settings WHERE key NOT IN ("+",".join("?" for _ in keep)+")",keep)
+        for p in main_db.DATA.iterdir():
+            if re.fullmatch(r"(?:user|bot-[0-9]+)\.session(?:-journal|-wal|-shm)?",p.name):
+                if p.is_symlink() or not p.is_file():raise WorkspaceError("登录会话路径异常")
+                p.unlink()
+        backup=main_db.DATA/".migrations"/"alpha13-before-workspaces.sqlite3"
+        if backup.is_file() and not backup.is_symlink():backup.unlink()
+        main_db.init(storage=False)
+    else:
+        remove(ar,olda)
+        if delete_downloads:remove(dr,oldd)
+        else:retain(dr,oldd,"未登录下载")
+        remove(main_db.DATA,main_db.DATA/"accounts"/wid)
+    finish_delete(wid)

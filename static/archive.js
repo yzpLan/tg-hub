@@ -55,9 +55,9 @@ async function archive(n){
 async function archiveSources(n,body){
  const {sources,meta:info}=await api("/archive/source-state?check=true");if(!archiveHere(n,"sources"))return;
  const draft=stateGet("archive-source-draft",{ref:"",title:"",keyword:"",dialog:""});
- body.innerHTML=card("添加采集来源",'<p class="hint">选择会话或粘贴一条 Telegram 消息链接，自动解析 ID。添加后默认暂停，由下方列表单独开启实时归档。</p><form id="source-add-form"><div class="source-picker"><label>选择会话<select id="source-dialogs"><option value="">点击刷新读取会话</option></select></label><button id="source-refresh" type="button">刷新</button></div><div id="source-dialog-hint" class="hint"></div><div class="source-fields"><div><label class="field">会话 ID / 用户名 / 消息链接<input name="ref" required placeholder="https://t.me/频道名/123 或 -100…" value="'+esc(draft.ref||"")+'"></label><div class="row"><button id="source-resolve" type="button" class="text-button">解析会话</button><span id="source-resolve-state" class="hint"></span></div></div>'+field("显示名称（可选）","title",draft.title||"")+field("包含关键词（可选）","keyword",draft.keyword||"")+'</div><div class="row"><button class="primary">添加来源</button><span class="hint">新来源默认保留 '+esc(archiveDays(info.default_retention))+'，可在编辑时修改。</span></div></form>')+card("已添加来源",'<p class="hint">打开某个来源的归档开关后，自动保存开启期间的新消息。暂停不会补采暂停期间的消息，已存实时记录仍按保留期清理。</p><div id="archive-source-list"></div><div class="hint" id="source-pending"></div>');
+ body.innerHTML=card("添加采集来源",'<p class="hint">选择会话或粘贴一条 Telegram 消息链接，自动解析 ID。添加后默认暂停，由下方列表单独开启实时归档。</p><form id="source-add-form"><div class="source-picker"><label>选择会话<select id="source-dialogs"><option value="">点击刷新读取会话</option></select></label><button id="source-refresh" type="button">刷新</button></div><div id="source-dialog-hint" class="hint"></div><div class="source-fields"><div><label class="field">会话 ID / 用户名 / 消息链接<input name="ref" required placeholder="https://t.me/频道名/123 或 -100…" value="'+esc(draft.ref||"")+'"></label><div class="row"><button id="source-resolve" type="button" class="text-button">解析会话</button><span id="source-resolve-state" class="hint"></span></div></div>'+field("显示名称（可选）","title",draft.title||"")+field("包含关键词（可选）","keyword",draft.keyword||"")+'</div><div class="row"><button class="primary">添加来源</button><span class="hint">新来源默认保留 '+esc(archiveDays(info.default_retention))+'，可在编辑时修改。</span></div></form>')+card("已添加来源",'<p class="hint">打开某个来源的归档开关后，自动保存开启期间的新消息。暂停不会补采暂停期间的消息，已存实时记录仍按保留期清理。</p><div class="source-batch-bar"><label class="batch-select-all"><input id="source-select-all" type="checkbox">全选</label><span id="source-selected-count" class="hint">已选 0 项</span><select id="source-batch-action" aria-label="批量操作"><option value="enable">开启归档</option><option value="pause">暂停归档</option><option value="retention">修改保留天数</option><option value="clear">清理实时归档</option><option value="remove">移除来源</option></select><button id="source-batch-run" type="button" disabled>批量执行</button></div><div id="source-batch-result" class="hint" role="status"></div><div id="archive-source-list"></div><div class="hint" id="source-pending"></div>');
  const form=$("#source-add-form"),select=$("#source-dialogs");
- let dialogs=archiveDialogsCache||[],dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false;
+ let dialogs=archiveDialogsCache||[],dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false;const selected=new Set();let batchBusy=false;
  function saveDraft(){stateSet("archive-source-draft",{...formData(form),dialog:dialogSelected})}
  form.addEventListener("input",saveDraft);
  async function loadDialogs(){
@@ -88,9 +88,40 @@ async function archiveSources(n,body){
   if(polling||!archiveHere(n,"sources"))return;polling=true;
   try{const {sources:data,meta}=await api("/archive/source-state");applySnapshot(data,meta)}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{polling=false}
  }
+ function syncSelection(){
+  const ids=new Set(rows.map(x=>x.chat));for(const id of selected)if(!ids.has(id))selected.delete(id);
+  const all=$("#source-select-all");all.checked=rows.length>0&&selected.size===rows.length;all.indeterminate=selected.size>0&&selected.size<rows.length;all.disabled=batchBusy||!rows.length;
+  $("#source-selected-count").textContent="已选 "+selected.size+" 项";
+  $("#source-batch-run").disabled=batchBusy||!selected.size;
+  $("#source-batch-action").disabled=batchBusy;
+  document.querySelectorAll("[data-source-select]").forEach(x=>{x.checked=selected.has(x.dataset.sourceSelect);x.disabled=batchBusy});
+ }
+ $("#source-select-all").onchange=e=>{selected.clear();if(e.target.checked)rows.forEach(x=>selected.add(x.chat));syncSelection()};
+ async function executeBatch(chats,action,extra={}){
+  if(batchBusy)return;batchBusy=true;syncSelection();$("#source-batch-result").textContent="正在处理 "+chats.length+" 项，请稍候…";
+  try{
+   let result={success:0,failed:0,results:[]};
+   for(let i=0;i<chats.length;i+=300){const r=await api("/sources/batch",{chats:chats.slice(i,i+300),action,...extra});result.success+=r.success;result.failed+=r.failed;result.results.push(...r.results)}
+   if(!archiveHere(n,"sources"))return;
+   const failures=result.results.filter(x=>!x.ok);
+   result.results.filter(x=>x.ok).forEach(x=>selected.delete(x.chat));
+   $("#source-batch-result").textContent="完成 "+result.success+" 项"+(result.failed?"，失败 "+result.failed+" 项："+failures.map(x=>(rows.find(r=>r.chat===x.chat)?.title||x.chat)+"："+x.error).join("；"):"");
+   toast("批量操作完成："+result.success+" 成功"+(result.failed?"，"+result.failed+" 失败":""));
+   await refreshRows();
+  }finally{batchBusy=false;if(archiveHere(n,"sources"))syncSelection()}
+ }
+ $("#source-batch-run").onclick=()=>{
+  if(!selected.size||batchBusy)return;const chats=[...selected],action=$("#source-batch-action").value,count=chats.length;
+  const go=d=>executeBatch(chats,action,d);
+  if(action==="retention"){const m=archiveModal("批量修改保留天数","<p>将 "+count+" 个来源设为同一保留期限。缩短期限会清理超期实时记录。</p>"+field("实时归档保留天数（0=永久）","retention_days",info.default_retention,"number"),"确认修改",d=>go({retention_days:Number(d.retention_days)}));const inp=m.querySelector('input[name=retention_days]');inp.min="0";inp.max="3650";inp.required=true}
+  else if(action==="clear")archiveModal("批量清理实时归档","<p>清理 "+count+" 个来源的本地实时记录，不影响历史同步或原消息。</p>"+field("开始日期（留空不限）","start","","date")+field("结束日期（留空不限）","end","","date")+'<p class="hint">均留空会清除选中来源的全部实时归档。</p>',"确认清理",d=>go({start:d.start||null,end:d.end||null}),true);
+  else if(action==="remove")archiveModal("批量移除来源","<p>移除 "+count+" 个来源并停止实时归档。</p>"+checkbox("同时删除这些来源的本地实时与历史记录","erase",false),"确认移除",d=>go({erase:d.erase}),true);
+  else archiveModal(action==="enable"?"批量开启归档":"批量暂停归档","<p>确认处理选中的 "+count+" 个来源？</p>","确认",()=>go({}));
+ };
  function drawRows(){
   if(!archiveHere(n,"sources"))return;
-  $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap"><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></td><td class="wrap">'+esc(x.keyword||"全部")+'</td><td>'+esc(archiveDays(x.retention_days))+'</td><td><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-source-stats="'+esc(x.chat)+'">'+archiveSourceStats(x)+'</td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty("尚未添加来源");
+  $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap source-table"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap source-name-cell"><div class="source-name"><input type="checkbox" data-source-select="'+esc(x.chat)+'" aria-label="选择 '+esc(x.title)+'"><div><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></div></div></td><td class="wrap" data-label="关键词">'+esc(x.keyword||"全部")+'</td><td data-label="保留天数">'+esc(archiveDays(x.retention_days))+'</td><td data-label="实时归档"><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-label="已归档 / 最近采集" data-source-stats="'+esc(x.chat)+'">'+archiveSourceStats(x)+'</td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty("尚未添加来源");
+  document.querySelectorAll("[data-source-select]").forEach(el=>el.onchange=()=>{if(el.checked)selected.add(el.dataset.sourceSelect);else selected.delete(el.dataset.sourceSelect);syncSelection()});syncSelection();
   document.querySelectorAll("[data-source-toggle]").forEach(el=>el.onchange=async()=>{const desired=el.checked;el.disabled=true;try{await api("/sources/"+encodeURIComponent(el.dataset.sourceToggle)+"/toggle",{enabled:desired});toast(desired?"实时归档已开启":"实时归档已暂停");await refreshRows()}catch(err){el.checked=!desired;toast(err.message)}finally{el.disabled=false}});
   bindButtons("[data-source-view]",d=>{navigate("archive","records",true,{chat:d.sourceView,sender:"",q:"",scope:"live",range:"all",task:"",sort:"desc",offset:0})});
   bindButtons("[data-source-clear]",d=>{const x=rows.find(r=>r.chat===d.sourceClear);if(x)archiveClearLive(x,refreshRows)});

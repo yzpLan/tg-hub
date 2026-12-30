@@ -106,8 +106,49 @@ try:
     request(path+"/archive/clear-live",{"chat":"-100123"},csrf)
     assert request(path+"/messages/search")["total"]==0
     assert request("/api/messages/search")["total"]==1
+    # Batch operations are scoped to the selected source IDs, not other workspaces.
+    request(path+"/config/import/apply",{"content":json.dumps({"sources":[{"chat":"-100777","title":"batch A"},{"chat":"-100778","title":"keep B"}]})},csrf)
+    r=request(path+"/sources/batch",{"chats":["-100777","-100999"],"action":"retention","retention_days":33},csrf)
+    assert r["success"]==1 and r["failed"]==1,r
+    sources={x["chat"]:x for x in request(path+"/sources")}
+    assert sources["-100777"]["retention_days"]==33 and sources["-100778"]["retention_days"]!=33
+    assert request("/api/sources")[0]["retention_days"]!=33
+    assert request(path+"/sources/batch",{"chats":["-100777"],"action":"pause"},csrf)["success"]==1
+    assert request(path+"/sources/batch",{"chats":["-100777"],"action":"remove"},csrf)["success"]==1
+    assert {x["chat"] for x in request(path+"/sources")}=={"-100123","-100778"}
+    request(path+"/sources/batch",{"chats":["-100778"],"action":"remove"},status=403)
+    # Delete a third workspace completely, verify wrong password and CSRF.
+    third=request("/api/workspaces",{"label":"delete QA"},csrf)["id"]
+    td,ta=modules(third)
+    (td.DOWNLOADS/"files"/"remove.txt").write_text("temporary QA")
+    ta.put("live","","-100123","QA",1,datetime.now(timezone.utc),"QA","temporary QA","texts")
+    ta.flush(100)
+    delete="/api/workspaces/"+third+"/delete"
+    request(delete,{"password":"wrong"},csrf,status=403)
+    request(delete,{"password":"admin"},status=403)
+    assert td.DB.exists()
+    assert request(delete,{"password":"admin","delete_downloads":True},csrf)["ok"]
+    assert not td.DATA.exists() and not ta.ROOT.exists() and not td.DOWNLOADS.exists()
+    request("/w/"+third+"/api/dashboard",status=404)
+    # Primary account is deletable while another remains; global auth survives.
+    assert request("/api/workspaces/main/delete",{"password":"admin"},csrf)["ok"]
+    assert not archive_store.ROOT.exists()
+    retained=reg.base_paths()[1]/"已保留下载"/"firstuser [1001] [main]"/"files"/"existing.txt"
+    assert retained.is_file()
+    assert request("/api/session")["csrf"]==csrf
+    request("/api/dashboard",status=404)
+    assert request(path+"/sources")[0]["chat"]
+    assert request("/api/workspaces/"+wid+"/delete",{"password":"admin"},csrf,status=400)
+    assert len(request("/api/workspaces"))==1
     request(path+"/logout",{},csrf)
-    request("/api/dashboard",status=401)
     request(path+"/dashboard",status=401)
+    csrf=request("/api/login",{"username":"root","password":"admin"})["csrf"]
 finally:stop(p)
-print("PASS: independent SQLite/archives/downloads/rules/schedules, SSE, exports, shared authentication and settings, duplicate protection, directory migration, restart and cross-workspace deletion isolation")
+p=start()
+try:
+    assert request("/api/session")["csrf"]==csrf
+    assert [r["id"] for r in request("/api/workspaces")]==[wid]
+    assert request(path+"/sources")
+    request("/api/dashboard",status=404)
+finally:stop(p)
+print("PASS: isolated accounts, secure workspace deletion (including primary), retained downloads, CSRF/password, restart, batch source operations")

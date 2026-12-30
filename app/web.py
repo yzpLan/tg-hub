@@ -289,6 +289,8 @@ async def source_events(request:Request,csrf=Depends(auth)):
     async def stream():
         previous="";heartbeat=0;session_check=0
         while not await request.is_disconnected():
+            row=registry.get(db.WORKSPACE_ID)
+            if not row or row["state"]!="active":break
             now=time.monotonic()
             if now>=session_check:
                 if not shared_db.session(token):break
@@ -343,6 +345,40 @@ async def source_remove(chat:str,body:RemoveSource,csrf=Depends(auth)):
     if n=="busy":raise UserError("此会话有正在运行的历史任务，请完成后再清理")
     if body.erase:await asyncio.to_thread(archive_store.flush,500)
     return {"ok":True,"deleted_records":n}
+class SourceBatch(BaseModel):
+    chats:list[str]=Field(min_length=1,max_length=300)
+    action:str
+    retention_days:int|None=Field(default=None,ge=0,le=3650)
+    start:date|None=None
+    end:date|None=None
+    erase:bool=False
+
+@app.post("/api/sources/batch")
+async def batch_sources(body:SourceBatch,csrf=Depends(auth)):
+    if body.action not in ("enable","pause","retention","clear","remove"):raise UserError("无效批量操作")
+    if body.action=="retention" and body.retention_days is None:raise UserError("请填写保留天数")
+    if body.start and body.end and body.start>body.end:raise UserError("开始日期不能晚于结束日期")
+    results=[]
+    for chat in dict.fromkeys(body.chats):
+        try:
+            if not db.rows("SELECT 1 FROM sources WHERE chat=?",(chat,)):raise UserError("来源不存在")
+            if body.action in ("enable","pause"):
+                await source_toggle(chat,Toggle(enabled=body.action=="enable"),csrf)
+            elif body.action=="retention":
+                db.write("UPDATE sources SET retention_days=? WHERE chat=?",(body.retention_days,chat))
+            elif body.action=="clear":
+                await asyncio.to_thread(archive_store.clear_live,chat,str(body.start or ""),str(body.end or ""))
+            elif body.action=="remove":
+                n=await asyncio.to_thread(archive_store.remove_source,chat,body.erase)
+                if n=="busy":raise UserError("存在运行中的历史任务")
+                if n is None:raise UserError("来源不存在")
+            results.append({"chat":chat,"ok":True})
+        except UserError as ex:results.append({"chat":chat,"ok":False,"error":str(ex)})
+        except Exception as ex:results.append({"chat":chat,"ok":False,"error":"操作失败："+type(ex).__name__})
+    if body.action=="retention":await asyncio.to_thread(archive_store.clean_retention)
+    if body.action in ("retention","clear","remove"):await asyncio.to_thread(archive_store.flush,500)
+    return {"results":results,"success":sum(x["ok"] for x in results),"failed":sum(not x["ok"] for x in results)}
+
 def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
     args=[];where=["NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid)"]
     tz=ZoneInfo(db.settings()["timezone"])

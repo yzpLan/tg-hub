@@ -25,11 +25,12 @@ def conn():
         c.rollback();raise
     finally:c.close()
 
-def init():
+def init(storage=True):
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
-    DOWNLOADS.mkdir(mode=0o700,parents=True,exist_ok=True)
-    for name in ["files","photos","videos","audios","texts"]:
-        (DOWNLOADS/name).mkdir(mode=0o700,exist_ok=True)
+    if storage:
+        DOWNLOADS.mkdir(mode=0o700,parents=True,exist_ok=True)
+        for name in ["files","photos","videos","audios","texts"]:
+            (DOWNLOADS/name).mkdir(mode=0o700,exist_ok=True)
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript("""
@@ -62,8 +63,9 @@ def init():
             c.execute("INSERT OR IGNORE INTO settings VALUES('admin_username',?)",(json.dumps("root"),))
             c.execute("INSERT OR IGNORE INTO settings VALUES('password_is_default',?)",(json.dumps(False),))
     os.chmod(DB,0o600)
-    from . import archive_store
-    archive_store.initialize()
+    if storage:
+        from . import archive_store
+        archive_store.initialize()
 
 def valid_username(value):
     return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}",value) is not None

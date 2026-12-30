@@ -11,9 +11,11 @@ function apiPath(path){return (workspaceId==="main"||/^\/(login|logout|session|a
 function workspaceName(r){return r.label||r.name||(r.username?"@"+r.username:r.id==="main"?"默认账号":"新账号")}
 function switchWorkspace(id,route="home"){if(!/^(main|[0-9a-f]{16})$/.test(id))return;localStorage.setItem("tghub-workspace",id);location.assign("/?workspace="+encodeURIComponent(id)+"#"+route)}
 function renderWorkspaceSelect(){
- const s=$("#workspace-select");s.replaceChildren();
- for(const r of workspaceList){const opt=document.createElement("option");opt.value=r.id;opt.textContent=workspaceName(r)+(r.username&&workspaceName(r)!=="@"+r.username?" · @"+r.username:"");s.append(opt)}
+ for(const s of [$("#workspace-select"),$("#mobile-workspace-select")]){
+ s.replaceChildren();
+ for(const r of workspaceList.filter(x=>x.state==="active")){const opt=document.createElement("option");opt.value=r.id;opt.textContent=workspaceName(r)+(r.username&&workspaceName(r)!=="@"+r.username?" · @"+r.username:"");s.append(opt)}
  s.value=workspaceId;
+ }
  const current=workspaceList.find(r=>r.id===workspaceId);$("#workspace-detail").textContent=current?.username?"@"+current.username:current?.user_id?"ID "+current.user_id:"尚未登录 Telegram";
 }
 async function loadWorkspaces(){workspaceList=await api("/workspaces");renderWorkspaceSelect();return workspaceList}
@@ -28,12 +30,29 @@ function drawWorkspaces(){
   const strong=document.createElement("strong");strong.textContent=workspaceName(r)+(r.id===workspaceId?"（当前）":"");
   const small=document.createElement("small");small.textContent=[r.username?"@"+r.username:"",r.user_id?"ID "+r.user_id:"",r.status,r.folder?"目录："+r.folder:""].filter(Boolean).join(" · ");
   title.append(strong,small);const actions=document.createElement("div");actions.className="row";
-  const rename=document.createElement("button");rename.type="button";rename.textContent="重命名";rename.onclick=()=>{const input=prompt("工作空间显示名称（留空自动显示 Telegram 名称）",r.label);if(input===null)return;api("/workspaces/"+r.id+"/rename",{label:input}).then(async()=>{await loadWorkspaces();drawWorkspaces();toast("名称已保存")}).catch(e=>toast(e.message))};
-  const choose=document.createElement("button");choose.type="button";choose.textContent=r.id===workspaceId?"当前账号":"切换";choose.disabled=r.id===workspaceId||r.status==="启动异常";choose.onclick=()=>switchWorkspace(r.id);
-  actions.append(rename,choose);row.append(title,actions);list.append(row);
+  const rename=document.createElement("button");rename.type="button";rename.textContent="重命名";rename.disabled=r.state!=="active";rename.onclick=()=>{const input=prompt("工作空间显示名称（留空自动显示 Telegram 名称）",r.label);if(input===null)return;api("/workspaces/"+r.id+"/rename",{label:input}).then(async()=>{await loadWorkspaces();drawWorkspaces();toast("名称已保存")}).catch(e=>toast(e.message))};
+  const choose=document.createElement("button");choose.type="button";choose.textContent=r.id===workspaceId?"当前账号":"切换";choose.disabled=r.id===workspaceId||r.status==="启动异常"||r.state!=="active";choose.onclick=()=>switchWorkspace(r.id);
+  const del=document.createElement("button");del.type="button";del.className="danger";del.textContent=r.state==="deleting"?"重试删除":"删除";del.disabled=r.status==="删除处理中"||(r.state==="active"&&workspaceList.filter(x=>x.state==="active").length<=1);
+  del.title=del.disabled&&r.state==="active"?"至少保留一个工作空间，请先添加其他账号":"删除该工作空间";
+  del.onclick=()=>openWorkspaceDelete(r);
+  actions.append(rename,choose,del);row.append(title,actions);list.append(row);
  }
 }
-$("#workspace-select").onchange=e=>{if(e.target.value!==workspaceId)switchWorkspace(e.target.value)};
+let workspaceDeleting=null;
+function openWorkspaceDelete(r){
+ workspaceDeleting=r;const form=$("#workspace-delete-form");form.reset();$("#workspace-delete-name").textContent=workspaceName(r);$("#workspace-delete-error").textContent="";$("#workspace-delete-confirm").disabled=false;$("#workspace-delete-dialog").showModal();form.elements.password.focus();
+}
+$("#workspace-delete-close").onclick=()=>$("#workspace-delete-dialog").close();
+$("#workspace-delete-cancel").onclick=()=>$("#workspace-delete-dialog").close();
+$("#workspace-delete-dialog").addEventListener("close",()=>{$("#workspace-delete-form").reset();workspaceDeleting=null});
+$("#workspace-delete-form").onsubmit=async e=>{
+ e.preventDefault();if(!workspaceDeleting)return;const wid=workspaceDeleting.id,form=e.target,b=$("#workspace-delete-confirm");if(b.disabled)return;b.disabled=true;$("#workspace-delete-error").textContent="";
+ try{const out=await api("/workspaces/"+wid+"/delete",{password:form.elements.password.value,delete_downloads:form.elements.delete_downloads.checked});form.reset();$("#workspace-delete-dialog").close();if(wid===workspaceId){switchWorkspace(out.remaining[0]);return}await loadWorkspaces();drawWorkspaces();toast("工作空间已删除")}
+ catch(err){$("#workspace-delete-error").textContent=err.message;form.elements.password.value="";form.elements.password.focus()}
+ finally{b.disabled=false}
+};
+for(const s of [$("#workspace-select"),$("#mobile-workspace-select")])s.onchange=e=>{if(e.target.value!==workspaceId)switchWorkspace(e.target.value)};
+$("#mobile-workspace-manage").onclick=()=>openWorkspaces().catch(e=>toast(e.message));
 $("#workspace-manage").onclick=()=>openWorkspaces().catch(e=>toast(e.message));
 $("#workspace-close").onclick=()=>$("#workspace-dialog").close();
 $("#workspace-add-form").onsubmit=async e=>{e.preventDefault();const b=$("#workspace-add");if(b.disabled)return;b.disabled=true;try{const r=await api("/workspaces",{label:$("#workspace-label").value});switchWorkspace(r.id,"accounts")}catch(err){toast(err.message);b.disabled=false}};
@@ -51,8 +70,8 @@ function checkbox(label,name,checked=false){return '<label class="check"><input 
 function formData(form){const out={};for(const e of form.elements){if(!e.name)continue;out[e.name]=e.type==="checkbox"?e.checked:e.value}return out}
 async function api(url,body){let opt={credentials:"same-origin",headers:{}};if(body!==undefined){opt.method="POST";opt.headers={"Content-Type":"application/json","X-CSRF-Token":csrf};opt.body=JSON.stringify(body)}const r=await fetch(apiPath(url),opt);const data=await r.json();if(!r.ok){if(r.status===401&&url!=="/login"){showLogin();throw new Error("登录已失效")}let e=data.detail;throw new Error(typeof e==="string"?e:"请检查输入内容")}return data}
 let profile={username:"root",avatar:"",password_is_default:false};
-function showLogin(){if($("#workspace-dialog").open)$("#workspace-dialog").close();closeArchiveStream();archiveDialogsCache=null;drawer(false);closeProfileMenu();if($("#profile-dialog").open)$("#profile-dialog").close();$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");$("#profile-form").reset();clearInterval(timer);csrf="";$("#login-form input[name=username]").value=localStorage.getItem("tghub-username")||"root"}
-async function showApp(r){csrf=r.csrf;try{const list=await loadWorkspaces();if(!list.some(x=>x.id===workspaceId)){switchWorkspace("main");return}localStorage.setItem("tghub-workspace",workspaceId)}catch(e){toast(e.message)}profile={username:r.username,avatar:"",password_is_default:r.password_is_default};$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");renderProfile();loadProfile().catch(()=>{});api("/account/state").then(statusPage).catch(()=>{});const [p,sub]=readRoute();navigate(p,sub,false)}
+function showLogin(){if($("#workspace-delete-dialog").open)$("#workspace-delete-dialog").close();if($("#workspace-dialog").open)$("#workspace-dialog").close();closeArchiveStream();archiveDialogsCache=null;drawer(false);closeProfileMenu();if($("#profile-dialog").open)$("#profile-dialog").close();$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");$("#profile-form").reset();clearInterval(timer);csrf="";$("#login-form input[name=username]").value=localStorage.getItem("tghub-username")||"root"}
+async function showApp(r){csrf=r.csrf;try{const list=await loadWorkspaces();if(!list.some(x=>x.id===workspaceId&&x.state==="active")){const next=list.find(x=>x.state==="active");if(next){switchWorkspace(next.id);return}}localStorage.setItem("tghub-workspace",workspaceId)}catch(e){toast(e.message)}profile={username:r.username,avatar:"",password_is_default:r.password_is_default};$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");renderProfile();loadProfile().catch(()=>{});api("/account/state").then(statusPage).catch(()=>{});const [p,sub]=readRoute();navigate(p,sub,false)}
 function bindForm(id,handler){const f=$(id);if(f)f.onsubmit=async e=>{e.preventDefault();try{await handler(formData(f));}catch(err){toast(err.message)}}}
 function statusPage(data){const current=workspaceList.find(r=>r.id===workspaceId);if(current&&data.user_identity&&(current.user_id!==data.user_identity.id||current.username!==data.user_identity.username||current.name!==data.user_identity.name)){current.user_id=data.user_identity.id;current.username=data.user_identity.username;current.name=data.user_identity.name;renderWorkspaceSelect()}$("#status").textContent="Telegram 账号："+data.user;$("#status").className="badge "+(data.user==="已连接"?"ok":"")}
 function bindButtons(sel,handler){document.querySelectorAll(sel).forEach(b=>b.onclick=async()=>{try{await handler(b.dataset)}catch(e){toast(e.message)}})}
@@ -83,6 +102,15 @@ function onRouteChanged(){if(!csrf)return;const [p,sub]=readRoute();if(p!==page|
 window.addEventListener("popstate",onRouteChanged);window.addEventListener("hashchange",onRouteChanged);
 async function render(p){const n=refreshVersion;const renderers={home,accounts,archive,downloads,forward,schedule,logs,settings};await renderers[p](n)}
 function put(n,content){if(n!==refreshVersion)return false;$("#main").innerHTML=content;return true}
+// Mobile tables use accessible row cards. Derive labels from actual column
+// headers, preserving desktop table markup and all existing buttons.
+function mobileTableLabels(){
+ for(const table of document.querySelectorAll("#main .table-wrap:not(.record-table):not(.source-table) table")){
+  const labels=[...table.querySelectorAll("thead th")].map(th=>th.textContent.trim());
+  for(const row of table.querySelectorAll("tbody tr"))[...row.cells].forEach((cell,i)=>{if(cell.colSpan===1&&labels[i]&&labels[i]!=="操作")cell.dataset.label=labels[i]});
+ }
+}
+new MutationObserver(mobileTableLabels).observe($("#main"),{childList:true,subtree:true});
 async function home(n){
  const d=await api("/dashboard");if(n!==refreshVersion)return;statusPage(d.engine);
  const stats=[["采集来源",d.stats.sources,"个","layers","archive","blue","sources"],["归档消息",d.stats.messages,"条","archive","archive","violet","records"],["待处理下载",d.stats.queued,"项","downloads","downloads","orange","","pending"],["完成下载",d.stats.completed,"项","check","downloads","green","","complete"],["启用转发规则",d.stats.rules,"项","forward","forward","violet"],["启用定时任务",d.stats.schedules,"项","schedule","schedule","blue"]];
