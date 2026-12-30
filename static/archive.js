@@ -31,7 +31,8 @@ function archiveBadge(s){const tone=["实时采集中","等待新消息","同步
 function archiveSourceStats(row){
  const count=Number(row.live_count||0);
  let details=count?'最近采集：'+dt(row.last_capture):row.enabled&&row.last_checked_at?'最近检查：'+dt(row.last_checked_at):row.enabled?'等待首次检查':'—';
- return count+' 条<br><span class="muted">'+esc(details)+'</span>'+(row.enabled&&row.archive_started_at?'<br><span class="hint">开启：'+esc(dt(row.archive_started_at))+'</span>':"");
+ const ingest=count&&row.last_ingest_method&&row.last_ingest_lag_ms!=null?'<br><span class="hint">'+(row.last_ingest_method==="event"?"实时推送":"断线补齐")+' · '+(Number(row.last_ingest_lag_ms)/1000).toFixed(1)+' 秒</span>':"";
+ return count+' 条<br><span class="muted">'+esc(details)+'</span>'+ingest+(row.enabled&&row.archive_started_at?'<br><span class="hint">开启：'+esc(dt(row.archive_started_at))+'</span>':"");
 }
 function archiveDays(n){return Number(n)===0?"永久":Number(n)+" 天"}
 function archiveHere(n,tab){return page==="archive"&&archiveTab===tab&&n===refreshVersion}
@@ -77,7 +78,7 @@ async function archiveSources(n,body){
  form.elements.ref.addEventListener("input",()=>{dialogSelected="";select.value="";resolveSeq++;clearTimeout(resolveTimer);if(/^https:\/\/(?:t\.me|telegram\.me)\//i.test(form.elements.ref.value.trim()))resolveTimer=setTimeout(()=>resolve().catch(()=>{}),350);saveDraft()});
  async function refreshRows(){
   if(polling||!archiveHere(n,"sources"))return;polling=true;
-  try{const [data,meta]=await Promise.all([api("/sources"),api("/archive/info")]);if(!archiveHere(n,"sources"))return;const structural=x=>JSON.stringify(x.map(({live_count,last_capture,last_id,last_checked_at,...rest})=>rest));const changed=structural(rows)!==structural(data);rows=data;if(changed)drawRows();else for(const row of rows){const cell=[...document.querySelectorAll("[data-source-stats]")].find(e=>e.dataset.sourceStats===row.chat);if(cell)cell.innerHTML=archiveSourceStats(row)}$("#source-pending").textContent=meta.pending_files?"待写入或待清理日志文件："+meta.pending_files:"本地归档文件已同步。"}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{polling=false}
+  try{const [data,meta]=await Promise.all([api("/sources"),api("/archive/info")]);if(!archiveHere(n,"sources"))return;const structural=x=>JSON.stringify(x.map(({live_count,last_capture,last_id,last_checked_at,last_ingested_at,last_ingest_method,last_ingest_lag_ms,...rest})=>rest));const changed=structural(rows)!==structural(data);rows=data;if(changed)drawRows();else for(const row of rows){const cell=[...document.querySelectorAll("[data-source-stats]")].find(e=>e.dataset.sourceStats===row.chat);if(cell)cell.innerHTML=archiveSourceStats(row)}$("#source-pending").textContent=meta.pending_files?"待写入或待清理日志文件："+meta.pending_files:"本地归档文件已同步。"}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{polling=false}
  }
  function drawRows(){
   if(!archiveHere(n,"sources"))return;

@@ -76,6 +76,26 @@ async def main():
     assert not any(task["id"] in str(x) for x in (store.ROOT/"history").rglob("*.txt"))
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
     assert query_message_page(chat,scope="live")["total"]==1
+    # Both directions must be inserted directly by the event handler. Outgoing
+    # messages never trigger a forwarding rule even when it would match.
+    event_chat="-100555"
+    db.write("INSERT INTO sources(chat,title,enabled,retention_days,archive_started_at) VALUES(?,?,1,7,?)",(event_chat,"事件测试",gen))
+    db.save_settings({"forward_enabled":True})
+    db.write("INSERT INTO rules(id,name,source,target,include,exclude,prefix,enabled) VALUES(?,?,?,?,?,?,?,1)",("fake-forward","测试",event_chat,"-100999","","",""))
+    outmsg=msg(10,stamp.isoformat(),"outgoing");outmsg.out=True
+    await e.on_user(SimpleNamespace(message=outmsg,chat_id=int(event_chat),chat=SimpleNamespace(noforwards=False)))
+    assert store.has_live(event_chat,10)
+    assert db.rows("SELECT count(*) n FROM dispatch WHERE kind='forward'")[0]["n"]==0
+    db.save_settings({"forward_enabled":False})
+    incoming=msg(11,stamp.isoformat(),"incoming");incoming.out=False
+    await e.on_user(SimpleNamespace(message=incoming,chat_id=int(event_chat),chat=SimpleNamespace(noforwards=False)))
+    assert store.has_live(event_chat,11)
+    assert db.rows("SELECT last_ingest_method,last_ingest_lag_ms FROM sources WHERE chat=?",(event_chat,))[0]["last_ingest_method"]=="event"
+    # Duplicates found by fallback do not overwrite original event provenance.
+    await e.record(incoming,event_chat,"事件测试",require_enabled=True,generation=gen,ingest_method="catchup")
+    assert db.rows("SELECT last_ingest_method FROM sources WHERE chat=?",(event_chat,))[0]["last_ingest_method"]=="event"
+    assert store.remove_source(event_chat,True)==2
+    store.flush(100)
     # A missing clean TXT is diagnosed without implicit deletion. Regenerate and verify,
     # then explicitly purge a live day; catch-up replay cannot restore a manual deletion.
     live_file=next((store.ROOT/"live").rglob("*.txt"))

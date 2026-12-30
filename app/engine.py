@@ -134,11 +134,16 @@ class Engine:
                     if cfg["user_enabled"] and cfg["api_id"] and cfg["api_hash"]:
                         if self.user is None:
                             self.user=self.client("user",cfg)
-                            self.user.add_event_handler(self.on_user,events.NewMessage(incoming=True))
+                            self.user.add_event_handler(self.on_user,events.NewMessage())
                             self.user.add_event_handler(self.on_edit,events.MessageEdited())
                             self.user.add_event_handler(self.on_deleted,events.MessageDeleted())
-                        if not self.user.is_connected():await asyncio.wait_for(self.user.connect(),20)
-                        if await self.user.is_user_authorized():self.user_status="已连接"
+                        reconnected=not self.user.is_connected()
+                        if reconnected:await asyncio.wait_for(self.user.connect(),20)
+                        if await self.user.is_user_authorized():
+                            # A connect alone does not subscribe to Telegram updates.
+                            # A high-level request activates the update stream.
+                            if reconnected or self.user_status!="已连接":await asyncio.wait_for(self.user.get_me(),20)
+                            self.user_status="已连接"
                         elif self.user_status not in ("等待扫码","需要两步验证密码"):self.user_status="待登录"
                     else:self.user_status="已关闭" if cfg["api_id"] else "未配置"
                     if cfg["bot_enabled"] and cfg["bot_token"] and cfg["api_id"] and cfg["api_hash"] and cfg["allowed_ids"]:
@@ -176,7 +181,7 @@ class Engine:
             return self.state()
     async def wait_qr(self,token):
         try:
-            await token.wait(timeout=120);self.user_status="已连接";db.log("account","个人账号已登录")
+            await token.wait(timeout=120);await self.user.get_me();self.user_status="已连接";db.log("account","个人账号已登录")
         except errors.SessionPasswordNeededError:self.user_status="需要两步验证密码"
         except asyncio.TimeoutError:self.user_status="二维码已过期"
         except asyncio.CancelledError:raise
@@ -184,7 +189,7 @@ class Engine:
         finally:self.qr=None
     async def password(self,password):
         if not self.user or self.user_status!="需要两步验证密码":raise UserError("当前没有等待两步验证的登录")
-        await self.user.sign_in(password=password);self.user_status="已连接";return self.state()
+        await self.user.sign_in(password=password);await self.user.get_me();self.user_status="已连接";return self.state()
     async def resolve(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(source_ref(ref))
@@ -201,14 +206,14 @@ class Engine:
         if not msg or restricted(msg,ent):raise UserError("消息不可访问或限制保存")
         # Exact message only, not adjacent unrelated messages.
         return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in kinds(msg)]}
-    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None):
+    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method=""):
         if restricted(msg):return None
         kindlist=kinds(msg)
         media=next((k for k in kindlist if k!="texts"),"texts")
         name,size=meta(msg,media) if media!="texts" else ("",0)
         sender=getattr(msg,"sender",None)
         s=utils.get_display_name(sender) if sender else str(getattr(msg,"sender_id","") or "")
-        return archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None),require_enabled,generation)
+        return archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None),require_enabled,generation,ingest_method)
     async def latest_checkpoint(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(peer_ref(ref))
@@ -228,9 +233,14 @@ class Engine:
             await asyncio.sleep(2)
     async def archive_catchup_loop(self):
         while True:
+            interval=30
             try:
                 if self.user and self.user_status=="已连接":
-                    for src in db.rows("SELECT * FROM sources WHERE enabled=1"):
+                    active=db.rows("SELECT * FROM sources WHERE enabled=1")
+                    # Events are the primary path. Limit fallback traffic when
+                    # there are many sources and respect Telegram flood waits.
+                    interval=15 if len(active)<=5 else 60
+                    for src in active:
                         if time.monotonic()<self.archive_retry.get(src["chat"],0):continue
                         try:
                             cli=self.require_user();ent=await cli.get_entity(peer_ref(src["chat"]))
@@ -245,7 +255,7 @@ class Engine:
                                 if not state or not state[0]["enabled"] or state[0]["archive_started_at"]!=generation:break
                                 current=state[0]
                                 if not restricted(msg,ent) and (not cutoff or archive_store.day_for(msg.date,tz)>=cutoff) and (not current["keyword"] or current["keyword"].lower() in (msg.raw_text or "").lower()):
-                                    await self.record(msg,src["chat"],current["title"],require_enabled=True,generation=generation)
+                                    await self.record(msg,src["chat"],current["title"],require_enabled=True,generation=generation,ingest_method="catchup")
                                 db.write("UPDATE sources SET last_id=MAX(last_id,?),last_error='' WHERE chat=? AND enabled=1 AND archive_started_at=?",(msg.id,src["chat"],generation))
                             db.write("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(db.utcnow(),src["chat"],generation))
                             self.archive_retry.pop(src["chat"],None)
@@ -258,13 +268,15 @@ class Engine:
                             db.write("UPDATE sources SET last_error=? WHERE chat=?",("补齐异常："+type(ex).__name__,src["chat"]))
             except asyncio.CancelledError:raise
             except Exception as ex:db.log("archive","实时补齐异常："+type(ex).__name__,"warning")
-            await asyncio.sleep(60)
+            await asyncio.sleep(interval)
     async def on_user(self,event):
         cfg=db.settings();msg=event.message;chat=str(event.chat_id)
         if restricted(msg,event.chat):return
         src=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
-            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"])
+            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event")
+        # Outbound messages belong in the archive, but must never trigger relay rules.
+        if getattr(msg,"out",False):return
         if cfg["forward_enabled"]:
             for r in db.rows("SELECT * FROM rules WHERE source=? AND enabled=1",(chat,)):
                 try:

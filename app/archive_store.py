@@ -48,6 +48,9 @@ def initialize():
         if "archive_started_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN archive_started_at TEXT NOT NULL DEFAULT ''")
         if "last_error" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
         if "last_checked_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT ''")
+        if "last_ingested_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingested_at TEXT NOT NULL DEFAULT ''")
+        if "last_ingest_method" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_method TEXT NOT NULL DEFAULT ''")
+        if "last_ingest_lag_ms" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_lag_ms INTEGER")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS archive_folders(chat TEXT PRIMARY KEY,folder TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS archive_records(scope TEXT NOT NULL CHECK(scope IN ('live','history')),batch TEXT NOT NULL DEFAULT '',chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,day TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(scope,batch,chat,mid));
@@ -87,7 +90,7 @@ def initialize():
             c.execute("INSERT INTO settings VALUES('archive_schema_v2','true')")
         c.execute("UPDATE archive_tasks SET status='interrupted',error='服务重启，同步已中断，可重新同步',updated=? WHERE status='running'",(db.utcnow(),))
 
-def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None):
+def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method=""):
     chat=str(chat)
     if scope=="live":batch=""
     if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
@@ -109,6 +112,10 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
                 dirty(c,scope,batch,chat,existing["day"]);dirty(c,scope,batch,chat,day)
             return False
         c.execute("INSERT INTO archive_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
+        if scope=="live" and ingest_method in ("event","catchup"):
+            received=datetime.now(timezone.utc)
+            lag=max(0,int((received-stamp).total_seconds()*1000))
+            c.execute("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=? WHERE chat=?",(received.isoformat(),ingest_method,lag,chat))
         dirty(c,scope,batch,chat,day)
         return True
 
