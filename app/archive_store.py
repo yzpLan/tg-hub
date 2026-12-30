@@ -66,6 +66,9 @@ def initialize():
         """)
         c.execute("BEGIN IMMEDIATE")
         c.execute("INSERT OR IGNORE INTO settings VALUES('archive_default_retention',?)",(json.dumps(7),))
+        record_cols={r["name"] for r in c.execute("PRAGMA table_info(archive_records)")}
+        for col in ("link","reply_sender","reply_text"):
+            if col not in record_cols:c.execute(f"ALTER TABLE archive_records ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         # An old version had one table without a realtime/history discriminator.
         # Preserve those records as a dedicated legacy history task, never silently
         # enable a previously globally paused source or prune ambiguous data.
@@ -84,7 +87,7 @@ def initialize():
                 rows=c.execute("SELECT * FROM messages WHERE chat=?",(chat,)).fetchall()
                 for m in rows:
                     d=day_for(m["date"],tz)
-                    c.execute("INSERT INTO archive_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",("history",jid,chat,m["mid"],m["title"],m["date"],d,m["sender"],m["body"],m["kind"],m["filename"],m["size"],m["reply_id"]))
+                    c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",("history",jid,chat,m["mid"],m["title"],m["date"],d,m["sender"],m["body"],m["kind"],m["filename"],m["size"],m["reply_id"]))
                     dirty(c,"history",jid,chat,d)
             old=c.execute("SELECT count(*) FROM messages").fetchone()[0]
             copied=c.execute("SELECT count(*) FROM archive_records WHERE scope='history' AND batch LIKE 'legacy-%'").fetchone()[0]
@@ -106,15 +109,32 @@ def initialize():
                 c.execute("INSERT OR IGNORE INTO archive_file_stats VALUES(?,?,?,?,?,?,?,?,?)",(r["scope"],r["batch"],r["chat"],r["day"],r["n"],r["last_date"],r["last_mid"],written,present))
                 if not present:hide_projection(c,r,r["last_mid"])
             c.execute("INSERT INTO settings VALUES('archive_file_stats_v1','true')")
+        # Enrich older replies only from records still present in the same archive.
+        if not c.execute("SELECT 1 FROM settings WHERE key='archive_context_v1'").fetchone():
+            for m in c.execute("SELECT scope,batch,chat,mid,reply_id FROM archive_records WHERE reply_id IS NOT NULL AND reply_sender='' AND reply_text=''").fetchall():
+                parent=local_reply(c,m["scope"],m["batch"],m["chat"],m["reply_id"])
+                if parent:c.execute("UPDATE archive_records SET reply_sender=?,reply_text=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*parent,m["scope"],m["batch"],m["chat"],m["mid"]))
+            for r in c.execute("SELECT scope,batch,chat,day FROM archive_file_stats WHERE present=1").fetchall():
+                dirty(c,r["scope"],r["batch"],r["chat"],r["day"])
+            c.execute("INSERT INTO settings VALUES('archive_context_v1','true')")
         c.execute("UPDATE archive_tasks SET status='interrupted',error='服务重启，同步已中断，可重新同步',updated=? WHERE status='running'",(db.utcnow(),))
 
-def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method=""):
+def local_reply(c,scope,batch,chat,mid):
+    row=c.execute("""SELECT sender,body,filename,kind FROM archive_records r WHERE scope=? AND batch=? AND chat=? AND mid=?
+        AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=r.scope AND h.batch=r.batch AND h.chat=r.chat AND h.mid=r.mid)""",(scope,batch,str(chat),mid)).fetchone()
+    if row:return (row["sender"],message_body(row))
+    return None
+
+def find_reply(scope,batch,chat,mid):
+    with db.conn() as c:return local_reply(c,scope,batch,chat,mid)
+
+def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text=""):
     chat=str(chat)
     if scope=="live":batch=""
     if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
     stamp=stamp.astimezone(timezone.utc)
     day=day_for(stamp)
-    values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id)
+    values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text)
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if require_enabled:
@@ -123,18 +143,22 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
             if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]):return None
         if scope=="live" and c.execute("SELECT 1 FROM archive_suppressed WHERE chat=? AND mid=?",(chat,mid)).fetchone():return False
         folder(c,chat,title)
-        existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
+        existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
         if existing:
             hidden=c.execute("SELECT 1 FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
             if hidden and scope=="live":return False
             if hidden:
                 c.execute("DELETE FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4])
                 dirty(c,scope,batch,chat,day)
-            if tuple(existing)!=(day,title,values[5],sender,body,kind,filename,size,reply_id):
-                c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
+            link=link or existing["link"]
+            if reply_id==existing["reply_id"] and not (reply_sender or reply_text):
+                reply_sender,reply_text=existing["reply_sender"],existing["reply_text"]
+            values=(*values[:13],link,reply_sender,reply_text)
+            if tuple(existing)!=(day,title,values[5],sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text):
+                c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=?,link=?,reply_sender=?,reply_text=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
                 dirty(c,scope,batch,chat,existing["day"]);dirty(c,scope,batch,chat,day)
             return bool(hidden)
-        c.execute("INSERT INTO archive_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
+        c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
         if scope=="live" and ingest_method in ("event","catchup"):
             received=datetime.now(timezone.utc)
             lag=max(0,int((received-stamp).total_seconds()*1000))
@@ -262,16 +286,41 @@ def pending(batch=None):
     where=" WHERE batch=?" if batch is not None else ""
     return db.rows("SELECT count(*) n FROM archive_dirty"+where,(batch,) if batch is not None else ())[0]["n"]
 
-def message_link(chat,mid):
-    if str(chat).startswith("-100") and str(chat)[4:].isdigit():return f"https://t.me/c/{str(chat)[4:]}/{mid}"
-    return f"消息 ID：{mid}"
+def message_link(chat,mid,username=""):
+    if str(chat).startswith("-100") and str(chat)[4:].isdigit():
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}",username or ""):return f"https://t.me/{username}/{mid}"
+        return f"https://t.me/c/{str(chat)[4:]}/{mid}"
+    return ""
+
+def record_link(m):
+    link=m.get("link","")
+    if re.fullmatch(r"https://t\.me/(?:c/[0-9]+|[A-Za-z][A-Za-z0-9_]{3,31})/[0-9]+",link):return link
+    return message_link(m["chat"],m["mid"])
+
+def message_body(m):
+    parts=[m["body"]] if m["body"] else []
+    if m["filename"]:parts.append(m["filename"])
+    return "\n".join(parts) or f"[{m['kind']}]"
+
+def reply_line(m):
+    if not m.get("reply_id"):return ""
+    context=(m.get("reply_sender","")+"："+m.get("reply_text","")) if m.get("reply_sender") else m.get("reply_text","")
+    return f"↳ 回复 #{m['reply_id']} "+(context or "原消息未归档或不可访问")
+
+def display_text(m):
+    body=message_body(m)
+    link=record_link(m)
+    if m["filename"]:body+=" 【"+(link or "消息 ID："+str(m["mid"]))+"】"
+    reply=reply_line(m)
+    return body+("\n    "+reply if reply else "")
 
 def log_text(m,tz,include_date=True):
     stamp=datetime.fromisoformat(m["date"])
     if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
     day=stamp.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S" if include_date else "%H:%M:%S")
-    body=m["body"] or (f"[{m['kind']}] "+m["filename"] if m["filename"] else f"[{m['kind']}]")
-    return f"{message_link(m['chat'],m['mid'])}\n{day}|{m['sender']}：{body}\n\n"
+    link=record_link(m)
+    header=(link or "消息 ID："+str(m["mid"]))+"\n" if not m["filename"] else ""
+    return f"{header}{day}｜{m['sender']}：{display_text(m)}\n\n"
 
 def file_path(row,folder_name):
     # Folder names are generated from source metadata and stable IDs, while task

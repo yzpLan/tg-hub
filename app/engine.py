@@ -99,7 +99,7 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.lock=asyncio.Lock()
-        self.busy=None;self.last_minute=None;self.archive_retry={}
+        self.busy=None;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop())]
     async def stop(self):
@@ -206,14 +206,33 @@ class Engine:
         if not msg or restricted(msg,ent):raise UserError("消息不可访问或限制保存")
         # Exact message only, not adjacent unrelated messages.
         return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in kinds(msg)]}
-    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method=""):
-        if restricted(msg):return None
+    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method="",entity=None):
+        if restricted(msg,entity):return None
         kindlist=kinds(msg)
         media=next((k for k in kindlist if k!="texts"),"texts")
         name,size=meta(msg,media) if media!="texts" else ("",0)
         sender=getattr(msg,"sender",None)
         s=utils.get_display_name(sender) if sender else str(getattr(msg,"sender_id","") or "")
-        return archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None),require_enabled,generation,ingest_method)
+        entity=entity or getattr(msg,"chat",None)
+        link=archive_store.message_link(chat,msg.id,getattr(entity,"username","") or "")
+        reply_id=getattr(msg,"reply_to_msg_id",None)
+        reply_sender=reply_text=""
+        peer=getattr(getattr(msg,"reply_to",None),"reply_to_peer_id",None)
+        same_chat=peer is None or str(utils.get_peer_id(peer))==str(chat)
+        if reply_id and same_chat:
+            cached=archive_store.find_reply(scope,batch,chat,reply_id)
+            if cached:reply_sender,reply_text=cached
+            elif hasattr(msg,"get_reply_message") and time.monotonic()>=self.reply_retry_at:
+                try:
+                    parent=await asyncio.wait_for(msg.get_reply_message(),1.5)
+                    if parent and not restricted(parent,getattr(parent,"chat",None)) and str(getattr(parent,"chat_id",chat))==str(chat):
+                        sender=getattr(parent,"sender",None)
+                        reply_sender=utils.get_display_name(sender) if sender else str(getattr(parent,"sender_id","") or "")
+                        pk=next((k for k in kinds(parent) if k!="texts"),"texts")
+                        reply_text=archive_store.message_body({"body":parent.raw_text or "","filename":meta(parent,pk)[0] if pk!="texts" else "","kind":pk})
+                except errors.FloodWaitError as ex:self.reply_retry_at=time.monotonic()+max(60,ex.seconds)
+                except Exception:pass
+        return archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,reply_id,require_enabled,generation,ingest_method,link,reply_sender,reply_text)
     async def latest_checkpoint(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(peer_ref(ref))
@@ -258,7 +277,7 @@ class Engine:
                                 if not state or not state[0]["enabled"] or state[0]["archive_started_at"]!=generation:break
                                 current=state[0]
                                 if not restricted(msg,ent) and (not cutoff or archive_store.day_for(msg.date,tz)>=cutoff) and (not current["keyword"] or current["keyword"].lower() in (msg.raw_text or "").lower()):
-                                    await self.record(msg,src["chat"],current["title"],require_enabled=True,generation=generation,ingest_method="catchup")
+                                    await self.record(msg,src["chat"],current["title"],require_enabled=True,generation=generation,ingest_method="catchup",entity=ent)
                                 db.write("UPDATE sources SET last_id=MAX(last_id,?),last_error='' WHERE chat=? AND enabled=1 AND archive_started_at=?",(msg.id,src["chat"],generation))
                             db.write("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(db.utcnow(),src["chat"],generation))
                             self.archive_retry.pop(src["chat"],None)
@@ -277,7 +296,7 @@ class Engine:
         if restricted(msg,event.chat):return
         src=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
-            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event")
+            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event",entity=event.chat)
         # Outbound messages belong in the archive, but must never trigger relay rules.
         if getattr(msg,"out",False):return
         if cfg["forward_enabled"]:
@@ -302,7 +321,7 @@ class Engine:
         chat=str(event.chat_id)
         src=db.rows("SELECT title,archive_started_at FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and archive_store.has_live(chat,event.id) and not restricted(event.message,event.chat):
-            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"])
+            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],entity=event.chat)
     async def on_deleted(self,event):
         if event.chat_id:
             for mid in event.deleted_ids:archive_store.delete_live_message(event.chat_id,mid)
@@ -324,7 +343,7 @@ class Engine:
             if restricted(msg,ent):result["skipped_restricted"]+=1
             elif task["keyword"] and task["keyword"].lower() not in (msg.raw_text or "").lower():result["skipped_keyword"]+=1
             else:
-                fresh=await self.record(msg,chat,task["title"],scope="history",batch=task["id"])
+                fresh=await self.record(msg,chat,task["title"],scope="history",batch=task["id"],entity=ent)
                 if fresh is not None:
                     result["count"]+=1;result["new" if fresh else "existing"]+=1
             if progress:progress(dict(result))

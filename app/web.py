@@ -338,7 +338,7 @@ def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
     if lo and hi and lo>=hi:raise UserError("开始日期不能晚于结束日期")
     for field,value,op in (("chat",chat,"="),("date",lo,">="),("date",hi,"<"),("sender",sender,"="),("scope",scope if scope!="all" else "","="),("batch",task,"=")):
         if value:where.append(field+op+"?");args.append(value)
-    if q:where.append("(body LIKE ? OR filename LIKE ? OR sender LIKE ?)");args.extend(["%"+q[:300]+"%"]*3)
+    if q:where.append("(body LIKE ? OR filename LIKE ? OR sender LIKE ? OR reply_sender LIKE ? OR reply_text LIKE ?)");args.extend(["%"+q[:300]+"%"]*5)
     return (" WHERE "+" AND ".join(where) if where else ""),args
 def query_message_page(chat="",q="",start="",end="",limit=100,offset=0,scope="all",sender="",task="",sort="desc"):
     where,args=message_filters(chat,q,start,end,scope,sender,task)
@@ -352,7 +352,8 @@ def query_message_page(chat="",q="",start="",end="",limit=100,offset=0,scope="al
         c.execute("BEGIN")
         total=c.execute(cte+"SELECT count(*) FROM ranked WHERE rn=1",args).fetchone()[0]
         rows=[dict(x) for x in c.execute(cte+"SELECT * FROM ranked WHERE rn=1 ORDER BY date "+direction+",chat "+direction+",mid "+direction+" LIMIT ? OFFSET ?",(*args,limit,offset))]
-    for row in rows:row.pop("rn",None)
+    for row in rows:
+        row.pop("rn",None);row["link"]=archive_store.record_link(row)
     return {"items":rows,"total":total}
 def query_messages(chat="",q="",start="",end="",limit=100,offset=0,scope="all",sender="",task="",sort="desc"):
     return query_message_page(chat,q,start,end,limit,offset,scope,sender,task,sort)["items"]
@@ -374,7 +375,7 @@ async def export(chat:str="",q:str="",start:str="",end:str="",format:str="txt",s
     if result["total"]>50000:raise UserError("导出范围太大，请缩小筛选范围")
     tz=archive_store.zone()
     if format=="json":content=json.dumps(data,ensure_ascii=False,indent=2);typ="application/json"
-    elif format=="html":content="<!doctype html><meta charset=utf-8><title>TG Hub</title><h1>归档聊天记录</h1>"+''.join("<article><p>"+html.escape(f'{datetime.fromisoformat(m["date"]).astimezone(tz).isoformat()} • {m["title"]} • {m["sender"]}')+"</p><pre>"+html.escape(m["body"] or m["filename"])+"</pre></article>" for m in data);typ="text/html"
+    elif format=="html":content="<!doctype html><meta charset=utf-8><title>TG Hub</title><h1>归档聊天记录</h1>"+''.join("<article><p>"+html.escape(f'{datetime.fromisoformat(m["date"]).astimezone(tz).isoformat()} • {m["title"]} • {m["sender"]}')+"</p><pre>"+html.escape(archive_store.display_text(m))+"</pre>"+('<a href="'+html.escape(m["link"],quote=True)+'" rel="noopener noreferrer" target="_blank">打开 Telegram 原消息</a>' if m["link"] else "")+"</article>" for m in data);typ="text/html"
     elif format=="txt":content="".join(archive_store.log_text(m,tz) for m in data);typ="text/plain"
     else:raise UserError("格式仅支持 TXT、JSON、HTML")
     return Response(content,media_type=typ,headers={"Content-Disposition":f'attachment; filename="tg-hub-export.{format}"'})
@@ -461,6 +462,7 @@ async def queue(body:DownloadRequest,csrf=Depends(auth)):
     return {"jobs":jobs}
 @app.get("/api/jobs")
 async def jobs(status:str="",csrf=Depends(auth)):
+    if status=="pending":return db.rows("SELECT * FROM jobs WHERE status IN ('queued','running','paused') ORDER BY created DESC LIMIT 500")
     return db.rows("SELECT * FROM jobs"+(" WHERE status=?" if status else "")+" ORDER BY created DESC LIMIT 500",(status,) if status else ())
 class JobAction(BaseModel):action:str
 @app.post("/api/jobs/{jid}")

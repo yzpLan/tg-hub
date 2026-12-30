@@ -101,7 +101,26 @@ async def main():
     # Duplicates found by fallback do not overwrite original event provenance.
     await e.record(incoming,event_chat,"事件测试",require_enabled=True,generation=gen,ingest_method="catchup")
     assert db.rows("SELECT last_ingest_method FROM sources WHERE chat=?",(event_chat,))[0]["last_ingest_method"]=="event"
-    assert store.remove_source(event_chat,True)==2
+    # Preserve text and media captions, original message link, and reply context.
+    media=msg(12,stamp.isoformat(),"caption");media.photo=True;media.file=SimpleNamespace(name=None,ext=".jpg",size=100)
+    media.reply_to_msg_id=11
+    await e.record(media,event_chat,"事件测试",entity=SimpleNamespace(username="demo_channel"))
+    item=query_messages(event_chat,q="incoming",scope="live")[0]
+    assert item["mid"]==12 and item["reply_text"]=="incoming" and item["reply_sender"]=="123"
+    assert item["link"]=="https://t.me/demo_channel/12" and item["filename"]=="photos-12.jpg"
+    body=store.log_text(item,timezone.utc)
+    assert all(x in body for x in ("caption","photos-12.jpg","https://t.me/demo_channel/12","↳ 回复 #11","incoming"))
+    remote=msg(13,stamp.isoformat(),"remote reply");remote.reply_to_msg_id=1
+    async def parent():return msg(1,stamp.isoformat(),"remote context")
+    remote.get_reply_message=parent
+    await e.record(remote,event_chat,"事件测试")
+    assert query_messages(event_chat,q="remote context")[0]["reply_text"]=="remote context"
+    blocked=msg(14,stamp.isoformat(),"blocked reply");blocked.reply_to_msg_id=2
+    async def denied():return msg(2,stamp.isoformat(),"protected content",True)
+    blocked.get_reply_message=denied
+    await e.record(blocked,event_chat,"事件测试")
+    assert not query_messages(event_chat,q="protected content") and "不可访问" in store.reply_line(query_messages(event_chat,q="blocked reply")[0])
+    assert store.remove_source(event_chat,True)==5
     store.flush(100)
     # A missing clean TXT is diagnosed without implicit deletion. Regenerate and verify,
     # then explicitly purge a live day; catch-up replay cannot restore a manual deletion.

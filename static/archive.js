@@ -92,7 +92,7 @@ async function archiveSources(n,body){
   if(!archiveHere(n,"sources"))return;
   $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap"><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></td><td class="wrap">'+esc(x.keyword||"全部")+'</td><td>'+esc(archiveDays(x.retention_days))+'</td><td><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-source-stats="'+esc(x.chat)+'">'+archiveSourceStats(x)+'</td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty("尚未添加来源");
   document.querySelectorAll("[data-source-toggle]").forEach(el=>el.onchange=async()=>{const desired=el.checked;el.disabled=true;try{await api("/sources/"+encodeURIComponent(el.dataset.sourceToggle)+"/toggle",{enabled:desired});toast(desired?"实时归档已开启":"实时归档已暂停");await refreshRows()}catch(err){el.checked=!desired;toast(err.message)}finally{el.disabled=false}});
-  bindButtons("[data-source-view]",d=>{stateSet("archive-records",{chat:d.sourceView,sender:"",q:"",scope:"live",range:"7",task:"",sort:"desc",offset:0});navigate("archive","records")});
+  bindButtons("[data-source-view]",d=>{navigate("archive","records",true,{chat:d.sourceView,sender:"",q:"",scope:"live",range:"all",task:"",sort:"desc",offset:0})});
   bindButtons("[data-source-clear]",d=>{const x=rows.find(r=>r.chat===d.sourceClear);if(x)archiveClearLive(x,refreshRows)});
   bindButtons("[data-source-edit]",d=>{const x=rows.find(r=>r.chat===d.sourceEdit);if(!x)return;const modal=archiveModal("编辑来源",field("显示名称","title",x.title)+field("包含关键词（可选）","keyword",x.keyword)+field("实时归档保留天数（0=永久）","retention_days",x.retention_days,"number")+'<p class="hint">缩短保留天数会清除已超期的实时归档，不影响历史同步任务。</p>',"保存",async d=>{d.retention_days=Number(d.retention_days);await api("/sources/"+encodeURIComponent(x.chat)+"/edit",d);toast("来源设置已保存");await refreshRows()});const el=modal.querySelector('input[name=retention_days]');el.min="0";el.max="3650";el.required=true});
   bindButtons("[data-source-remove]",d=>{const x=rows.find(r=>r.chat===d.sourceRemove);if(!x)return;archiveModal("移除来源",'<p>移除「'+esc(x.title)+'」会立即停止实时归档，默认保留已经存储的内容。</p>'+checkbox("同时删除该会话的本地实时与历史记录","erase",false)+'<p class="hint">仅操作本地数据，不删除 Telegram 原始消息。</p>',"确认移除",async v=>{await api("/sources/"+encodeURIComponent(x.chat)+"/remove",{erase:v.erase});toast(v.erase?"来源及本地记录已移除，文件清理处理中":"来源已移除，已有记录保留");await refreshRows()},true)});
@@ -123,7 +123,7 @@ async function archiveHistory(n,body){
   const busy=rows.some(x=>x.status==="running");$("#history-submit").disabled=busy||!sources.length;
   const statuses={running:"同步中",complete:"同步完成",failed:"同步失败",interrupted:"已中断"};
   $("#history-list").innerHTML=rows.length?'<div class="history-cards">'+rows.map(t=>{const name=statuses[t.status]||"未知状态";const no=t.status==="complete"&&Number(t.scanned||0)===0&&Number(t.count||0)===0?(t.latest_date?"所选日期无消息，最新消息："+dt(t.latest_date):"指定日期内没有可读取的消息"):"";return '<article class="history-card"><div class="row"><strong>'+esc(t.title)+'</strong>'+archiveBadge(name)+'<span class="spacer"></span><span class="hint">'+esc(dt(t.created))+'</span></div><p class="muted">'+esc(t.start)+" 至 "+esc(t.end)+' · 最多扫描 '+Number(t.scan_limit||0)+' 条</p><div class="sync-counts">扫描 '+Number(t.scanned||0)+' 条 · 保存 '+Number(t.count||0)+' 条 · 当前保留 '+Number(t.stored_count??t.count??0)+' 条 · 新增 '+Number(t.new||0)+' 条 · 已存在 '+Number(t.existing||0)+' 条</div>'+((t.skipped_keyword||t.skipped_restricted)?'<p class="hint">关键词过滤 '+Number(t.skipped_keyword||0)+' 条 · 内容受限 '+Number(t.skipped_restricted||0)+' 条</p>':"")+(no?'<p class="hint">'+esc(no)+'</p>':"")+(t.limit_reached?'<p class="hint">已达到扫描上限，可创建日期范围更小的任务。</p>':"")+(t.files_pending?'<p class="error">还有 '+Number(t.files_pending)+' 个日志文件等待写入。</p>':"")+(t.error?'<p class="hint">'+esc(t.error)+'</p>':"")+'<div class="row history-actions"><button data-history-view="'+esc(t.id)+'" '+(!(t.stored_count??t.count)?"disabled":"")+'>查看记录</button><button data-history-retry="'+esc(t.id)+'" '+(busy||t.id.startsWith("legacy-")?"disabled":"")+'>重新同步</button><button class="danger" data-history-delete="'+esc(t.id)+'" '+(t.status==="running"?"disabled":"")+'>删除任务</button></div></article>'}).join("")+'</div>':empty("暂无历史同步任务");
-  bindButtons("[data-history-view]",d=>{const t=rows.find(x=>x.id===d.historyView);if(!t)return;stateSet("archive-records",{chat:t.chat,sender:"",q:"",start:t.start,end:t.end,scope:"history",task:t.id,range:"custom",sort:"desc",offset:0});navigate("archive","records")});
+  bindButtons("[data-history-view]",d=>{const t=rows.find(x=>x.id===d.historyView);if(!t)return;navigate("archive","records",true,{chat:t.chat,sender:"",q:"",start:t.start,end:t.end,scope:"history",task:t.id,range:"custom",sort:"desc",offset:0})});
   bindButtons("[data-history-retry]",async d=>{await api("/backfill/"+encodeURIComponent(d.historyRetry)+"/retry",{});toast("已重新同步此任务");await refresh()});
   bindButtons("[data-history-delete]",d=>{const t=rows.find(x=>x.id===d.historyDelete);if(!t)return;archiveModal("删除历史同步任务",'<p>确定删除「'+esc(t.title)+'」'+esc(t.start)+' 至 '+esc(t.end)+' 的这一次历史同步记录？</p><p class="hint">仅删除本任务的本地记录及日志文件，不影响实时归档、其他历史任务或 Telegram 原始消息。</p>',"确认删除",async()=>{const r=await api("/backfill/"+encodeURIComponent(t.id)+"/delete",{});toast(r.files_pending?"任务已删除，日志文件正在清理":"历史同步任务已删除");await refresh()},true)});
  }
@@ -135,6 +135,14 @@ function archiveHighlight(value,keyword){
  const lower=v.toLowerCase(),key=q.toLowerCase();let pos=0,idx,out="";
  while((idx=lower.indexOf(key,pos))!==-1){out+=esc(v.slice(pos,idx))+"<mark>"+esc(v.slice(idx,idx+q.length))+"</mark>";pos=idx+q.length}
  return out+esc(v.slice(pos))
+}
+function archiveMessage(m,q){
+ const link=/^https:\/\/t\.me\/(?:c\/\d+|[A-Za-z][A-Za-z0-9_]{3,31})\/\d+$/.test(m.link||"")?m.link:"";
+ const open=link?'<a class="inline-link" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">原消息 #'+esc(m.mid)+'</a>':'<span class="hint">消息 #'+esc(m.mid)+'</span>';
+ const body=m.body?archiveHighlight(m.body,q):"";
+ const attachment=m.filename?'<div class="record-attachment">'+archiveHighlight(m.filename,q)+' · '+open+'</div>':"";
+ const reply=m.reply_id?'<div class="record-reply"><span class="hint">↳ 回复 #'+esc(m.reply_id)+'</span> '+(m.reply_sender?'<strong>'+archiveHighlight(m.reply_sender,q)+'：</strong>':"")+archiveHighlight(m.reply_text||"原消息未归档或不可访问",q)+'</div>':"";
+ return (body||(!attachment?esc("["+m.kind+"]"):""))+attachment+reply+(!attachment?'<div class="record-origin">'+open+'</div>':"");
 }
 async function archiveRecords(n,body){
  const [sources,tasks,cfg]=await Promise.all([api("/archive/sources"),api("/backfill"),api("/settings")]);if(!archiveHere(n,"records"))return;
@@ -172,6 +180,7 @@ async function archiveRecords(n,body){
  }
  function filterText(){const source=sources.find(x=>x.chat===filters.chat);$("#record-active-filters").textContent=(source?"来源："+source.title:"全部来源")+(filters.sender?" · 发送者："+filters.sender:"");$("#record-filter").classList.toggle("filter-active",Boolean(filters.chat||filters.sender));$("#record-sort-arrow").textContent=filters.sort==="asc"?"↑ 旧→新":"↓ 新→旧"}
  async function search(silent=false){
+  if(!archiveHere(n,"records"))return;
   if(filters.start&&filters.end&&filters.start>filters.end){exportEnabled(false);throw Error("开始日期不能晚于结束日期")}
   if(filters.range!=="custom"){const range=archiveRange(archiveToday(cfg.timezone),filters.range);if(range.start!==filters.start||range.end!==filters.end){Object.assign(filters,range);syncForm()}}
   save();filterText();if(!silent){exportEnabled(false);$("#record-result-summary").textContent="查询中…"}const current=++seq;searching++;
@@ -183,7 +192,7 @@ async function archiveRecords(n,body){
   lastResult=signature;
   if(filters.offset>=total&&filters.offset>0){filters.offset=Math.max(0,Math.floor(Math.max(0,total-1)/100)*100);return search()}
   $("#record-result-summary").textContent="共 "+total+" 条记录 · 当前页 "+result.items.length+" 条";
-  $("#record-rows").innerHTML=result.items.length?result.items.map(m=>'<tr><td>'+esc(dt(m.date))+'</td><td class="wrap"><strong>'+esc(m.title)+'</strong><br><span class="muted">'+esc(m.sender)+'</span></td><td>'+archiveBadge(m.has_live&&m.has_history?"实时 + 历史":m.scope==="live"?"实时归档":"历史同步")+'</td><td class="record-body">'+archiveHighlight(m.body||m.filename||"["+m.kind+"]",filters.q)+'</td></tr>').join(""):'<tr><td colspan="4">'+empty("暂无匹配记录，请调整筛选或同步历史消息")+'</td></tr>';
+  $("#record-rows").innerHTML=result.items.length?result.items.map(m=>'<tr><td>'+esc(dt(m.date))+'</td><td class="wrap"><strong>'+esc(m.title)+'</strong><br><span class="muted">'+esc(m.sender)+'</span></td><td>'+archiveBadge(m.has_live&&m.has_history?"实时 + 历史":m.scope==="live"?"实时归档":"历史同步")+'</td><td class="record-body">'+archiveMessage(m,filters.q)+'</td></tr>').join(""):'<tr><td colspan="4">'+empty("暂无匹配记录，请调整筛选或同步历史消息")+'</td></tr>';
   $("#record-page").textContent="第 "+(Math.floor(filters.offset/100)+1)+" / "+Math.max(1,Math.ceil(total/100))+" 页";
   $("#record-prev").disabled=filters.offset===0;$("#record-next").disabled=filters.offset+100>=total;exportEnabled(total>0);
  }
