@@ -98,7 +98,7 @@ class Engine:
     def __init__(self):
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
-        self.user_status="未配置";self.bot_status="未配置";self.lock=asyncio.Lock()
+        self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0
         self.busy=None;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop())]
@@ -110,7 +110,7 @@ class Engine:
         for cli in (self.user,self.bot):
             if cli:await cli.disconnect()
     def state(self):
-        return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy}
+        return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None}
     def client(self,name,cfg):
         proxy=None
         if cfg.get("proxy"):
@@ -127,10 +127,10 @@ class Engine:
                     if self.user_key!=uk:
                         if self.qr_task:self.qr_task.cancel();await asyncio.gather(self.qr_task,return_exceptions=True);self.qr_task=None
                         if self.user:await self.user.disconnect()
-                        self.user=None;self.user_key=uk;self.qr=None
+                        self.user=None;self.user_key=uk;self.qr=None;self.user_identity=None;self.user_status="未连接"
                     if self.bot_key!=bk:
                         if self.bot:await self.bot.disconnect()
-                        self.bot=None;self.bot_key=bk
+                        self.bot=None;self.bot_key=bk;self.bot_identity=None;self.bot_status="未连接"
                     if cfg["user_enabled"] and cfg["api_id"] and cfg["api_hash"]:
                         if self.user is None:
                             self.user=self.client("user",cfg)
@@ -142,7 +142,10 @@ class Engine:
                         if await self.user.is_user_authorized():
                             # A connect alone does not subscribe to Telegram updates.
                             # A high-level request activates the update stream.
-                            if reconnected or self.user_status!="已连接":await asyncio.wait_for(self.user.get_me(),20)
+                            if reconnected or self.user_status!="已连接" or not self.user_identity:
+                                me=await asyncio.wait_for(self.user.get_me(),20)
+                                if not me or getattr(me,"bot",False):raise UserError("个人账号验证失败")
+                                self.user_identity=self.identity(me)
                             self.user_status="已连接"
                         elif self.user_status not in ("等待扫码","需要两步验证密码"):self.user_status="待登录"
                     else:self.user_status="已关闭" if cfg["api_id"] else "未配置"
@@ -154,9 +157,9 @@ class Engine:
                                 self.bot.add_event_handler(self.on_album,events.Album())
                                 self.bot.add_event_handler(self.on_callback,events.CallbackQuery())
                             if not self.bot.is_connected():await asyncio.wait_for(self.bot.start(bot_token=cfg["bot_token"]),25)
-                            bot=await self.bot.get_me()
+                            bot=await asyncio.wait_for(self.bot.get_me(),12)
                             if not bot or not bot.bot or str(bot.id)!=cfg["bot_token"].split(":")[0]:raise UserError("Bot 会话不匹配")
-                            self.bot_status="已连接"
+                            self.bot_identity=self.identity(bot);self.bot_status="已连接"
                         except Exception as e:
                             self.bot_status="连接失败："+type(e).__name__
                             if self.bot:await self.bot.disconnect()
@@ -165,6 +168,52 @@ class Engine:
             except Exception as e:
                 self.user_status="连接异常："+type(e).__name__
             await asyncio.sleep(5)
+    @staticmethod
+    def identity(me):
+        if not me or not getattr(me,"id",None):raise UserError("Telegram 未返回账号身份")
+        return {"id":str(me.id),"username":getattr(me,"username",None) or "","name":" ".join(x for x in (getattr(me,"first_name",None),getattr(me,"last_name",None)) if x)}
+    async def test_user_connection(self):
+        cfg=db.settings()
+        if not cfg["user_enabled"] or not self.user or self.user_status!="已连接":raise UserError("请先连接 Telegram 个人账号")
+        key=(cfg["api_id"],cfg["api_hash"],cfg.get("proxy",""),cfg["user_enabled"])
+        if self.user_key!=key:raise UserError("账号配置正在更新，请稍后测试")
+        cli=self.user;started=time.monotonic()
+        try:me=await asyncio.wait_for(cli.get_me(),12)
+        except asyncio.TimeoutError:raise UserError("个人账号验证超时，请检查 Telegram 网络")
+        except Exception as ex:raise UserError("个人账号验证失败："+type(ex).__name__)
+        if not me or getattr(me,"bot",False) or self.user is not cli or db.settings()["user_enabled"] is not True:raise UserError("个人账号登录状态已变化，请重新验证")
+        self.user_identity=self.identity(me)
+        return {"ok":True,"identity":self.user_identity,"elapsed_ms":round((time.monotonic()-started)*1000)}
+    async def test_bot_connection(self,user_id):
+        cfg=db.settings()
+        if user_id not in cfg["allowed_ids"]:raise UserError("测试接收用户必须在已保存的授权用户 ID 列表内")
+        if not cfg["bot_enabled"] or not cfg["bot_token"] or not self.bot or self.bot_status!="已连接":raise UserError("请先启用并连接 Telegram 机器人")
+        expected=(cfg["api_id"],cfg["api_hash"],cfg.get("proxy",""),cfg["bot_enabled"],cfg["bot_token"])
+        if self.bot_key!=expected:raise UserError("机器人配置正在更新，请稍后测试")
+        if self.bot_test_lock.locked():raise UserError("已有连接测试正在进行")
+        async with self.bot_test_lock:
+            if self.bot_test_at and time.monotonic()-self.bot_test_at<5:raise UserError("请间隔 5 秒再测试")
+            cli=self.bot;started=time.monotonic()
+            try:
+                me=await asyncio.wait_for(cli.get_me(),12)
+                if not me or not getattr(me,"bot",False) or str(me.id)!=cfg["bot_token"].split(":")[0]:raise UserError("机器人身份与已保存配置不匹配")
+                identity=self.identity(me)
+                if user_id==me.id:raise UserError("测试接收人必须是个人 Telegram 用户")
+                current=db.settings()
+                if self.bot is not cli or not current["bot_enabled"] or current["bot_token"]!=cfg["bot_token"] or user_id not in current["allowed_ids"]:raise UserError("机器人或授权用户配置已变化，请重新测试")
+                stamp=datetime.now(ZoneInfo(current["timezone"])).strftime("%Y-%m-%d %H:%M:%S")
+                self.bot_test_at=time.monotonic()
+                sent=await asyncio.wait_for(cli.send_message(types.PeerUser(user_id),"✅ TG Hub 连接测试成功\nTelegram 机器人发送正常。\n测试时间："+stamp,link_preview=False),12)
+                if not sent or not getattr(sent,"id",None):raise UserError("Telegram 未确认测试消息发送结果")
+            except UserError:raise
+            except errors.FloodWaitError as ex:raise UserError("Telegram 限流，请等待 "+str(ex.seconds)+" 秒再测试")
+            except (ValueError,errors.PeerIdInvalidError,errors.UserIsBlockedError,errors.ChatWriteForbiddenError):
+                raise UserError("无法给该用户发送消息，请先用这个账号在 Telegram 打开机器人并点击 Start，再测试")
+            except asyncio.TimeoutError:raise UserError("发送结果未确认（超时），请先检查 Telegram 对话，避免重复发送")
+            except Exception as ex:raise UserError("机器人连接测试失败："+type(ex).__name__)
+            self.bot_identity=identity
+            db.log("account","Telegram 机器人测试消息已发送")
+            return {"ok":True,"identity":identity,"recipient_id":str(user_id),"message_id":sent.id,"elapsed_ms":round((time.monotonic()-started)*1000)}
     def require_user(self):
         if not self.user or self.user_status!="已连接":raise UserError("个人账号尚未连接")
         return self.user
@@ -181,7 +230,7 @@ class Engine:
             return self.state()
     async def wait_qr(self,token):
         try:
-            await token.wait(timeout=120);await self.user.get_me();self.user_status="已连接";db.log("account","个人账号已登录")
+            await token.wait(timeout=120);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.identity(me);self.user_status="已连接";db.log("account","个人账号已登录")
         except errors.SessionPasswordNeededError:self.user_status="需要两步验证密码"
         except asyncio.TimeoutError:self.user_status="二维码已过期"
         except asyncio.CancelledError:raise
@@ -189,7 +238,7 @@ class Engine:
         finally:self.qr=None
     async def password(self,password):
         if not self.user or self.user_status!="需要两步验证密码":raise UserError("当前没有等待两步验证的登录")
-        await self.user.sign_in(password=password);await self.user.get_me();self.user_status="已连接";return self.state()
+        await self.user.sign_in(password=password);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.identity(me);self.user_status="已连接";return self.state()
     async def resolve(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(source_ref(ref))

@@ -1,4 +1,5 @@
-import json, os, sys, time, subprocess, urllib.request, urllib.error, http.cookiejar
+import asyncio, json, os, sys, time, subprocess, urllib.request, urllib.error, http.cookiejar
+from types import SimpleNamespace
 from pathlib import Path
 from app import db, archive_store
 from app.version import VERSION
@@ -13,6 +14,39 @@ for url in ("https://evil.example/foo/1","https://t.me/foo/1/2","https://t.me/fo
 assert safe_name("../../x.apk")!="../../x.apk"
 assert regex_match("abc","ABC")
 db.init()
+async def account_tests():
+    configured={"api_id":123,"api_hash":"a"*32,"user_enabled":True,"bot_enabled":True,"bot_token":"456:"+"b"*30,"allowed_ids":[789,790]}
+    db.save_settings(configured);e=Engine()
+    sent=[]
+    class Fake:
+        def __init__(self,identity):self.identity=identity
+        async def get_me(self):return self.identity
+        async def send_message(self,peer,text,**kw):
+            sent.append((peer.user_id,text));return SimpleNamespace(id=99)
+    e.user=Fake(SimpleNamespace(id=789,bot=False,first_name="QA",username="qa_user"))
+    e.bot=Fake(SimpleNamespace(id=456,bot=True,first_name="QA Bot",username="qa_bot"))
+    e.user_status=e.bot_status="已连接"
+    e.user_key=(123,"a"*32,"",True);e.bot_key=(123,"a"*32,"",True,configured["bot_token"])
+    u=await e.test_user_connection()
+    assert u["identity"]["id"]=="789" and e.state()["user_identity"]["username"]=="qa_user"
+    try:await e.test_bot_connection(999)
+    except UserError:pass
+    else:raise AssertionError("unauthorized recipient accepted")
+    assert not sent
+    b=await e.test_bot_connection(789)
+    assert b["recipient_id"]=="789" and b["message_id"]==99 and b["identity"]["id"]=="456"
+    assert len(sent)==1 and sent[0][0]==789 and "连接测试成功" in sent[0][1]
+    try:await e.test_bot_connection(790)
+    except UserError:pass
+    else:raise AssertionError("test cooldown bypassed")
+    assert len(sent)==1
+    e.bot_test_at=0;e.bot.identity.id=457
+    try:await e.test_bot_connection(789)
+    except UserError:pass
+    else:raise AssertionError("mismatched bot accepted")
+    assert len(sent)==1
+    db.save_settings(db.DEFAULTS)
+asyncio.run(account_tests())
 p=db.DOWNLOADS/"files"/".test.part";p.write_bytes(b"hello")
 dest=publish(p,p.parent,"test.apk",digest(p));assert dest.read_bytes()==b"hello"
 p.write_bytes(b"hello");assert publish(p,p.parent,"test.apk",digest(p))==dest
@@ -56,6 +90,10 @@ try:
     if os.getenv("TG_HUB_PUBLIC_ORIGINS"):
         request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://hub.example.test:10443")
         request("/api/settings",{"archive_default_retention":9},csrf=c,origin="https://hub.example.test:10444",code=403)
+    request("/api/account/test-user",{},code=403)
+    request("/api/account/test-bot",{"user_id":789},code=403)
+    request("/api/account/test-user",{},csrf=c,code=400)
+    request("/api/account/test-bot",{"user_id":789},csrf=c,code=400)
     request("/api/settings",{"bot_enabled":True},csrf=c,code=400)
     request("/api/settings",{"archive_default_retention":9},csrf=c)
     assert json.loads(request("/api/settings"))["archive_default_retention"]==9

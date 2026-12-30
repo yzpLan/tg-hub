@@ -52,23 +52,68 @@ async function render(p){const n=refreshVersion;const renderers={home,accounts,a
 function put(n,content){if(n!==refreshVersion)return false;$("#main").innerHTML=content;return true}
 async function home(n){
  const d=await api("/dashboard");if(n!==refreshVersion)return;statusPage(d.engine);
- const stats=[["归档消息",d.stats.messages,"条","archive","archive","violet","records"],["采集来源",d.stats.sources,"个","layers","archive","blue","sources"],["待处理下载",d.stats.queued,"项","downloads","downloads","orange","","pending"],["完成下载",d.stats.completed,"项","check","downloads","green","","complete"],["启用转发规则",d.stats.rules,"项","forward","forward","violet"],["启用定时任务",d.stats.schedules,"项","schedule","schedule","blue"]];
+ const stats=[["采集来源",d.stats.sources,"个","layers","archive","blue","sources"],["归档消息",d.stats.messages,"条","archive","archive","violet","records"],["待处理下载",d.stats.queued,"项","downloads","downloads","orange","","pending"],["完成下载",d.stats.completed,"项","check","downloads","green","","complete"],["启用转发规则",d.stats.rules,"项","forward","forward","violet"],["启用定时任务",d.stats.schedules,"项","schedule","schedule","blue"]];
  const connected=d.engine.user==="已连接";
  const diskUsed=d.disk.total?Math.max(0,Math.min(100,Math.round((1-d.disk.free/d.disk.total)*100))):0;
  const metrics=stats.map(([l,v,u,i,target,tone,tab="",job=""])=>'<button class="card metric" data-go="'+target+'" data-go-tab="'+tab+'" data-job-status="'+job+'"><div class="metric-main"><div class="metric-label">'+l+'</div><strong>'+esc(v)+'<small>'+u+'</small></strong></div><span class="metric-icon '+tone+'">'+icon(i)+'</span></button>').join("");
- const accountsHtml='<div class="service-line"><span class="mini-icon violet">'+icon("accounts")+'</span><div><strong>Telegram 个人账号</strong><small>聊天归档 · 自动化任务</small></div><span class="spacer"></span>'+badge(d.engine.user)+'</div><div class="divider"></div><div class="service-line"><span class="mini-icon blue">'+icon("downloads")+'</span><div><strong>下载机器人</strong><small>接收转发 · 分类下载</small></div><span class="spacer"></span>'+badge(d.engine.bot)+'</div><div class="card-footer"><button class="text-button" data-go="accounts">管理账号 '+icon("arrow")+'</button></div>';
+ const accountsHtml='<div class="service-line"><span class="mini-icon violet">'+icon("accounts")+'</span><div><strong>Telegram 个人账号</strong><small>聊天归档 · 自动化任务</small></div><span class="spacer"></span>'+badge(d.engine.user)+'</div><div class="divider"></div><div class="service-line"><span class="mini-icon blue">'+icon("downloads")+'</span><div><strong>Telegram 机器人</strong><small>接收转发 · 分类下载</small></div><span class="spacer"></span>'+badge(d.engine.bot)+'</div><div class="card-footer"><button class="text-button" data-go="accounts">管理账号 '+icon("arrow")+'</button></div>';
  const diskHtml='<div class="storage-head"><span class="mini-icon green">'+icon("storage")+'</span><div><span class="muted">可用空间</span><strong>'+fmt(d.disk.free)+'</strong></div><span class="spacer"></span><span class="badge">'+diskUsed+'% 已用</span></div><div class="progress storage-progress"><span id="disk-progress"></span></div><div class="storage-detail"><span>容量 '+fmt(d.disk.total)+'</span><span>下载 '+fmt(d.stats.bytes)+'</span></div><div class="card-footer"><button class="text-button" data-go="downloads">下载中心 '+icon("arrow")+'</button></div>';
  put(n,'<div class="hero"><div><div class="hero-kicker"><span class="status-dot"></span> 本地服务运行中</div><h2>你的 Telegram 工作台</h2><p>集中管理聊天归档、下载、转发与定时任务。</p></div><button class="primary hero-action" data-go="'+(connected?"downloads":"accounts")+'">'+(connected?"进入下载中心":"连接账号")+' '+icon("arrow")+'</button><div class="hero-art">'+icon("logo")+'</div></div><div class="section-heading"><h2>运行概况</h2><span>实时更新</span></div><div class="grid metrics-grid">'+metrics+'</div><div class="two overview-panels">'+card("账号连接",accountsHtml)+card("存储概况",diskHtml)+'</div>'+card("最近活动",logRows(d.events)));
  $("#disk-progress").style.width=diskUsed+"%";clearInterval(timer);timer=setInterval(()=>{if(page==="home")home(n).catch(()=>{})},15000)
 }
 async function accounts(n){
-  const c=await api("/settings"),s=await api("/account/state");if(n!==refreshVersion)return;statusPage(s);
-  put(n,'<div class="two">'+card("Telegram 个人账号",'<p class="muted">在 <a class="inline-link" href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">Telegram 官方 API 管理</a> 查看或申请 API ID / Hash，已有凭据可直接填写。保存后扫码登录。</p><form id="account-form">'+field("API ID","api_id",c.api_id||"","number")+field("API Hash","api_hash","","password",c.api_hash_configured?"已配置，留空保持原值":"32 位 API Hash")+field("网络代理（可选）","proxy","","password",c.proxy_configured?"已配置，留空保持原值":"socks5://host:port")+checkbox("启用个人账号","user_enabled",c.user_enabled)+'<div class="toolbar"><button class="primary">保存设置</button><span id="user-state">'+badge(s.user)+'</span></div></form><div class="divider"></div><button id="qr-btn">生成登录二维码</button><div id="qr-box"></div>')+card("下载机器人",'<p class="muted">在 BotFather 创建自己的机器人，Token 只保存于本机。个人账户和 Bot 各自独立会话。</p><form id="bot-form">'+field("Bot Token","bot_token","","password",c.bot_token_configured?"已配置，留空保持原值":"输入 BotFather Token")+field("允许使用的用户 ID（逗号分隔）","allowed_ids",c.allowed_ids.join(","))+checkbox("启用 Bot 下载","bot_enabled",c.bot_enabled)+'<div class="toolbar"><button class="primary">保存 Bot 设置</button><span id="bot-state">'+badge(s.bot)+'</span></div></form><div class="info-strip">启动 Bot 后将消息转发给它，选择文件、图片、视频、音频或文字，再确认下载。</div>')+'</div>');
-  bindForm("#account-form",async d=>{d.api_id=Number(d.api_id||0);await api("/settings",d);toast("账号设置已保存")})
-  bindForm("#bot-form",async d=>{d.allowed_ids=d.allowed_ids.split(",").map(x=>x.trim()).filter(Boolean).map(Number);await api("/settings",d);toast("Bot 设置已保存")})
-  $("#qr-btn").onclick=async()=>{try{const s=await api("/account/qr",{});updateQr(s)}catch(e){toast(e.message)}}
-  function updateQr(v){$("#user-state").innerHTML=badge(v.user);$("#bot-state").innerHTML=badge(v.bot);statusPage(v);const box=$("#qr-box");if(v.qr){if(!box.querySelector("img")||box.querySelector("img").src!==v.qr){box.innerHTML='<p class="hint">扫码确认后自动连接</p><img class="qr-image" alt="Telegram 登录二维码" src="'+esc(v.qr)+'">'}}else if(v.user==="需要两步验证密码"){if(!$("#twofa-form")){box.innerHTML='<form id="twofa-form">'+field("两步验证密码","password","","password")+'<button class="primary">确认</button></form>';bindForm("#twofa-form",async d=>updateQr(await api("/account/2fa",d)))}}else box.innerHTML=""}
-  updateQr(s);timer=setInterval(async()=>{if(page==="accounts"){try{updateQr(await api("/account/state"))}catch{}}},3000)
+  let c=await api("/settings");const s=await api("/account/state");if(n!==refreshVersion)return;statusPage(s);
+  let current=s,testingUser=false,testingBot=false;
+  put(n,'<div class="two">'+card("Telegram 个人账号",'<p class="muted">在 <a class="inline-link" href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">Telegram 官方 API 管理</a> 查看或申请 API ID / Hash，已有凭据可直接填写。保存后扫码登录。</p><form id="account-form">'+field("API ID","api_id",c.api_id||"","number")+field("API Hash","api_hash","","password",c.api_hash_configured?"已配置，留空保持原值":"32 位 API Hash")+field("网络代理（可选）","proxy","","password",c.proxy_configured?"已配置，留空保持原值":"socks5://host:port")+checkbox("启用个人账号","user_enabled",c.user_enabled)+'<div class="toolbar"><button class="primary">保存设置</button><span id="user-state">'+badge(s.user)+'</span></div></form><div class="divider"></div><div id="user-identity" class="info-strip hidden"></div><div class="toolbar"><button id="qr-btn" type="button">生成登录二维码</button><button id="user-test" type="button">测试连接</button></div><p id="user-test-result" class="hint" role="status"></p><div id="qr-box"></div>')+card("Telegram 机器人",'<p class="muted">在 <a class="inline-link" href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">BotFather</a> 创建自己的机器人，Token 只保存于本机。个人账户和机器人使用独立会话。</p><form id="bot-form">'+field("Bot Token","bot_token","","password",c.bot_token_configured?"已配置，留空保持原值":"输入 BotFather Token")+field("允许使用的用户 ID（逗号分隔）","allowed_ids",c.allowed_ids.join(","))+'<button id="use-personal-id" type="button" class="text-button">添加当前个人账号 ID</button>'+checkbox("启用 Telegram 机器人","bot_enabled",c.bot_enabled)+'<div class="toolbar"><button class="primary">保存机器人设置</button><span id="bot-state">'+badge(s.bot)+'</span></div></form><div class="divider"></div><div id="bot-identity" class="info-strip hidden"></div><form id="bot-test-form"><div class="row"><label class="spacer">测试消息接收用户<select id="bot-test-user" name="user_id"></select></label><button id="bot-test" type="submit">测试连接</button></div><p class="hint">机器人将向所选已保存授权用户发送一条测试消息。请先用该用户在 Telegram 打开机器人并点击 Start。</p><p id="bot-test-result" class="hint" role="status"></p></form><div class="info-strip">启动机器人后将消息转发给它，选择文件、图片、视频、音频或文字，再确认下载。</div>')+'</div>');
+  function showIdentity(id,identity,bot=false){
+    const el=$(id);el.classList.toggle("hidden",!identity);
+    if(!identity){el.textContent="";return}
+    const user=identity.username?"@"+identity.username:"";
+    const display=esc(identity.name||user||"已连接");
+    el.innerHTML='<strong>'+display+'</strong>'+(user&&identity.name?' · '+esc(user):"")+'<br><span class="hint">'+(bot?"机器人 ID：":"用户 ID：")+'</span><strong>'+esc(identity.id)+'</strong> '+(bot&&/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(identity.username||"")?'<a class="inline-link" href="https://t.me/'+esc(identity.username)+'" target="_blank" rel="noopener noreferrer">打开机器人 ↗</a>':"")
+  }
+  function refreshRecipients(){
+    const select=$("#bot-test-user"),old=select.value,ids=c.allowed_ids.map(String),me=current.user_identity?.id;
+    select.innerHTML='<option value="">请选择接收用户</option>'+ids.map(id=>'<option value="'+esc(id)+'">'+esc(id+(id===me?"（当前个人账号）":""))+'</option>').join("");
+    select.value=ids.includes(old)?old:ids.includes(me)?me:ids.length===1?ids[0]:"";updateButtons()
+  }
+  function updateButtons(){
+    $("#user-test").disabled=testingUser||current.user!=="已连接";
+    $("#bot-test").disabled=testingBot||current.bot!=="已连接"||!$("#bot-test-user").value;
+    $("#use-personal-id").disabled=!current.user_identity;
+  }
+  function result(id,text,ok=null){const el=$(id);el.textContent=text;el.className=ok===false?"error":ok===true?"success":"hint"}
+  bindForm("#account-form",async d=>{d.api_id=Number(d.api_id||0);c=await api("/settings",d);if(n!==refreshVersion)return;result("#user-test-result","");toast("账号设置已保存")})
+  bindForm("#bot-form",async d=>{
+    const ids=d.allowed_ids.split(/[,，\s]+/).filter(Boolean);
+    if(ids.some(v=>!/^\d+$/.test(v)||!Number.isSafeInteger(Number(v))||Number(v)<=0||Number(v)>=2**52))throw Error("请输入有效的数字用户 ID");
+    d.allowed_ids=ids.map(Number);c=await api("/settings",d);if(n!==refreshVersion)return;result("#bot-test-result","");refreshRecipients();toast("机器人设置已保存")
+  })
+  $("#use-personal-id").onclick=()=>{const id=current.user_identity?.id;if(!id)return;const input=$("#bot-form [name=allowed_ids]");const ids=input.value.split(/[,，\s]+/).filter(Boolean);if(!ids.includes(id))input.value=[...ids,id].join(",");toast("已填入当前用户 ID，请保存机器人设置")};
+  $("#bot-test-user").onchange=updateButtons;
+  $("#user-test").onclick=async()=>{
+    if(testingUser)return;testingUser=true;updateButtons();result("#user-test-result","正在向 Telegram 验证账号…");
+    try{const r=await api("/account/test-user",{});if(n!==refreshVersion)return;current.user_identity=r.identity;showIdentity("#user-identity",r.identity);refreshRecipients();result("#user-test-result","验证成功 · "+r.elapsed_ms+" ms",true)}
+    catch(e){if(n===refreshVersion)result("#user-test-result",e.message,false)}
+    finally{testingUser=false;if(n===refreshVersion)updateButtons()}
+  };
+  $("#bot-test-form").onsubmit=async ev=>{
+    ev.preventDefault();if(testingBot)return;const user_id=Number($("#bot-test-user").value);if(!user_id)return;
+    testingBot=true;updateButtons();result("#bot-test-result","正在验证机器人并发送测试消息…");
+    try{const r=await api("/account/test-bot",{user_id});if(n!==refreshVersion)return;current.bot_identity=r.identity;showIdentity("#bot-identity",r.identity,true);result("#bot-test-result","Telegram 已确认发送到 "+r.recipient_id+" · "+r.elapsed_ms+" ms，请查看机器人对话。",true)}
+    catch(e){if(n===refreshVersion)result("#bot-test-result",e.message,false)}
+    finally{testingBot=false;if(n===refreshVersion)updateButtons()}
+  };
+  $("#qr-btn").onclick=async()=>{try{updateQr(await api("/account/qr",{}))}catch(e){toast(e.message)}}
+  function updateQr(v){
+    if(n!==refreshVersion||page!=="accounts")return;
+    const old=current.user_identity?.id;current=v;
+    $("#user-state").innerHTML=badge(v.user);$("#bot-state").innerHTML=badge(v.bot);statusPage(v);showIdentity("#user-identity",v.user_identity);showIdentity("#bot-identity",v.bot_identity,true);
+    if(old!==v.user_identity?.id)refreshRecipients();else updateButtons();
+    const box=$("#qr-box");
+    if(v.qr){if(!box.querySelector("img")||box.querySelector("img").src!==v.qr){box.innerHTML='<p class="hint">扫码确认后自动连接</p><img class="qr-image" alt="Telegram 登录二维码" src="'+esc(v.qr)+'">'}}else if(v.user==="需要两步验证密码"){if(!$("#twofa-form")){box.innerHTML='<form id="twofa-form">'+field("两步验证密码","password","","password")+'<button class="primary">确认</button></form>';bindForm("#twofa-form",async d=>updateQr(await api("/account/2fa",d)))}}else box.innerHTML=""
+  }
+  refreshRecipients();updateQr(s);timer=setInterval(async()=>{if(page==="accounts"&&n===refreshVersion){try{updateQr(await api("/account/state"))}catch{}}},3000)
 }
 async function downloads(n){
   put(n,card("按消息链接下载",'<p class="muted">也可以把消息直接转发给 TG Hub Bot，在 Telegram 内多选分类。</p><form id="inspect-form"><div class="row"><div class="spacer">'+field("准确的 Telegram 消息链接","url","","url","https://t.me/channel/123")+'</div><button class="primary">解析消息</button></div></form><div id="preview"></div>')+card("下载队列",'<div class="toolbar"><select id="job-filter"><option value="">全部任务</option><option value="pending">待处理</option><option value="queued">排队中</option><option value="running">下载中</option><option value="complete">已完成</option><option value="failed">失败</option><option value="paused">暂停</option></select><button id="job-refresh">刷新</button></div><div id="job-table"></div>'));

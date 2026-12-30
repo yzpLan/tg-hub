@@ -95,3 +95,5 @@ label.field,label.block,label:not(.check):not(.switch){display:block;color:var(-
 @media(max-width:600px){.record-pagination{gap:12px}.record-scroll{right:8px;bottom:14px}.record-scroll button{width:36px;height:36px}.record-page-input input{width:65px}}
 
 .record-reply{margin:0 0 8px}.record-content{white-space:pre-wrap;overflow-wrap:anywhere}
+
+.success{color:var(--green)}#bot-test-form .row{align-items:flex-end}#bot-test-form .row label{min-width:150px}#bot-test-form .row button{margin-bottom:0}#user-test-result:empty,#bot-test-result:empty{display:none}#use-personal-id{margin:-2px 0 8px}#user-identity,#bot-identity{overflow-wrap:anywhere;margin-bottom:12px}

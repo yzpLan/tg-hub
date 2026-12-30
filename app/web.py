@@ -184,7 +184,8 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
     if merged["api_id"] and not 1<=merged["api_id"]<2**31:raise UserError("API ID 无效")
     if merged["api_hash"] and not re.fullmatch(r"[0-9a-fA-F]{32}",merged["api_hash"]):raise UserError("API Hash 格式不正确")
     if merged["bot_token"] and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}",merged["bot_token"]):raise UserError("Bot Token 格式不正确")
-    if merged["allowed_ids"] and any(i<=0 for i in merged["allowed_ids"]):raise UserError("仅接受个人用户的正数 ID")
+    if merged["allowed_ids"] and any(i<=0 or i>=2**52 for i in merged["allowed_ids"]):raise UserError("仅接受有效的个人用户数字 ID")
+    if "allowed_ids" in data:data["allowed_ids"]=list(dict.fromkeys(data["allowed_ids"]))
     if merged["bot_enabled"] and (not merged["bot_token"] or not merged["allowed_ids"] or not merged["api_id"] or not merged["api_hash"]):raise UserError("启用 Bot 前必须配置 API、Token 及允许使用的用户 ID")
     if merged["user_enabled"] and (not merged["api_id"] or not merged["api_hash"]):raise UserError("启用个人账号前请填写 API ID 和 Hash")
     try:ZoneInfo(merged["timezone"])
@@ -205,6 +206,12 @@ async def account_2fa(body:Code,csrf=Depends(auth)):
     except Exception:raise UserError("两步验证失败")
 @app.get("/api/account/state")
 async def account_state(csrf=Depends(auth)):return engine.state()
+@app.post("/api/account/test-user")
+async def test_user_connection(csrf=Depends(auth)):return await engine.test_user_connection()
+class TestBot(BaseModel):
+    user_id:int=Field(gt=0,lt=2**52)
+@app.post("/api/account/test-bot")
+async def test_bot_connection(body:TestBot,csrf=Depends(auth)):return await engine.test_bot_connection(body.user_id)
 @app.get("/api/dialogs")
 async def dialogs(csrf=Depends(auth)):return await engine.dialogs()
 class Source(BaseModel):
