@@ -140,20 +140,21 @@ function archiveMessage(m,q){
  const link=/^https:\/\/t\.me\/(?:c\/\d+|[A-Za-z][A-Za-z0-9_]{3,31})\/\d+$/.test(m.link||"")?m.link:"";
  const open=link?'<a class="inline-link" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">原消息 #'+esc(m.mid)+'</a>':'<span class="hint">消息 #'+esc(m.mid)+'</span>';
  const body=m.body?archiveHighlight(m.body,q):"";
- const attachment=m.filename?'<div class="record-attachment">'+archiveHighlight(m.filename,q)+' · '+open+'</div>':"";
+ const attachment=m.filename?'<div class="record-attachment">'+archiveHighlight(m.filename,q)+'</div>':"";
  const reply=m.reply_id?'<div class="record-reply"><span class="hint">↳ 回复 #'+esc(m.reply_id)+'</span> '+(m.reply_sender?'<strong>'+archiveHighlight(m.reply_sender,q)+'：</strong>':"")+archiveHighlight(m.reply_text||"原消息未归档或不可访问",q)+'</div>':"";
- return (body||(!attachment?esc("["+m.kind+"]"):""))+attachment+reply+(!attachment?'<div class="record-origin">'+open+'</div>':"");
+ return reply+'<div class="record-content">'+(body||(!attachment?esc("["+m.kind+"]"):""))+attachment+'</div><div class="record-origin">'+open+'</div>';
 }
 async function archiveRecords(n,body){
  const [sources,tasks,cfg]=await Promise.all([api("/archive/sources"),api("/backfill"),api("/settings")]);if(!archiveHere(n,"records"))return;
  const initial={chat:"",sender:"",q:"",...archiveRange(archiveToday(cfg.timezone),"7"),range:"7",scope:"all",task:"",sort:"desc",offset:0};
+ let pageSize=Math.max(1,Math.min(200,Math.trunc(Number(stateGet("archive-page-size",100)))||100));
  const saved=stateGet("archive-records",{});let filters={...initial,...saved};if(!saved.range&&saved.task)filters.range="custom";if(!ARCHIVE_RANGES.some(([x])=>x===filters.range))filters.range="7";if(filters.range!=="custom")Object.assign(filters,archiveRange(archiveToday(cfg.timezone),filters.range));if(!["all","live","history"].includes(filters.scope))filters.scope="all";if(!["asc","desc"].includes(filters.sort))filters.sort="desc";if(filters.chat&&!sources.some(x=>x.chat===filters.chat))filters.chat="";if(filters.task&&(!tasks.some(x=>x.id===filters.task&&(!filters.chat||x.chat===filters.chat))||filters.scope!=="history")){filters.task="";if(filters.scope==="history"){filters.range="all";filters.start="";filters.end=""}}if(filters.task)filters.chat=tasks.find(x=>x.id===filters.task).chat;
  function matchingTasks(){return tasks.filter(t=>!filters.chat||t.chat===filters.chat)}
  function taskOptions(){
   const list=matchingTasks();
   return '<option value="">'+(list.length?"全部历史任务":filters.chat?"该来源暂无历史任务":"暂无历史任务")+'</option>'+list.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.title+" · "+t.start+" 至 "+t.end+" · 创建 "+dt(t.created)+" · #"+t.id.slice(-6))+'</option>').join("");
  }
- body.innerHTML=card("聊天记录",'<form id="record-search"><div class="record-toolbar"><div class="record-keyword">'+field("搜索消息","q",filters.q,"text","输入消息关键词、文件名或发送者")+'</div><label>记录类型<select name="scope"><option value="all">全部记录</option><option value="live">实时归档</option><option value="history">历史同步</option></select></label><label>来源<select name="chat">'+archiveOptions(sources,filters.chat,"全部来源")+'</select></label><label>日期范围<select name="range">'+archiveRangeOptions(filters.range)+'</select></label>'+field("开始日期","start",filters.start,"date")+field("结束日期","end",filters.end,"date")+'<div class="record-search-actions"><button class="primary">搜索</button><button id="record-reset" type="button">重置</button></div></div><div id="record-task-wrap" class="'+(filters.scope==="history"?"":"hidden")+'"><label>历史任务<select name="task">'+taskOptions()+'</select></label></div><div class="toolbar"><span id="record-active-filters" class="hint"></span><span class="spacer"></span><button type="button" data-record-export="txt" disabled>导出 TXT</button><button type="button" data-record-export="json" disabled>导出 JSON</button><button type="button" data-record-export="html" disabled>导出 HTML</button></div></form><div id="record-result-summary" class="hint" aria-live="polite"></div><div class="table-wrap record-table"><table><thead><tr><th><button id="record-sort" class="table-head-btn" aria-label="切换时间排序">时间 <span id="record-sort-arrow"></span></button></th><th><button id="record-filter" class="table-head-btn" aria-label="筛选来源和发送者">来源 / 发送者 <span class="filter-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8L4 5Z"/></svg></span></button></th><th>记录类型</th><th>消息</th></tr></thead><tbody id="record-rows"></tbody></table></div><div class="toolbar"><button id="record-prev">上一页</button><span id="record-page"></span><button id="record-next">下一页</button></div>');
+ body.innerHTML=card("聊天记录",'<form id="record-search"><div class="record-toolbar"><div class="record-keyword">'+field("搜索消息","q",filters.q,"text","输入消息关键词、文件名或发送者")+'</div><label>记录类型<select name="scope"><option value="all">全部记录</option><option value="live">实时归档</option><option value="history">历史同步</option></select></label><label>来源<select name="chat">'+archiveOptions(sources,filters.chat,"全部来源")+'</select></label><label>日期范围<select name="range">'+archiveRangeOptions(filters.range)+'</select></label>'+field("开始日期","start",filters.start,"date")+field("结束日期","end",filters.end,"date")+'<div class="record-search-actions"><button class="primary">搜索</button><button id="record-reset" type="button">重置</button></div></div><div id="record-task-wrap" class="'+(filters.scope==="history"?"":"hidden")+'"><label>历史任务<select name="task">'+taskOptions()+'</select></label></div><div class="toolbar"><span id="record-active-filters" class="hint"></span><span class="spacer"></span><button type="button" data-record-export="txt" disabled>导出 TXT</button><button type="button" data-record-export="json" disabled>导出 JSON</button><button type="button" data-record-export="html" disabled>导出 HTML</button></div></form><div id="record-result-summary" class="hint" aria-live="polite"></div><div class="table-wrap record-table"><table><thead><tr><th><button id="record-sort" class="table-head-btn" aria-label="切换时间排序">时间 <span id="record-sort-arrow"></span></button></th><th><button id="record-filter" class="table-head-btn" aria-label="筛选来源和发送者">来源 / 发送者 <span class="filter-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8L4 5Z"/></svg></span></button></th><th>记录类型</th><th>消息</th></tr></thead><tbody id="record-rows"></tbody></table></div><div class="record-pagination" aria-label="聊天记录分页"><div class="record-page-controls"><button id="record-prev" type="button">上一页</button><span id="record-page" aria-live="polite"></span><button id="record-next" type="button">下一页</button></div><form id="record-jump-form" class="record-page-input"><label for="record-jump">跳至</label><input id="record-jump" type="number" min="1" max="1" step="1" value="1" required><span>页</span><button type="submit">跳转</button></form><form id="record-size-form" class="record-page-input"><label for="record-size">每页</label><input id="record-size" type="number" min="1" max="200" step="1" value="'+pageSize+'" aria-label="每页条数（1至200）" title="支持 1–200 条" required><span>条</span></form></div>')+'<div class="record-scroll" aria-label="快捷滚动"><button id="record-scroll-top" title="返回顶部" aria-label="返回顶部"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button><button id="record-scroll-bottom" title="直达底部" aria-label="直达底部"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>';
  const form=$("#record-search");
  let total=0,seq=0,searching=0,debounce=null,lastResult="";
  function syncForm(){
@@ -185,16 +186,18 @@ async function archiveRecords(n,body){
   if(filters.range!=="custom"){const range=archiveRange(archiveToday(cfg.timezone),filters.range);if(range.start!==filters.start||range.end!==filters.end){Object.assign(filters,range);syncForm()}}
   save();filterText();if(!silent){exportEnabled(false);$("#record-result-summary").textContent="查询中…"}const current=++seq;searching++;
   let result;
-  try{result=await api("/messages/search?"+new URLSearchParams({...filters,limit:100,offset:filters.offset||0}))}finally{searching--}
+  try{result=await api("/messages/search?"+new URLSearchParams({...filters,limit:pageSize,offset:filters.offset||0}))}finally{searching--}
   if(!archiveHere(n,"records")||current!==seq)return;
   total=result.total;
-  const signature=JSON.stringify([filters,result]);if(silent&&signature===lastResult)return;
+  const signature=JSON.stringify([filters,pageSize,result]);if(silent&&signature===lastResult)return;
   lastResult=signature;
-  if(filters.offset>=total&&filters.offset>0){filters.offset=Math.max(0,Math.floor(Math.max(0,total-1)/100)*100);return search()}
+  if(filters.offset>=total&&filters.offset>0){filters.offset=Math.max(0,Math.floor(Math.max(0,total-1)/pageSize)*pageSize);return search()}
   $("#record-result-summary").textContent="共 "+total+" 条记录 · 当前页 "+result.items.length+" 条";
   $("#record-rows").innerHTML=result.items.length?result.items.map(m=>'<tr><td>'+esc(dt(m.date))+'</td><td class="wrap"><strong>'+esc(m.title)+'</strong><br><span class="muted">'+esc(m.sender)+'</span></td><td>'+archiveBadge(m.has_live&&m.has_history?"实时 + 历史":m.scope==="live"?"实时归档":"历史同步")+'</td><td class="record-body">'+archiveMessage(m,filters.q)+'</td></tr>').join(""):'<tr><td colspan="4">'+empty("暂无匹配记录，请调整筛选或同步历史消息")+'</td></tr>';
-  $("#record-page").textContent="第 "+(Math.floor(filters.offset/100)+1)+" / "+Math.max(1,Math.ceil(total/100))+" 页";
-  $("#record-prev").disabled=filters.offset===0;$("#record-next").disabled=filters.offset+100>=total;exportEnabled(total>0);
+  const currentPage=Math.floor(filters.offset/pageSize)+1,pageCount=Math.max(1,Math.ceil(total/pageSize));
+  $("#record-page").textContent="第 "+currentPage+" / "+pageCount+" 页";
+  const jump=$("#record-jump");jump.max=pageCount;if(!silent||document.activeElement!==jump)jump.value=currentPage;
+  $("#record-prev").disabled=filters.offset===0;$("#record-next").disabled=filters.offset+pageSize>=total;exportEnabled(total>0);
  }
  bindForm("#record-search",async()=>{clearTimeout(debounce);debounce=null;fromForm();filters.offset=0;await search()});
  form.elements.q.oninput=()=>{filters.q=form.elements.q.value;filters.offset=0;save();seq++;exportEnabled(false);$("#record-result-summary").textContent="正在筛选…";clearTimeout(debounce);debounce=setTimeout(()=>{debounce=null;search().catch(e=>toast(e.message))},300)};
@@ -204,7 +207,22 @@ async function archiveRecords(n,body){
  form.elements.range.onchange=()=>{setRange(form.elements.range.value);run()};
  for(const key of ["start","end"])form.elements[key].onchange=()=>{filters.range="custom";filters.start=form.elements.start.value;filters.end=form.elements.end.value;run()};
  $("#record-sort").onclick=()=>{filters.sort=filters.sort==="asc"?"desc":"asc";run()};
- $("#record-prev").onclick=()=>{filters.offset=Math.max(0,filters.offset-100);search().catch(e=>toast(e.message))};$("#record-next").onclick=()=>{if(filters.offset+100<total){filters.offset+=100;search().catch(e=>toast(e.message))}};
+ function scrollBehavior(){return matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"}
+ function jumpPage(value){
+  const target=Math.max(1,Math.min(Math.max(1,Math.ceil(total/pageSize)),Math.trunc(Number(value))||1));
+  clearTimeout(debounce);debounce=null;filters.offset=(target-1)*pageSize;
+  search().then(()=>{if(archiveHere(n,"records"))$("#record-result-summary").scrollIntoView({block:"start",behavior:scrollBehavior()})}).catch(e=>toast(e.message));
+ }
+ $("#record-prev").onclick=()=>jumpPage(Math.floor(filters.offset/pageSize));
+ $("#record-next").onclick=()=>jumpPage(Math.floor(filters.offset/pageSize)+2);
+ $("#record-jump-form").onsubmit=e=>{e.preventDefault();jumpPage($("#record-jump").value)};
+ function changeSize(){
+  const input=$("#record-size");if(!input.checkValidity()){input.reportValidity();return}
+  const value=Number(input.value);if(value===pageSize)return;pageSize=value;stateSet("archive-page-size",pageSize);run()
+ }
+ $("#record-size").onchange=changeSize;$("#record-size-form").onsubmit=e=>{e.preventDefault();changeSize()};
+ $("#record-scroll-top").onclick=()=>window.scrollTo({top:0,behavior:scrollBehavior()});
+ $("#record-scroll-bottom").onclick=()=>window.scrollTo({top:document.documentElement.scrollHeight,behavior:scrollBehavior()});
  $("#record-reset").onclick=()=>{filters={...initial};run()};
  $("#record-filter").onclick=()=>{
   const modal=archiveModal("筛选来源 / 发送者",field("搜索来源","source_q","","text","输入群组或频道名称")+'<label>来源<select name="chat">'+archiveOptions(sources,filters.chat,"全部来源")+'</select></label>'+field("搜索发送者","sender_q","","text","按发送者名称查找")+'<label>发送者<select name="sender"><option value="">全部发送者</option></select></label>',"应用筛选",async d=>{filters.chat=d.chat;filters.sender=d.sender;if(filters.task&&tasks.find(x=>x.id===filters.task)?.chat!==filters.chat){filters.task="";setRange("all")}filters.offset=0;syncForm();await search()});
@@ -217,7 +235,7 @@ async function archiveRecords(n,body){
   chat.onchange=()=>loadSenders().catch(e=>toast(e.message));mf.elements.sender_q.oninput=()=>{clearTimeout(debounce);debounce=setTimeout(()=>loadSenders().catch(e=>toast(e.message)),250)};loadSenders().catch(e=>toast(e.message));
  };
  bindButtons("[data-record-export]",async d=>{if(!total)throw Error("没有可导出的记录");const res=await fetch("/api/messages/export?"+new URLSearchParams({...filters,format:d.recordExport}),{credentials:"same-origin"});if(!res.ok){const data=await res.json();if(res.status===401)showLogin();throw Error(data.detail||"导出失败")}const url=URL.createObjectURL(await res.blob()),a=document.createElement("a");a.href=url;a.download="tg-hub-export."+d.recordExport;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast("导出完成")});
- const offset=Number(filters.offset);filters.offset=Number.isFinite(offset)&&offset>=0?Math.floor(offset/100)*100:0;
+ const offset=Number(filters.offset);filters.offset=Number.isFinite(offset)&&offset>=0?Math.floor(offset/pageSize)*pageSize:0;
  await search();
  if(archiveHere(n,"records"))timer=setInterval(()=>{if(!document.hidden&&!searching&&!debounce&&!document.querySelector(".archive-dialog[open]")&&filters.offset===0&&filters.sort==="desc"&&filters.scope!=="history"&&!document.activeElement?.matches('input[type=date]'))search(true).catch(()=>{})},2000);
 }
