@@ -70,6 +70,13 @@ try:
     assert b"function archiveSources" in request("/static/archive.js")
     assert json.loads(request("/api/archive/info"))["default_retention"]==9
     assert json.loads(request("/api/messages/search?scope=live"))["total"]==1
+    request("/api/archive/clear-live",{"chat":"-100123"},code=403)
+    assert json.loads(request("/api/archive/check-files"))["total"]==0
+    # Clear a non-matching date, then a specific source. The destructive APIs
+    # are authenticated and do not touch unrelated data.
+    assert json.loads(request("/api/archive/clear-live",{"chat":"-100123","start":"1900-01-01","end":"1900-01-01"},csrf=c))["deleted_records"]==0
+    assert json.loads(request("/api/archive/clear-live",{"chat":"-100123"},csrf=c))["deleted_records"]==1
+    assert json.loads(request("/api/messages/search?scope=live"))["total"]==0
     legacy="scheduled_messages:\n- chat_id: '@ExampleBot'\n  message: '/checkin'\n  time: '09:10'\ntransfer_message:\n- source_chat: -10012345\n  target_chat: '@ExampleBot'\n  include_keywords: [test]\n"
     # YAML parser receives normal line breaks rather than literal backslash-n.
     legacy=legacy.replace("\\n","\n")

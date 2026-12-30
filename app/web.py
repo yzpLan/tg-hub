@@ -220,6 +220,34 @@ class RemoveSource(BaseModel):erase:bool=False
 @app.get("/api/archive/info")
 async def archive_info(csrf=Depends(auth)):
     return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"connected":engine.user_status=="已连接"}
+class ClearLive(BaseModel):
+    chat:str=Field(min_length=1,max_length=150)
+    start:date|None=None
+    end:date|None=None
+class FileReconcile(BaseModel):
+    scope:str
+    batch:str=Field(default="",max_length=100)
+    chat:str=Field(min_length=1,max_length=150)
+    day:date
+    count:int=Field(ge=1)
+    action:str
+@app.post("/api/archive/clear-live")
+async def clear_live(body:ClearLive,csrf=Depends(auth)):
+    if body.start and body.end and body.start>body.end:raise UserError("开始日期不能晚于结束日期")
+    n=await asyncio.to_thread(archive_store.clear_live,body.chat,str(body.start or ""),str(body.end or ""))
+    await asyncio.to_thread(archive_store.flush,500)
+    return {"deleted_records":n,"files_pending":archive_store.pending()}
+@app.get("/api/archive/check-files")
+async def archive_check_files(csrf=Depends(auth)):
+    try:return await asyncio.to_thread(archive_store.check_files)
+    except (OSError,ValueError):raise UserError("归档目录不可用或路径异常，请检查 Compose 挂载")
+@app.post("/api/archive/reconcile-file")
+async def archive_reconcile_file(body:FileReconcile,csrf=Depends(auth)):
+    try:n=await asyncio.to_thread(archive_store.reconcile_file,body.scope,body.batch,body.chat,str(body.day),body.count,body.action)
+    except (OSError,ValueError):raise UserError("归档目录不可用或请求无效")
+    if n is None:raise UserError("文件状态已变化，请重新检查")
+    await asyncio.to_thread(archive_store.flush,100)
+    return {"deleted_records":n,"files_pending":archive_store.pending()}
 @app.get("/api/sources")
 async def sources(csrf=Depends(auth)):
     rows=archive_store.source_rows()
@@ -272,6 +300,7 @@ def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
     args=[];where=[]
     tz=ZoneInfo(db.settings()["timezone"])
     if scope not in ("all","live","history"):raise UserError("记录类型无效")
+    if task and scope!="history":task=""
     try:
         lo=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc).isoformat() if start else ""
         hi=(datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=tz)+timedelta(days=1)).astimezone(timezone.utc).isoformat() if end else ""
@@ -357,7 +386,10 @@ async def backfill(body:Backfill,csrf=Depends(auth)):
 async def backfill_status(csrf=Depends(auth)):
     rows=archive_store.tasks()
     pending={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_dirty WHERE scope='history' GROUP BY batch")}
-    for row in rows:row["files_pending"]=pending.get(row["id"],0)
+    stored={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_records WHERE scope='history' GROUP BY batch")}
+    for row in rows:
+        row["files_pending"]=pending.get(row["id"],0)
+        row["stored_count"]=stored.get(row["id"],0)
     return rows
 @app.post("/api/backfill/{jid}/retry")
 async def history_retry(jid:str,csrf=Depends(auth)):
