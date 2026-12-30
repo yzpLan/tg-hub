@@ -1,5 +1,6 @@
 "use strict";
 // Chat archive is split into three independently refreshed workspaces.
+let archiveDialogsCache=null;
 const ARCHIVE_TABS=[["sources","来源管理"],["history","历史同步"],["records","聊天记录"]];
 function archiveOptions(rows,value,emptyLabel=null){
  let html=emptyLabel===null?"":'<option value="">'+esc(emptyLabel)+'</option>';
@@ -26,7 +27,12 @@ async function archiveCheckFiles(){
 function archiveClearLive(x,onDone){
  archiveModal("清理实时归档",'<p>清理「'+esc(x.title)+'」的本地实时记录及对应 TXT，不影响历史同步、来源设置或 Telegram 原始消息。</p>'+field("开始日期（留空不限）","start","","date")+field("结束日期（留空不限）","end","","date")+'<p class="hint">两个日期均留空表示删除该来源的全部实时归档。开启的来源仍会继续接收新消息。</p>',"确认清理",async d=>{if(d.start&&d.end&&d.start>d.end)throw Error("开始日期不能晚于结束日期");const r=await api("/archive/clear-live",{chat:x.chat,start:d.start||null,end:d.end||null});toast("已清理 "+r.deleted_records+" 条实时记录"+(r.files_pending?"，文件同步处理中":""));await onDone()},true)
 }
-function archiveBadge(s){const tone=["实时采集中","同步完成"].includes(s)?"ok":["采集异常","同步失败","账号未连接"].includes(s)?"bad":"";return '<span class="badge '+tone+'">'+esc(s)+'</span>'}
+function archiveBadge(s){const tone=["实时采集中","等待新消息","同步完成"].includes(s)?"ok":["采集异常","同步失败","账号未连接"].includes(s)?"bad":"";return '<span class="badge '+tone+'">'+esc(s)+'</span>'}
+function archiveSourceStats(row){
+ const count=Number(row.live_count||0);
+ let details=count?'最近采集：'+dt(row.last_capture):row.enabled&&row.last_checked_at?'最近检查：'+dt(row.last_checked_at):row.enabled?'等待首次检查':'—';
+ return count+' 条<br><span class="muted">'+esc(details)+'</span>'+(row.enabled&&row.archive_started_at?'<br><span class="hint">开启：'+esc(dt(row.archive_started_at))+'</span>':"");
+}
 function archiveDays(n){return Number(n)===0?"永久":Number(n)+" 天"}
 function archiveHere(n,tab){return page==="archive"&&archiveTab===tab&&n===refreshVersion}
 function archiveModal(title,body,action,handler,danger=false){
@@ -47,14 +53,14 @@ async function archive(n){
 async function archiveSources(n,body){
  const [sources,info]=await Promise.all([api("/sources"),api("/archive/info")]);if(!archiveHere(n,"sources"))return;
  const draft=stateGet("archive-source-draft",{ref:"",title:"",keyword:"",dialog:""});
- body.innerHTML=card("添加采集来源",'<p class="hint">选择会话或粘贴一条 Telegram 消息链接，自动解析 ID。添加后默认暂停，由下方列表单独开启实时归档。</p><form id="source-add-form"><div class="source-picker"><label>选择会话<select id="source-dialogs"><option value="">正在读取会话…</option></select></label><button id="source-refresh" type="button">刷新</button></div><div id="source-dialog-hint" class="hint"></div><div class="source-fields"><div><label class="field">会话 ID / 用户名 / 消息链接<input name="ref" required placeholder="https://t.me/频道名/123 或 -100…" value="'+esc(draft.ref||"")+'"></label><div class="row"><button id="source-resolve" type="button" class="text-button">解析会话</button><span id="source-resolve-state" class="hint"></span></div></div>'+field("显示名称（可选）","title",draft.title||"")+field("包含关键词（可选）","keyword",draft.keyword||"")+'</div><div class="row"><button class="primary">添加来源</button><span class="hint">新来源默认保留 '+esc(archiveDays(info.default_retention))+'，可在编辑时修改。</span></div></form>')+card("已添加来源",'<p class="hint">打开某个来源的归档开关后，自动保存开启期间的新消息。暂停不会补采暂停期间的消息，已存实时记录仍按保留期清理。</p><div class="toolbar"><button id="archive-check-files" type="button">归档文件检查</button></div><div id="archive-source-list"></div><div class="hint" id="source-pending"></div>');
+ body.innerHTML=card("添加采集来源",'<p class="hint">选择会话或粘贴一条 Telegram 消息链接，自动解析 ID。添加后默认暂停，由下方列表单独开启实时归档。</p><form id="source-add-form"><div class="source-picker"><label>选择会话<select id="source-dialogs"><option value="">点击刷新读取会话</option></select></label><button id="source-refresh" type="button">刷新</button></div><div id="source-dialog-hint" class="hint"></div><div class="source-fields"><div><label class="field">会话 ID / 用户名 / 消息链接<input name="ref" required placeholder="https://t.me/频道名/123 或 -100…" value="'+esc(draft.ref||"")+'"></label><div class="row"><button id="source-resolve" type="button" class="text-button">解析会话</button><span id="source-resolve-state" class="hint"></span></div></div>'+field("显示名称（可选）","title",draft.title||"")+field("包含关键词（可选）","keyword",draft.keyword||"")+'</div><div class="row"><button class="primary">添加来源</button><span class="hint">新来源默认保留 '+esc(archiveDays(info.default_retention))+'，可在编辑时修改。</span></div></form>')+card("已添加来源",'<p class="hint">打开某个来源的归档开关后，自动保存开启期间的新消息。暂停不会补采暂停期间的消息，已存实时记录仍按保留期清理。</p><div class="toolbar"><button id="archive-check-files" type="button">归档文件检查</button></div><div id="archive-source-list"></div><div class="hint" id="source-pending"></div>');
  const form=$("#source-add-form"),select=$("#source-dialogs");
- let dialogs=[],dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false;$("#archive-check-files").onclick=()=>archiveCheckFiles().catch(e=>toast(e.message));
+ let dialogs=archiveDialogsCache||[],dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false;$("#archive-check-files").onclick=()=>archiveCheckFiles().catch(e=>toast(e.message));
  function saveDraft(){stateSet("archive-source-draft",{...formData(form),dialog:dialogSelected})}
  form.addEventListener("input",saveDraft);
  async function loadDialogs(){
    const b=$("#source-refresh");b.disabled=true;select.disabled=true;$("#source-dialog-hint").textContent="正在读取 Telegram 会话…";
-   try{const list=await api("/dialogs");if(!archiveHere(n,"sources"))return;dialogs=list;select.innerHTML=archiveOptions(list,dialogSelected,"请选择会话");select.value=dialogSelected;if(!select.value)dialogSelected="";$("#source-dialog-hint").textContent="已读取 "+list.length+" 个会话；也可手动填写 ID 或链接。"}
+   try{const list=await api("/dialogs");if(!archiveHere(n,"sources"))return;dialogs=list;archiveDialogsCache=list;select.innerHTML=archiveOptions(list,dialogSelected,"请选择会话");select.value=dialogSelected;if(!select.value)dialogSelected="";$("#source-dialog-hint").textContent="已读取 "+list.length+" 个会话；也可手动填写 ID 或链接。"}
    catch(err){if(archiveHere(n,"sources")){select.innerHTML='<option value="">无法读取会话</option>';$("#source-dialog-hint").textContent=err.message+"，仍可手动输入。"}}
    finally{if(archiveHere(n,"sources")){b.disabled=false;select.disabled=false}}
  }
@@ -65,16 +71,17 @@ async function archiveSources(n,body){
    catch(err){if(archiveHere(n,"sources")&&seq===resolveSeq)$("#source-resolve-state").textContent=err.message;throw err}
  }
  select.onchange=()=>{dialogSelected=select.value;const v=dialogs.find(x=>x.chat===dialogSelected);if(v){resolveSeq++;form.elements.ref.value=v.chat;form.elements.title.value=v.title;$("#source-resolve-state").textContent="已选择会话"}saveDraft()};
+ if(archiveDialogsCache){select.innerHTML=archiveOptions(dialogs,dialogSelected,"请选择会话");select.value=dialogSelected;$("#source-dialog-hint").textContent="已读取 "+dialogs.length+" 个会话；点击刷新可重新读取。"}else $("#source-dialog-hint").textContent="点击右侧刷新读取 Telegram 会话，也可直接填写 ID 或消息链接。";
  $("#source-refresh").onclick=loadDialogs;
  $("#source-resolve").onclick=()=>resolve().catch(e=>toast(e.message));
  form.elements.ref.addEventListener("input",()=>{dialogSelected="";select.value="";resolveSeq++;clearTimeout(resolveTimer);if(/^https:\/\/(?:t\.me|telegram\.me)\//i.test(form.elements.ref.value.trim()))resolveTimer=setTimeout(()=>resolve().catch(()=>{}),350);saveDraft()});
  async function refreshRows(){
   if(polling||!archiveHere(n,"sources"))return;polling=true;
-  try{const [data,meta]=await Promise.all([api("/sources"),api("/archive/info")]);if(!archiveHere(n,"sources"))return;const structural=x=>JSON.stringify(x.map(({live_count,last_capture,last_id,...rest})=>rest));const changed=structural(rows)!==structural(data);rows=data;if(changed)drawRows();else for(const row of rows){const cell=[...document.querySelectorAll("[data-source-stats]")].find(e=>e.dataset.sourceStats===row.chat);if(cell)cell.innerHTML=Number(row.live_count||0)+' 条<br><span class="muted">'+esc(dt(row.last_capture))+'</span>'}$("#source-pending").textContent=meta.pending_files?"待写入或待清理日志文件："+meta.pending_files:"本地归档文件已同步。"}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{polling=false}
+  try{const [data,meta]=await Promise.all([api("/sources"),api("/archive/info")]);if(!archiveHere(n,"sources"))return;const structural=x=>JSON.stringify(x.map(({live_count,last_capture,last_id,last_checked_at,...rest})=>rest));const changed=structural(rows)!==structural(data);rows=data;if(changed)drawRows();else for(const row of rows){const cell=[...document.querySelectorAll("[data-source-stats]")].find(e=>e.dataset.sourceStats===row.chat);if(cell)cell.innerHTML=archiveSourceStats(row)}$("#source-pending").textContent=meta.pending_files?"待写入或待清理日志文件："+meta.pending_files:"本地归档文件已同步。"}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{polling=false}
  }
  function drawRows(){
   if(!archiveHere(n,"sources"))return;
-  $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap"><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></td><td class="wrap">'+esc(x.keyword||"全部")+'</td><td>'+esc(archiveDays(x.retention_days))+'</td><td><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-source-stats="'+esc(x.chat)+'">'+Number(x.live_count||0)+' 条<br><span class="muted">'+esc(dt(x.last_capture))+'</span></td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty("尚未添加来源");
+  $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap"><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></td><td class="wrap">'+esc(x.keyword||"全部")+'</td><td>'+esc(archiveDays(x.retention_days))+'</td><td><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-source-stats="'+esc(x.chat)+'">'+archiveSourceStats(x)+'</td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty("尚未添加来源");
   document.querySelectorAll("[data-source-toggle]").forEach(el=>el.onchange=async()=>{const desired=el.checked;el.disabled=true;try{await api("/sources/"+encodeURIComponent(el.dataset.sourceToggle)+"/toggle",{enabled:desired});toast(desired?"实时归档已开启":"实时归档已暂停");await refreshRows()}catch(err){el.checked=!desired;toast(err.message)}finally{el.disabled=false}});
   bindButtons("[data-source-view]",d=>{stateSet("archive-records",{chat:d.sourceView,sender:"",q:"",scope:"live",range:"7",task:"",sort:"desc",offset:0});navigate("archive","records")});
   bindButtons("[data-source-clear]",d=>{const x=rows.find(r=>r.chat===d.sourceClear);if(x)archiveClearLive(x,refreshRows)});
@@ -82,7 +89,7 @@ async function archiveSources(n,body){
   bindButtons("[data-source-remove]",d=>{const x=rows.find(r=>r.chat===d.sourceRemove);if(!x)return;archiveModal("移除来源",'<p>移除「'+esc(x.title)+'」会立即停止实时归档，默认保留已经存储的内容。</p>'+checkbox("同时删除该会话的本地实时与历史记录","erase",false)+'<p class="hint">仅操作本地数据，不删除 Telegram 原始消息。</p>',"确认移除",async v=>{await api("/sources/"+encodeURIComponent(x.chat)+"/remove",{erase:v.erase});toast(v.erase?"来源及本地记录已移除，文件清理处理中":"来源已移除，已有记录保留");await refreshRows()},true)});
  }
  bindForm("#source-add-form",async d=>{await api("/sources",d);resolveSeq++;clearTimeout(resolveTimer);for(const name of ["ref","title","keyword"])form.elements[name].value="";dialogSelected="";select.value="";$("#source-resolve-state").textContent="";saveDraft();toast("来源已添加，默认暂停实时归档");await refreshRows()});
- drawRows();loadDialogs();if(archiveHere(n,"sources"))timer=setInterval(()=>{refreshRows()},2000);
+ drawRows();if(archiveHere(n,"sources"))timer=setInterval(()=>{refreshRows()},2000);
 }
 async function archiveHistory(n,body){
  const [sources,cfg]=await Promise.all([api("/sources"),api("/settings")]);if(!archiveHere(n,"history"))return;

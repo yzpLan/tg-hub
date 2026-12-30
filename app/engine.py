@@ -8,6 +8,7 @@ import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors
 from . import db, archive_store
+from .version import VERSION
 
 KINDS={"files","photos","videos","audios","texts"}
 LABELS={"files":"文件","photos":"图片","videos":"视频","audios":"音频","texts":"文字"}
@@ -116,7 +117,7 @@ class Engine:
             u=urlsplit(cfg["proxy"])
             if u.scheme not in ("socks5","socks4","http") or not u.hostname or not u.port:raise UserError("代理地址无效")
             proxy=(u.scheme,u.hostname,u.port,True,u.username,u.password)
-        return TelegramClient(str(db.DATA/name),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version="0.1.0",sequential_updates=True)
+        return TelegramClient(str(db.DATA/name),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version=VERSION,sequential_updates=True)
     async def manage(self):
         while True:
             try:
@@ -246,7 +247,7 @@ class Engine:
                                 if not restricted(msg,ent) and (not cutoff or archive_store.day_for(msg.date,tz)>=cutoff) and (not current["keyword"] or current["keyword"].lower() in (msg.raw_text or "").lower()):
                                     await self.record(msg,src["chat"],current["title"],require_enabled=True,generation=generation)
                                 db.write("UPDATE sources SET last_id=MAX(last_id,?),last_error='' WHERE chat=? AND enabled=1 AND archive_started_at=?",(msg.id,src["chat"],generation))
-                            db.write("UPDATE sources SET last_error='' WHERE chat=? AND enabled=1 AND archive_started_at=?",(src["chat"],generation))
+                            db.write("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(db.utcnow(),src["chat"],generation))
                             self.archive_retry.pop(src["chat"],None)
                         except asyncio.CancelledError:raise
                         except errors.FloodWaitError as ex:

@@ -1,6 +1,7 @@
 import json, os, sys, time, subprocess, urllib.request, urllib.error, http.cookiejar
 from pathlib import Path
 from app import db, archive_store
+from app.version import VERSION
 from datetime import datetime
 from app.engine import parse_link,safe_name,regex_match,UserError,publish,digest,Engine
 assert parse_link("https://t.me/SenPlayerApp/677960")==("SenPlayerApp",677960)
@@ -66,6 +67,9 @@ try:
     assert b"&lt;script&gt;" in request("/api/messages/export?format=html")
     assert json.loads(request("/api/rules/test",{"include":"abc","exclude":"bad","text":"ABC"},csrf=c))["matches"]
     assert b"TG Hub" in request("/")
+    assert VERSION.encode() in request("/") and b"__TG_HUB_VERSION__" not in request("/")
+    assert json.loads(request("/healthz"))["version"]==VERSION
+    assert ("/static/archive.js?v="+VERSION).encode() in request("/")
     assert b"function navigate" in request("/static/app.js")
     assert b"function archiveSources" in request("/static/archive.js")
     assert json.loads(request("/api/archive/info"))["default_retention"]==9

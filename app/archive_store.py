@@ -47,6 +47,7 @@ def initialize():
         if "retention_days" not in cols:c.execute("ALTER TABLE sources ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 7")
         if "archive_started_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN archive_started_at TEXT NOT NULL DEFAULT ''")
         if "last_error" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+        if "last_checked_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT ''")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS archive_folders(chat TEXT PRIMARY KEY,folder TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS archive_records(scope TEXT NOT NULL CHECK(scope IN ('live','history')),batch TEXT NOT NULL DEFAULT '',chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,day TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(scope,batch,chat,mid));

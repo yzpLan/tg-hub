@@ -5,11 +5,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request, Depends
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
 from . import db, archive_store
+from .version import VERSION
 from .engine import Engine, UserError, KINDS, peer_ref, parse_link, regex_match
 
 engine=Engine(); attempts={}; history_active={}; inspect_cache={}
@@ -57,7 +58,7 @@ async def life(app):
         await asyncio.gather(*active,return_exceptions=True)
         await engine.stop()
         os.umask(old)
-app=FastAPI(title="TG Hub",version="0.1.0",docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
+app=FastAPI(title="TG Hub",version=VERSION,docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
 
 @app.middleware("http")
 async def security(request,call_next):
@@ -68,12 +69,13 @@ async def security(request,call_next):
     response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="no-referrer"
     response.headers["Content-Security-Policy"]="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-    response.headers["Cache-Control"]="no-store"
+    response.headers["Cache-Control"]="no-store, no-cache, must-revalidate"
+    response.headers["X-TG-Hub-Version"]=VERSION
     return response
 @app.exception_handler(UserError)
 async def user_error(request,e):return JSONResponse({"detail":str(e)},status_code=400)
 @app.get("/healthz")
-async def health():return {"ok":True,"version":"0.1.0"}
+async def health():return {"ok":True,"version":VERSION}
 def auth_session(request:Request):
     token=request.cookies.get("tghub_session","")
     csrf=db.session(token)
@@ -252,7 +254,7 @@ async def archive_reconcile_file(body:FileReconcile,csrf=Depends(auth)):
 async def sources(csrf=Depends(auth)):
     rows=archive_store.source_rows()
     for r in rows:
-        r["status"]="已暂停" if not r["enabled"] else "账号未连接" if engine.user_status!="已连接" else "采集异常" if r["last_error"] else "实时采集中"
+        r["status"]="已暂停" if not r["enabled"] else "账号未连接" if engine.user_status!="已连接" else "采集异常" if r["last_error"] else ("实时采集中" if r["live_count"] else "等待新消息")
     return rows
 @app.get("/api/archive/sources")
 async def archived_sources(csrf=Depends(auth)):return archive_store.available_sources()
@@ -285,7 +287,7 @@ async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
                 if c.execute("SELECT 1 FROM sources WHERE chat=?",(resolved["chat"],)).fetchone():raise UserError("该会话已存在，请直接启用已有来源")
                 c.execute("UPDATE sources SET chat=? WHERE chat=? AND enabled=0",(resolved["chat"],chat))
                 chat=resolved["chat"]
-            c.execute("UPDATE sources SET enabled=1,last_id=?,archive_started_at=?,last_error='' WHERE chat=? AND enabled=0",(checkpoint,generation,chat))
+            c.execute("UPDATE sources SET enabled=1,last_id=?,archive_started_at=?,last_error='',last_checked_at='' WHERE chat=? AND enabled=0",(checkpoint,generation,chat))
     elif not body.enabled:
         db.write("UPDATE sources SET enabled=0,last_error='' WHERE chat=?",(chat,))
     return {"ok":True}
@@ -517,4 +519,6 @@ async def import_apply(body:ConfigImport,csrf=Depends(auth)):
     return apply(body.content)
 app.mount("/static",StaticFiles(directory=Path(__file__).resolve().parent.parent/"static"),name="static")
 @app.get("/")
-async def index():return FileResponse(Path(__file__).resolve().parent.parent/"static"/"index.html")
+async def index():
+    template=(Path(__file__).resolve().parent.parent/"static"/"index.html").read_text(encoding="utf-8")
+    return HTMLResponse(template.replace("__TG_HUB_VERSION__",VERSION))

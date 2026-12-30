@@ -2,9 +2,9 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark light"><title>TG Hub · 自托管管理中心</title>
-<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-<link rel="stylesheet" href="/static/style.css?v=7"><script defer src="/static/archive.js?v=7"></script><script defer src="/static/app.js?v=7"></script>
+<meta name="tg-hub-version" content="__TG_HUB_VERSION__"><meta name="color-scheme" content="dark light"><title>TG Hub · 自托管管理中心</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=__TG_HUB_VERSION__">
+<link rel="stylesheet" href="/static/style.css?v=__TG_HUB_VERSION__"><script defer src="/static/archive.js?v=__TG_HUB_VERSION__"></script><script defer src="/static/app.js?v=__TG_HUB_VERSION__"></script>
 </head>
 <body>
 <div id="login" class="login hidden">
@@ -18,7 +18,7 @@
   <aside class="sidebar" id="sidebar">
     <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9l-3 4H5a2 2 0 1 1 0-4ZM19 17h-9l3-4h6a2 2 0 1 1 0 4Z"/><path d="m15 5 3 3-3 3M9 19l-3-3 3-3"/></svg></div><div><strong>TG Hub</strong><small>Telegram 管理工作台</small></div></div>
     <nav id="nav" aria-label="主菜单"></nav>
-    <div class="side-bottom"><div class="local-status"><span class="status-dot"></span><span>自托管实例</span><span class="spacer"></span><span class="version">0.1.0 α</span></div></div>
+    <div class="side-bottom"><div class="local-status"><span class="status-dot"></span><span>自托管实例</span><span class="spacer"></span><span class="version">__TG_HUB_VERSION__</span></div></div>
   </aside>
   <section class="workspace"><header><div class="header-title"><button id="menu-toggle" class="icon-action mobile-only" aria-label="打开菜单" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="title">总览</h1></div><div class="row header-actions"><span id="status" class="badge">读取状态中</span><button id="default-warning" class="badge warning hidden" title="建议更换默认密码">默认密码</button>
 <button id="profile-toggle" class="profile-trigger" aria-label="个人信息" aria-expanded="false" aria-controls="profile-menu"><span id="header-avatar" class="avatar-circle">R</span></button>
