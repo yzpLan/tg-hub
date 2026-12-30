@@ -11,7 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from . import db
 
-from app.workspaces import locations
+from app.workspaces import locations, writes_allowed
 ROOT=locations(db.WORKSPACE_ID)[0]
 LOCK=threading.Lock()
 STAT_DEFAULT={"scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
@@ -379,6 +379,7 @@ def flush(limit=100,batch=None):
     if not LOCK.acquire(blocking=False):return 0
     done=0
     try:
+        if not writes_allowed(db.WORKSPACE_ID):return 0
         tz=zone()
         where=" WHERE batch=?" if batch is not None else ""
         select_args=(batch,limit) if batch is not None else (limit,)
@@ -448,6 +449,7 @@ def _missing_rows(c,scope=None,batch=None,chat=None,day=None):
 
 def check_files():
     with LOCK,db.conn() as c:
+        if not writes_allowed(db.WORKSPACE_ID):raise ValueError("账号目录改名尚未完成")
         # Fail closed if the archive root or scope directory is unavailable.
         for base in (ROOT,ROOT/"live",ROOT/"history"):
             if not base.is_dir():raise OSError("archive root unavailable")
@@ -457,6 +459,7 @@ def check_files():
 def reconcile_file(scope,batch,chat,day,count,action):
     if scope not in ("live","history") or action not in ("regenerate","delete"):raise ValueError("invalid reconciliation")
     with LOCK,db.conn() as c:
+        if not writes_allowed(db.WORKSPACE_ID):raise ValueError("账号目录改名尚未完成")
         c.execute("BEGIN IMMEDIATE")
         for base in (ROOT,ROOT/"live",ROOT/"history"):
             if not base.is_dir():raise OSError("archive root unavailable")
@@ -475,6 +478,7 @@ def refresh_file_presence():
     """Inspect metadata only; never automatically delete database records."""
     if not LOCK.acquire(blocking=False):return 0
     try:
+        if not writes_allowed(db.WORKSPACE_ID):return 0
         for base in (ROOT,ROOT/"live",ROOT/"history"):
             if not base.is_dir():raise OSError("archive root unavailable")
         rows=db.rows("""SELECT f.*,a.folder FROM archive_file_stats f JOIN archive_folders a ON a.chat=f.chat WHERE f.present=1""")

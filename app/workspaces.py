@@ -21,6 +21,8 @@ def init_registry(c):
     """)
     cols={row["name"] for row in c.execute("PRAGMA table_info(workspaces)")}
     if "state" not in cols:c.execute("ALTER TABLE workspaces ADD COLUMN state TEXT NOT NULL DEFAULT 'active'")
+    for key in ("folder_pending","folder_sync_status"):
+        if key not in cols:c.execute(f"ALTER TABLE workspaces ADD COLUMN {key} TEXT NOT NULL DEFAULT ''")
     c.execute("INSERT OR IGNORE INTO workspaces(id,created) VALUES(?,?)",(PRIMARY,main_db.utcnow()))
 
 def rows():
@@ -93,6 +95,99 @@ def upgrade_legacy_folder(wid):
         for dst,src in reversed(moves):dst.rename(src)
         raise
 
+def target_folder(row):
+    if not row or not row["user_id"]:return ""
+    return identity_folder({"id":row["user_id"],"username":row["username"],"name":row["name"]})
+
+def folder_status(row):
+    if not row:return {"folder":"","target":"","message":""}
+    return {"folder":row["folder"],"target":target_folder(row),"message":row.get("folder_sync_status",""),"pending":bool(row.get("folder_pending"))}
+
+def _status(wid,message):
+    main_db.write("UPDATE workspaces SET folder_sync_status=? WHERE id=? AND folder_sync_status!=?",(message,wid,message))
+
+def _rename_paths(row,new,allow_partial=False):
+    old=row["folder"];uid=row["user_id"]
+    if old==new or not valid_folder(old,uid) or not valid_folder(new,uid):raise WorkspaceError("账号目录名称异常")
+    pairs=[]
+    for base in base_paths():
+        src,dst=checked_path(base,base/old),checked_path(base,base/new)
+        if src.exists() and dst.exists():raise WorkspaceError("新目录已存在，未覆盖任何文件")
+        if src.exists() and src.is_dir():pairs.append((src,dst))
+        elif allow_partial and not src.exists() and dst.is_dir():pass
+        else:raise WorkspaceError("原账号目录缺失或不可用")
+    return pairs
+
+def _complete_pending(row):
+    """Recoverable two-mount rename. Registry commits only after both moves."""
+    new=row.get("folder_pending","")
+    if not new:return
+    pairs=_rename_paths(row,new,allow_partial=True)
+    done=[]
+    try:
+        for src,dst in pairs:
+            src.rename(dst);done.append((src,dst))
+        if not main_db.write("UPDATE workspaces SET folder=?,folder_pending='',folder_sync_status='' WHERE id=? AND folder=? AND folder_pending=? AND state='active'",(new,row["id"],row["folder"],new)):
+            raise WorkspaceError("账号配置在改名期间发生变化")
+    except BaseException:
+        for src,dst in reversed(done):
+            if not src.exists() and dst.is_dir():dst.rename(src)
+        raise
+
+def recover_pending(wid):
+    # Called before any file worker starts, even following a process crash.
+    row=get(wid)
+    if row and row.get("folder_pending"):_complete_pending(row)
+
+def writes_allowed(wid):
+    row=get(wid)
+    return bool(not row or not row.get("folder_pending"))
+
+def sync_folder(wid,db_mod,archives_mod,busy=False):
+    """Update the two roots without moving/copying individual files.
+    Caller runs on the event loop, so a new download cannot begin between the
+    busy check and the synchronous rename. File workers use the archive lock.
+    """
+    row=get(wid)
+    if not row or row["state"]!="active" or not row["folder"]:return folder_status(row)
+    desired=target_folder(row)
+    if desired==row["folder"] and not row.get("folder_pending"):
+        if row.get("folder_sync_status"):_status(wid,"")
+        return folder_status(get(wid))
+    if busy:
+        _status(wid,"等待当前下载完成后同步目录")
+        return folder_status(get(wid))
+    if not archives_mod.LOCK.acquire(blocking=False):
+        _status(wid,"等待当前归档文件写入完成")
+        return folder_status(get(wid))
+    try:
+        row=get(wid)
+        if row.get("folder_pending"):
+            _complete_pending(row)
+        else:
+            _rename_paths(row,desired)
+            if not main_db.write("UPDATE workspaces SET folder_pending=? WHERE id=? AND folder=? AND state='active' AND folder_pending=''",(desired,wid,row["folder"])):
+                raise WorkspaceError("账号配置发生变化，请稍后重试")
+            row=get(wid)
+            _complete_pending(row)
+        latest=get(wid)
+        ar,dr=base_paths()
+        archives_mod.ROOT=ar/latest["folder"];db_mod.DOWNLOADS=dr/latest["folder"]
+        return folder_status(latest)
+    except (OSError,WorkspaceError) as ex:
+        latest=get(wid)
+        # Clear the journal only if both OLD roots are intact. If a crash or
+        # rollback left half a migration, keep the journal and block file writes.
+        ar,dr=base_paths()
+        old=row["folder"]
+        if latest and latest.get("folder_pending") and all((base/old).is_dir() and (base/old).resolve()==base/old for base in (ar,dr)):
+            main_db.write("UPDATE workspaces SET folder_pending='' WHERE id=? AND folder=?",(wid,old))
+        message=str(ex) if isinstance(ex,WorkspaceError) else "目录改名失败，请检查挂载路径和权限"
+        if get(wid).get("folder_pending"):message="目录改名尚未完成，已暂停文件写入："+message
+        _status(wid,message)
+        return folder_status(get(wid))
+    finally:archives_mod.LOCK.release()
+
 def claim_user(wid,identity):
     uid=str(identity["id"]); folder=identity_folder(identity)
     with main_db.conn() as c:
@@ -159,6 +254,7 @@ def begin_delete(wid):
         c.execute("BEGIN IMMEDIATE")
         row=c.execute("SELECT * FROM workspaces WHERE id=? AND state!='deleted'",(wid,)).fetchone()
         if not row:raise WorkspaceError("工作空间不存在")
+        if row["folder_pending"]:raise WorkspaceError("账号目录改名尚未完成，请先解决目录冲突")
         if row["state"]=="active" and c.execute("SELECT count(*) FROM workspaces WHERE state='active'").fetchone()[0]<=1:
             raise WorkspaceError("至少保留一个工作空间，请先添加另一个账号")
         c.execute("UPDATE workspaces SET state='deleting' WHERE id=?",(wid,))
@@ -172,12 +268,12 @@ def finish_delete(wid):
         c.execute("BEGIN IMMEDIATE")
         c.execute("DELETE FROM workspace_bots WHERE workspace=?",(wid,))
         if wid==PRIMARY:
-            c.execute("UPDATE workspaces SET state='deleted',label='',folder='',user_id='',username='',name='' WHERE id=?",(wid,))
+            c.execute("UPDATE workspaces SET state='deleted',label='',folder='',user_id='',username='',name='',folder_pending='',folder_sync_status='' WHERE id=?",(wid,))
         else:c.execute("DELETE FROM workspaces WHERE id=? AND state='deleting'",(wid,))
 
 def checked_path(base,path):
     if base.resolve()!=base or path.resolve()!=path or path==base or not path.is_relative_to(base):
-        raise WorkspaceError("数据路径异常，拒绝删除")
+        raise WorkspaceError("数据路径异常，拒绝操作")
     return path
 
 def purge(row,delete_downloads):

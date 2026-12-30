@@ -100,7 +100,7 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0
-        self.busy=None;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
+        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop())]
     async def stop(self):
@@ -111,7 +111,7 @@ class Engine:
         for cli in (self.user,self.bot):
             if cli:await cli.disconnect()
     def state(self):
-        return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None}
+        return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None,"folder_sync":registry.folder_status(registry.get(db.WORKSPACE_ID))}
     def client(self,name,cfg):
         proxy=None
         if cfg.get("proxy"):
@@ -125,9 +125,26 @@ class Engine:
         try:
             if self.busy and not registry.get(db.WORKSPACE_ID)["folder"]:raise registry.WorkspaceError("等待当前下载完成后绑定目录")
             registry.claim_user(db.WORKSPACE_ID,identity)
-            registry.move_storage(db.WORKSPACE_ID,db,archive_store)
+            row=registry.get(db.WORKSPACE_ID);ar,dr=registry.base_paths()
+            if not row.get("folder_pending") and (archive_store.ROOT!=ar/row["folder"] or db.DOWNLOADS!=dr/row["folder"]):
+                registry.move_storage(db.WORKSPACE_ID,db,archive_store)
         except (registry.WorkspaceError,OSError) as ex:raise UserError(str(ex) if isinstance(ex,registry.WorkspaceError) else "账号目录初始化失败，请检查挂载权限")
+        self.identity_refresh_at=time.monotonic()+300
+        self.try_folder_sync(force=True)
         return identity
+    def try_folder_sync(self,force=False):
+        now=time.monotonic()
+        if not force and now<self.folder_retry_at:return registry.folder_status(registry.get(db.WORKSPACE_ID))
+        # Synchronous on the event loop: download_loop cannot start a new job
+        # after the busy check and before the paths have been atomically swapped.
+        status=registry.sync_folder(db.WORKSPACE_ID,db,archive_store,busy=bool(self.busy))
+        self.folder_retry_at=now+(5 if status.get("message","").startswith("等待") else 30)
+        return status
+    async def refresh_identity(self,cli,timeout=12):
+        me=await asyncio.wait_for(cli.get_me(),timeout)
+        if not me or getattr(me,"bot",False) or self.user is not cli:raise UserError("个人账号验证失败")
+        self.user_identity=self.bind_identity(me)
+        return self.user_identity
     async def manage(self):
         while True:
             try:
@@ -137,7 +154,7 @@ class Engine:
                     if self.user_key!=uk:
                         if self.qr_task:self.qr_task.cancel();await asyncio.gather(self.qr_task,return_exceptions=True);self.qr_task=None
                         if self.user:await self.user.disconnect()
-                        self.user=None;self.user_key=uk;self.qr=None;self.user_identity=None;self.user_status="未连接"
+                        self.user=None;self.user_key=uk;self.qr=None;self.user_identity=None;self.identity_refresh_at=0;self.user_status="未连接"
                     if self.bot_key!=bk:
                         if self.bot:await self.bot.disconnect()
                         self.bot=None;self.bot_key=bk;self.bot_identity=None;self.bot_status="未连接"
@@ -153,10 +170,14 @@ class Engine:
                             # A connect alone does not subscribe to Telegram updates.
                             # A high-level request activates the update stream.
                             if reconnected or self.user_status!="已连接" or not self.user_identity:
-                                me=await asyncio.wait_for(self.user.get_me(),20)
-                                if not me or getattr(me,"bot",False):raise UserError("个人账号验证失败")
-                                self.user_identity=self.bind_identity(me)
+                                await self.refresh_identity(self.user,20)
+                            elif time.monotonic()>=self.identity_refresh_at:
+                                try:await self.refresh_identity(self.user)
+                                except errors.FloodWaitError as ex:self.identity_refresh_at=time.monotonic()+max(60,ex.seconds)
+                                except UserError:raise
+                                except Exception:self.identity_refresh_at=time.monotonic()+60
                             self.user_status="已连接"
+                            self.try_folder_sync()
                         elif self.user_status not in ("等待扫码","需要两步验证密码"):self.user_status="待登录"
                     else:self.user_status="已关闭" if cfg["api_id"] else "未配置"
                     if cfg["bot_enabled"] and cfg["bot_token"] and cfg["api_id"] and cfg["api_hash"] and cfg["allowed_ids"]:
@@ -186,17 +207,19 @@ class Engine:
         if not me or not getattr(me,"id",None):raise UserError("Telegram 未返回账号身份")
         return {"id":str(me.id),"username":getattr(me,"username",None) or "","name":" ".join(x for x in (getattr(me,"first_name",None),getattr(me,"last_name",None)) if x)}
     async def test_user_connection(self):
-        cfg=db.settings()
-        if not cfg["user_enabled"] or not self.user or self.user_status!="已连接":raise UserError("请先连接 Telegram 个人账号")
-        key=(cfg["api_id"],cfg["api_hash"],cfg.get("proxy",""),cfg["user_enabled"])
-        if self.user_key!=key:raise UserError("账号配置正在更新，请稍后测试")
-        cli=self.user;started=time.monotonic()
-        try:me=await asyncio.wait_for(cli.get_me(),12)
-        except asyncio.TimeoutError:raise UserError("个人账号验证超时，请检查 Telegram 网络")
-        except Exception as ex:raise UserError("个人账号验证失败："+type(ex).__name__)
-        if not me or getattr(me,"bot",False) or self.user is not cli or db.settings()["user_enabled"] is not True:raise UserError("个人账号登录状态已变化，请重新验证")
-        self.user_identity=self.bind_identity(me)
-        return {"ok":True,"identity":self.user_identity,"elapsed_ms":round((time.monotonic()-started)*1000)}
+        async with self.lock:
+            cfg=db.settings()
+            if not cfg["user_enabled"] or not self.user or self.user_status!="已连接":raise UserError("请先连接 Telegram 个人账号")
+            key=(cfg["api_id"],cfg["api_hash"],cfg.get("proxy",""),cfg["user_enabled"])
+            if self.user_key!=key:raise UserError("账号配置正在更新，请稍后测试")
+            cli=self.user;started=time.monotonic()
+            try:
+                me=await asyncio.wait_for(cli.get_me(),12)
+            except asyncio.TimeoutError:raise UserError("个人账号验证超时，请检查 Telegram 网络")
+            except Exception as ex:raise UserError("个人账号验证失败："+type(ex).__name__)
+            if not me or getattr(me,"bot",False) or self.user is not cli or db.settings()["user_enabled"] is not True:raise UserError("个人账号登录状态已变化，请重新验证")
+            self.user_identity=self.bind_identity(me)
+            return {"ok":True,"identity":self.user_identity,"elapsed_ms":round((time.monotonic()-started)*1000),"folder_sync":registry.folder_status(registry.get(db.WORKSPACE_ID))}
     async def test_bot_connection(self,user_id):
         cfg=db.settings()
         if user_id not in cfg["allowed_ids"]:raise UserError("测试接收用户必须在已保存的授权用户 ID 列表内")
@@ -551,6 +574,8 @@ class Engine:
     async def download_loop(self):
         while True:
             try:
+                if not registry.writes_allowed(db.WORKSPACE_ID):
+                    await asyncio.sleep(1);continue
                 jobs=db.rows("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 20")
                 for j in jobs:
                     cli=self.user if j["account"]=="user" and self.user_status=="已连接" else self.bot if j["account"]=="bot" and self.bot_status=="已连接" else None

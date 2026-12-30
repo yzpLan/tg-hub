@@ -41,7 +41,7 @@ class WorkspaceDelete(BaseModel):
 
 @primary.app.get("/api/workspaces")
 async def list_workspaces(csrf=Depends(primary.auth)):
-    return [{"id":r["id"],"label":r["label"],"username":r["username"],"name":r["name"],"user_id":r["user_id"],"folder":r["folder"],"state":r["state"],
+    return [{"id":r["id"],"label":r["label"],"username":r["username"],"name":r["name"],"user_id":r["user_id"],"folder":r["folder"],"folder_sync":registry.folder_status(r),"state":r["state"],
              "status":"删除处理中" if r["id"] in deleting else "删除未完成" if r["state"]=="deleting" else instances[r["id"]].engine.user_status if r["id"] in instances else "启动异常"} for r in registry.rows()]
 
 @primary.app.post("/api/workspaces")
