@@ -48,8 +48,7 @@ def init():
             username=os.getenv("TG_HUB_ADMIN_USERNAME") or "root"
             if not valid_username(username):raise RuntimeError("Invalid initial administrator username")
             initial=os.getenv("TG_HUB_ADMIN_PASSWORD")
-            if initial and len(initial)<12:raise RuntimeError("Custom initial admin password must have at least 12 characters")
-            values={"admin_username":username,"password_hash":hash_password(initial or "admin"),"password_is_default":not bool(initial)}
+            values={"admin_username":username,"password_hash":hash_password(initial or "admin"),"password_is_default":(initial or "admin")=="admin"}
             c.executemany("INSERT OR IGNORE INTO settings VALUES(?,?)",[(k,json.dumps(v)) for k,v in values.items()])
         else:
             # Upgrade older password-only databases without resetting their password.
@@ -76,19 +75,23 @@ def save_settings(data):
 def admin_credentials():
     keys=("admin_username","password_hash","password_is_default")
     with conn() as c:return {r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings WHERE key IN (?,?,?)",keys)}
-def change_credentials(expected_hash,expected_username,username,new_hash=None):
+def update_admin_profile(token,csrf,username=None,new_hash=None,new_default=False,avatar=None):
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        current={r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings WHERE key IN ('admin_username','password_hash','password_is_default')")}
-        if current["password_hash"]!=expected_hash or current["admin_username"]!=expected_username:return False
-        updates={"admin_username":username}
-        if new_hash is not None:updates.update(password_hash=new_hash,password_is_default=False)
+        session_row=c.execute("SELECT csrf FROM sessions WHERE token=? AND expires>?",(hashlib.sha256(token.encode()).hexdigest(),time.time())).fetchone()
+        if not session_row or not hmac.compare_digest(session_row["csrf"],csrf):return None
+        current={r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings WHERE key IN ('admin_username','admin_avatar')")}
+        updates={}
+        if username is not None and username!=current["admin_username"]:updates["admin_username"]=username
+        if avatar is not None and avatar!=current.get("admin_avatar",""):updates["admin_avatar"]=avatar
+        if new_hash is not None:updates.update(password_hash=new_hash,password_is_default=new_default)
+        revoke="admin_username" in updates or "password_hash" in updates
         c.executemany("UPDATE settings SET value=? WHERE key=?",[(json.dumps(v),k) for k,v in updates.items()])
-        c.execute("DELETE FROM sessions")
+        if revoke:c.execute("DELETE FROM sessions")
     if new_hash is not None:
         p=DATA/"initial-admin-password.txt"
         if p.is_file():p.unlink(missing_ok=True)
-    return True
+    return {"changed":bool(updates),"reauth":revoke}
 def new_session(expected_hash=None,expected_username=None):
     token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(24)
     with conn() as c:

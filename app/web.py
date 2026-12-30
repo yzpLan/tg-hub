@@ -56,7 +56,7 @@ def auth(csrf=Depends(auth_session)):
 
 class Login(BaseModel):
     username:str=Field(min_length=1,max_length=32)
-    password:str=Field(min_length=1,max_length=256)
+    password:str=Field(min_length=1)
 def session_details(csrf):
     cfg=db.admin_credentials()
     return {"csrf":csrf,"username":cfg["admin_username"],"password_is_default":cfg["password_is_default"]}
@@ -83,27 +83,10 @@ async def get_session(csrf=Depends(auth_session)):return session_details(csrf)
 async def logout(request:Request,csrf=Depends(auth_session)):
     db.logout(request.cookies["tghub_session"])
     r=JSONResponse({"ok":True});r.delete_cookie("tghub_session",path="/");return r
-class CredentialChange(BaseModel):
-    username:str=Field(min_length=1,max_length=32)
-    old:str=Field(min_length=1,max_length=256)
-    new:str=Field(default="",max_length=256)
-@app.post("/api/admin/credentials")
-async def credential_change(body:CredentialChange,csrf=Depends(auth_session)):
-    if not db.valid_username(body.username):raise UserError("用户名仅支持字母、数字、点、下划线、横线，最多32位")
-    cfg=db.admin_credentials()
-    if not await asyncio.to_thread(db.verify_password,body.old,cfg["password_hash"]):raise UserError("当前密码错误")
-    if body.new and (len(body.new)<12 or body.new==body.old):raise UserError("新密码至少12位，且必须不同于当前密码")
-    if not body.new and body.username==cfg["admin_username"]:raise UserError("未修改用户名或密码")
-    new_hash=await asyncio.to_thread(db.hash_password,body.new) if body.new else None
-    if not db.change_credentials(cfg["password_hash"],cfg["admin_username"],body.username,new_hash):raise HTTPException(409,"管理员信息已变化，请重新登录")
-    db.log("auth","管理员账号信息已更新")
-    r=JSONResponse({"ok":True});r.delete_cookie("tghub_session",path="/");return r
 @app.get("/api/admin/profile")
 async def admin_profile(csrf=Depends(auth)):
     cfg=db.settings()
     return {"username":cfg["admin_username"],"avatar":cfg.get("admin_avatar",""),"password_is_default":cfg["password_is_default"]}
-class AvatarChange(BaseModel):
-    content:str=Field(default="",max_length=2800000)
 def process_avatar(content):
     from PIL import Image,ImageOps
     if not content:return ""
@@ -118,11 +101,21 @@ def process_avatar(content):
             out=io.BytesIO();reencoded.save(out,format="PNG",optimize=True)
         return "data:image/png;base64,"+base64.b64encode(out.getvalue()).decode("ascii")
     except (ValueError,binascii.Error,OSError,Image.DecompressionBombError):raise UserError("请选择 2MB 以内的 PNG、JPEG 或 WebP 图片")
-@app.post("/api/admin/profile/avatar")
-async def admin_avatar(body:AvatarChange,csrf=Depends(auth)):
-    avatar=await asyncio.to_thread(process_avatar,body.content)
-    db.save_settings({"admin_avatar":avatar})
-    return {"avatar":avatar}
+class ProfileChange(BaseModel):
+    username:str|None=Field(default=None,max_length=32)
+    password:str|None=None
+    avatar:str|None=Field(default=None,max_length=2800000)
+@app.post("/api/admin/profile")
+async def save_admin_profile(body:ProfileChange,request:Request,csrf=Depends(auth)):
+    if body.username is not None and not db.valid_username(body.username):raise UserError("用户名仅支持字母、数字、点、下划线、横线，最多32位")
+    avatar=await asyncio.to_thread(process_avatar,body.avatar) if body.avatar is not None else None
+    new_hash=await asyncio.to_thread(db.hash_password,body.password) if body.password else None
+    result=db.update_admin_profile(request.cookies.get("tghub_session",""),csrf,username=body.username,new_hash=new_hash,new_default=body.password=="admin",avatar=avatar)
+    if result is None:raise HTTPException(401,"登录已失效，请重新登录")
+    if result["changed"]:db.log("auth","管理员个人信息已更新")
+    if result["reauth"]:
+        r=JSONResponse(result);r.delete_cookie("tghub_session",path="/");return r
+    return {**result,**await admin_profile(csrf)}
 def public_config():
     cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None)
     for key in ("api_hash","bot_token","proxy"):

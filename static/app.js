@@ -104,26 +104,37 @@ async function settings(n){const c=await api("/settings");if(n!==refreshVersion)
  $("#import-apply").onclick=async()=>{try{if(!importText)return;await api("/config/import/apply",{content:importText});$("#import-result").textContent="已导入，新增规则均处于关闭状态。";$("#import-apply").disabled=true;importText="";toast("导入完成")}catch(e){toast(e.message)}};
 
 }
-function avatarInto(el){
- el.replaceChildren();if(profile.avatar&&/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(profile.avatar)){const img=document.createElement("img");img.alt="管理员头像";img.src=profile.avatar;el.append(img)}else el.textContent=(profile.username||"R").charAt(0).toUpperCase()
+let profileDraft=null,profileOpenSeq=0,avatarReadSeq=0;
+function avatarInto(el,avatar=profile.avatar,username=profile.username){
+ el.replaceChildren();if(avatar&&/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(avatar)){const img=document.createElement("img");img.alt="管理员头像";img.src=avatar;el.append(img)}else el.textContent=(username||"R").charAt(0).toUpperCase()
 }
-function renderProfile(){["#header-avatar","#menu-avatar","#edit-avatar"].forEach(sel=>avatarInto($(sel)));$("#profile-name").textContent=profile.username;$("#default-warning").classList.toggle("hidden",!profile.password_is_default);$("#profile-warning").classList.toggle("hidden",!profile.password_is_default)}
+function drawDraft(){if(!profileDraft)return;avatarInto($("#edit-avatar"),profileDraft.preview??profileDraft.originalAvatar,$("#profile-form input[name=username]").value)}
+function renderProfile(){["#header-avatar","#menu-avatar"].forEach(sel=>avatarInto($(sel)));if(!profileDraft)avatarInto($("#edit-avatar"));$("#profile-name").textContent=profile.username;$("#default-warning").classList.toggle("hidden",!profile.password_is_default);$("#profile-warning").classList.toggle("hidden",!profile.password_is_default)}
 async function loadProfile(){profile=await api("/admin/profile");renderProfile()}
 function closeProfileMenu(){$("#profile-menu").classList.add("hidden");$("#profile-toggle").setAttribute("aria-expanded","false")}
 function openProfileMenu(){$("#profile-menu").classList.remove("hidden");$("#profile-toggle").setAttribute("aria-expanded","true")}
 $("#profile-toggle").onclick=()=>$("#profile-menu").classList.contains("hidden")?openProfileMenu():closeProfileMenu();
 document.addEventListener("click",e=>{if(!e.target.closest("#profile-menu,#profile-toggle"))closeProfileMenu()});
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeProfileMenu()});
-async function openProfile(){closeProfileMenu();$("#profile-form").reset();$("#profile-error").textContent="";$("#profile-form input[name=username]").value=profile.username;renderProfile();if(!$("#profile-dialog").open)$("#profile-dialog").showModal();try{await loadProfile();if($("#profile-dialog").open)$("#profile-form input[name=username]").value=profile.username}catch(e){toast(e.message)}}
+async function openProfile(){closeProfileMenu();const seq=++profileOpenSeq;try{await loadProfile();if(seq!==profileOpenSeq)return;$("#profile-form").reset();$("#profile-error").textContent="";profileDraft={username:profile.username,originalAvatar:profile.avatar,avatar:undefined,preview:undefined};$("#profile-form input[name=username]").value=profile.username;drawDraft();if(!$("#profile-dialog").open)$("#profile-dialog").showModal()}catch(e){toast(e.message)}}
 $("#open-profile").onclick=openProfile;$("#default-warning").onclick=openProfile;
-$("#profile-close").onclick=()=>$("#profile-dialog").close();$("#profile-dialog").addEventListener("click",e=>{if(e.target===$("#profile-dialog"))$("#profile-dialog").close()});
+$("#profile-close").onclick=()=>$("#profile-dialog").close();$("#profile-dialog").addEventListener("close",()=>{if($("#profile-dialog").open)return;avatarReadSeq++;profileDraft=null;$("#profile-form").reset();$("#profile-error").textContent="";$("#profile-save").disabled=false});$("#profile-dialog").addEventListener("click",e=>{if(e.target===$("#profile-dialog"))$("#profile-dialog").close()});
 $("#open-settings").onclick=()=>{closeProfileMenu();navigate("settings")};$("#open-about").onclick=()=>{closeProfileMenu();navigate("settings");setTimeout(()=>{const cards=[...document.querySelectorAll("#main .card")],c=cards.find(x=>x.querySelector("h2")?.textContent==="关于");if(c)c.scrollIntoView({block:"start"})},350)};
 document.querySelectorAll("[data-icon]").forEach(el=>el.innerHTML=icon(el.dataset.icon));
-async function saveCredentials(d){if(d.new!==d.confirm)throw Error("两次输入的新密码不一致");delete d.confirm;await api("/admin/credentials",d);localStorage.setItem("tghub-username",d.username);showLogin();toast("管理员账号已更新，请重新登录")}
+async function saveProfile(d){
+ if(!profileDraft)throw Error("请重新打开个人信息");
+ if(d.new!==d.confirm)throw Error("两次输入的新密码不一致");
+ const changes={};if(d.username!==profileDraft.username)changes.username=d.username;if(d.new)changes.password=d.new;if(profileDraft.avatar!==undefined)changes.avatar=profileDraft.avatar;
+ if(!Object.keys(changes).length){$("#profile-dialog").close();toast("没有需要保存的修改");return}
+ const r=await api("/admin/profile",changes);
+ if(r.reauth){if(changes.username)localStorage.setItem("tghub-username",changes.username);showLogin();toast("账号信息已保存，请重新登录");return}
+ profile={username:r.username,avatar:r.avatar,password_is_default:r.password_is_default};profileDraft=null;renderProfile();$("#profile-dialog").close();toast("账号信息已保存")
+}
 $("#login-form").onsubmit=async e=>{e.preventDefault();try{const r=await api("/login",formData(e.target));localStorage.setItem("tghub-username",r.username);$("#login-error").textContent="";e.target.reset();showApp(r)}catch(e){$("#login-error").textContent=e.message}};
-$("#profile-form").onsubmit=async e=>{e.preventDefault();try{await saveCredentials(formData(e.target))}catch(err){$("#profile-error").textContent=err.message}};
-$("#avatar-file").onchange=async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>2*1024*1024)throw Error("头像不能超过 2MB");const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file)});const r=await api("/admin/profile/avatar",{content:String(data).split(",")[1]});profile.avatar=r.avatar;renderProfile();toast("头像已更新")}catch(err){toast(err.message||"头像处理失败")}finally{e.target.value=""}};
-$("#avatar-clear").onclick=async()=>{try{const r=await api("/admin/profile/avatar",{content:""});profile.avatar=r.avatar;renderProfile();toast("已恢复默认头像")}catch(err){toast(err.message)}};
+$("#profile-form").onsubmit=async e=>{e.preventDefault();$("#profile-error").textContent="";$("#profile-save").disabled=true;try{await saveProfile(formData(e.target))}catch(err){$("#profile-error").textContent=err.message}finally{$("#profile-save").disabled=false}};
+$("#profile-form input[name=username]").oninput=drawDraft;
+$("#avatar-file").onchange=async e=>{const file=e.target.files[0];if(!file||!profileDraft)return;const seq=++avatarReadSeq;const draft=profileDraft;$("#profile-save").disabled=true;try{if(file.size>2*1024*1024)throw Error("头像不能超过 2MB");if(!["image/png","image/jpeg","image/webp"].includes(file.type))throw Error("请选择 PNG、JPEG 或 WebP 图片");const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file)});if(profileDraft!==draft||seq!==avatarReadSeq)return;draft.avatar=String(data).split(",")[1];draft.preview=String(data);drawDraft();toast("头像已预览，保存后生效")}catch(err){toast(err.message||"头像读取失败")}finally{e.target.value="";if(seq===avatarReadSeq)$("#profile-save").disabled=false}};
+$("#avatar-clear").onclick=()=>{if(!profileDraft)return;avatarReadSeq++;profileDraft.avatar=profileDraft.originalAvatar?"":undefined;profileDraft.preview="";drawDraft();$("#profile-save").disabled=false};
 $("#logout").onclick=async()=>{try{await api("/logout",{})}finally{showLogin()}};
 const themeMedia=matchMedia("(prefers-color-scheme: light)");
 function applyTheme(mode){document.body.classList.toggle("light",mode==="light"||(mode==="system"&&themeMedia.matches));$("#theme-select").value=mode}

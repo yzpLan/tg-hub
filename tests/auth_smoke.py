@@ -38,32 +38,37 @@ try:
     import io,base64
     from PIL import Image
     out=io.BytesIO();Image.new("RGB",(60,40),"purple").save(out,format="PNG")
-    avatar=req(a,"/api/admin/profile/avatar",{"content":base64.b64encode(out.getvalue()).decode()},csrf=c)["avatar"]
-    assert avatar.startswith("data:image/png;base64,")
-    assert req(a,"/api/admin/profile")["avatar"]==avatar
-    req(a,"/api/admin/profile/avatar",{"content":"bm90LWFuLWltYWdl"},csrf=c,code=400)
-    req(a,"/api/admin/profile/avatar",{"content":""},csrf=c)
+    encoded=base64.b64encode(out.getvalue()).decode()
     assert req(a,"/api/admin/profile")["avatar"]==""
-    req(a,"/api/admin/credentials",{"username":"new-admin","old":"admin","new":"safe-test-password-123"},code=403)
-    req(a,"/api/admin/credentials",{"username":"bad name","old":"admin","new":"safe-test-password-123"},csrf=c,code=400)
-    req(a,"/api/admin/credentials",{"username":"new-admin","old":"wrong","new":"safe-test-password-123"},csrf=c,code=400)
-    req(a,"/api/admin/credentials",{"username":"new-admin","old":"admin","new":"short"},csrf=c,code=400)
-    req(a,"/api/admin/credentials",{"username":"new-admin","old":"admin","new":"safe-test-password-123"},csrf=c)
+    req(a,"/api/admin/profile",{"avatar":encoded},code=403)
+    res=req(a,"/api/admin/profile",{"avatar":encoded},csrf=c)
+    avatar=res["avatar"];assert avatar.startswith("data:image/png;base64,") and not res["reauth"]
+    assert req(a,"/api/session")["username"]=="root"
+    assert req(b,"/api/session")["username"]=="root"
+    req(a,"/api/admin/profile",{"avatar":"bm90LWFuLWltYWdl","username":"bad-change","password":"x"},csrf=c,code=400)
+    assert req(a,"/api/admin/profile")["username"]=="root"
+    assert req(a,"/api/admin/profile")["avatar"]==avatar
+    nochange=req(a,"/api/admin/profile",{},csrf=c)
+    assert not nochange["changed"] and not nochange["reauth"]
+    req(a,"/api/admin/profile",{"username":"bad name"},csrf=c,code=400)
+    res=req(a,"/api/admin/profile",{"username":"new-admin","password":"x","avatar":""},csrf=c)
+    assert res["reauth"]
     req(a,"/api/session",code=401);req(b,"/api/session",code=401)
     req(a,"/api/login",{"username":"root","password":"admin"},code=401)
-    req(a,"/api/login",{"username":"root","password":"safe-test-password-123"},code=401)
-    login=req(a,"/api/login",{"username":"new-admin","password":"safe-test-password-123"})
+    req(a,"/api/login",{"username":"root","password":"x"},code=401)
+    login=req(a,"/api/login",{"username":"new-admin","password":"x"})
     assert not login["password_is_default"]
     c=login["csrf"]
     config=req(a,"/api/settings");assert config["admin_username"]=="new-admin" and "password_hash" not in config
     exported=req(a,"/api/config/export");assert not any(k in exported["settings"] for k in ("admin_username","password_hash","password_is_default","admin_avatar"))
-    req(a,"/api/admin/credentials",{"username":"renamed","old":"safe-test-password-123","new":""},csrf=c)
+    assert req(a,"/api/admin/profile")["avatar"]==""
+    req(a,"/api/admin/profile",{"username":"renamed"},csrf=c)
     req(a,"/api/session",code=401)
-    req(a,"/api/login",{"username":"new-admin","password":"safe-test-password-123"},code=401)
-    c=req(a,"/api/login",{"username":"renamed","password":"safe-test-password-123"})["csrf"]
-    req(a,"/api/admin/credentials",{"username":"renamed","old":"safe-test-password-123","new":"second-test-password-456"},csrf=c)
-    req(a,"/api/login",{"username":"renamed","password":"safe-test-password-123"},code=401)
-    c=req(a,"/api/login",{"username":"renamed","password":"second-test-password-456"})["csrf"]
+    req(a,"/api/login",{"username":"new-admin","password":"x"},code=401)
+    c=req(a,"/api/login",{"username":"renamed","password":"x"})["csrf"]
+    req(a,"/api/admin/profile",{"password":"第二个密码！"},csrf=c)
+    req(a,"/api/login",{"username":"renamed","password":"x"},code=401)
+    c=req(a,"/api/login",{"username":"renamed","password":"第二个密码！"})["csrf"]
     req(a,"/api/dashboard");req(a,"/api/logout",{},csrf=c);req(a,"/api/session",code=401)
 finally:
     p.terminate();p.wait(timeout=5)
@@ -73,5 +78,5 @@ before=db.settings()["password_hash"]
 db.init()
 cfg=db.admin_credentials()
 assert cfg["admin_username"]=="root" and not cfg["password_is_default"]
-assert cfg["password_hash"]==before and db.verify_password("second-test-password-456",before)
-print("PASS: initial root/admin, optional password warning, avatar validation, CSRF, username/password change, revoked sessions, no credentials exported, legacy password preserved")
+assert cfg["password_hash"]==before and db.verify_password("第二个密码！",before)
+print("PASS: initial root/admin, optional password warning, atomic avatar/profile save, CSRF, short and Unicode password change, revoked sessions, no credentials exported, legacy password preserved")
