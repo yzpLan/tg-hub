@@ -51,6 +51,7 @@ def secure_login_cookie(request):
 @asynccontextmanager
 async def life(app):
     old=os.umask(0o077)
+    registry.upgrade_legacy_folder(db.WORKSPACE_ID)
     registry.move_storage(db.WORKSPACE_ID,db,archive_store)
     db.init()
     await engine.start()

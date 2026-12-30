@@ -2,7 +2,7 @@
 The main database stays in place for backwards-compatible Web authentication.
 Each secondary workspace has its own SQLite DB, session and runtime modules.
 """
-import os, re, secrets, sys
+import os, re, secrets, sys, unicodedata
 from pathlib import Path
 from app import db as main_db
 
@@ -48,12 +48,50 @@ def rename(wid,label):
     if len(label)>60:raise WorkspaceError("名称最多 60 字")
     if not main_db.write("UPDATE workspaces SET label=? WHERE id=? AND state='active'",(label,wid)):raise WorkspaceError("工作空间不存在")
 
+def safe_display_name(value):
+    # Telegram display names are arbitrary Unicode. Retain readable characters,
+    # but strip controls and Windows/NAS-incompatible path punctuation.
+    value=unicodedata.normalize("NFC",str(value or ""))
+    value="".join("_" if ch in '<>:"/\\|?*[]' else ch for ch in value if not unicodedata.category(ch).startswith("C"))
+    value=" ".join(value.split()).strip(" .")
+    value=value.encode("utf-8")[:100].decode("utf-8",errors="ignore").strip(" .")
+    return value or "user"
+
 def identity_folder(identity):
     uid=str(identity["id"])
     if not re.fullmatch(r"[1-9]\d{0,19}",uid):raise WorkspaceError("账号 ID 无效")
-    user=identity.get("username","")
-    user=user if re.fullmatch(r"[A-Za-z0-9_]{1,32}",user or "") else "user"
-    return f"{user} [{uid}]"
+    username=identity.get("username","")
+    name=username if re.fullmatch(r"[A-Za-z0-9_]{1,32}",username or "") else safe_display_name(identity.get("name",""))
+    return f"{name} [{uid}]"
+
+def valid_folder(folder,uid):
+    match=re.fullmatch(r"(.+) \[([1-9]\d{0,19})\]",folder)
+    return bool(match and match.group(2)==str(uid) and safe_display_name(match.group(1))==match.group(1) and Path(folder).name==folder)
+
+def upgrade_legacy_folder(wid):
+    """One-time upgrade of the old 'user [ID]' fallback, before workers start.
+    Both directory trees are renamed without touching files; conflicts fail
+    closed. If interrupted between mounts, retry can finish the remaining move.
+    """
+    row=get(wid)
+    if not row or not row["user_id"] or row["folder"]!=f'user [{row["user_id"]}]':return
+    old=row["folder"]
+    new=identity_folder({"id":row["user_id"],"username":row["username"],"name":row["name"]})
+    if old==new:return
+    if not valid_folder(old,row["user_id"]) or not valid_folder(new,row["user_id"]):raise WorkspaceError("账号目录异常")
+    moves=[]
+    try:
+        for base in base_paths():
+            src,dst=checked_path(base,base/old),checked_path(base,base/new)
+            if src.exists() and dst.exists():raise WorkspaceError("新旧账号目录同时存在，拒绝覆盖")
+            if src.exists():
+                if not src.is_dir():raise WorkspaceError("账号目录异常")
+                src.rename(dst);moves.append((dst,src))
+            elif dst.exists() and not dst.is_dir():raise WorkspaceError("账号目录异常")
+        if not main_db.write("UPDATE workspaces SET folder=? WHERE id=? AND folder=? AND user_id=?",(new,wid,old,row["user_id"])):raise WorkspaceError("账号配置已变化")
+    except BaseException:
+        for dst,src in reversed(moves):dst.rename(src)
+        raise
 
 def claim_user(wid,identity):
     uid=str(identity["id"]); folder=identity_folder(identity)
@@ -92,7 +130,7 @@ def move_storage(wid,db_mod,archives_mod):
     row=get(wid)
     if not row or not row["folder"]:return
     expected=row["folder"]
-    if Path(expected).name!=expected or not re.fullmatch(r"[A-Za-z0-9_]+ \[[1-9]\d{0,19}\]",expected):raise WorkspaceError("工作空间目录异常")
+    if not valid_folder(expected,row["user_id"]):raise WorkspaceError("工作空间目录异常")
     olda,oldd=locations(wid)
     ar,dr=base_paths()
     newa,newd=ar/expected,dr/expected
@@ -150,7 +188,7 @@ def purge(row,delete_downloads):
     wid=row["id"];folder=row["folder"]
     ar,dr=base_paths();olda,oldd=locations(wid)
     if wid!=PRIMARY and not re.fullmatch(r"[0-9a-f]{16}",wid):raise WorkspaceError("无效工作空间")
-    if folder and not re.fullmatch(r"[A-Za-z0-9_]+ \[[1-9]\d{0,19}\]",folder):raise WorkspaceError("无效账号目录")
+    if folder and not valid_folder(folder,row["user_id"]):raise WorkspaceError("无效账号目录")
     def remove(base,p):
         checked_path(base,p)
         if p.exists():

@@ -83,7 +83,12 @@ try:
 finally:stop(p)
 # Offline migration of preexisting logs and downloads, then launch as on upgrade.
 reg.claim_user("main",{"id":"1001","username":"firstuser","name":"First"})
-reg.claim_user(wid,{"id":"1002","username":"seconduser","name":"Second"})
+reg.claim_user(wid,{"id":"1002","username":"","name":"兰"})
+assert reg.get(wid)["folder"]=="兰 [1002]"
+assert reg.valid_folder(reg.identity_folder({"id":"5000","username":"","name":"../恶意\\昵称\n😺"}),"5000")
+assert not reg.valid_folder("../兰 [1002]","1002")
+# Simulate the old release that used a generic fallback, with existing files.
+db.write("UPDATE workspaces SET folder=? WHERE id=?",("user [1002]",wid))
 for bad,identity in ((wid,{"id":"1001","username":"firstuser"}),("main",{"id":"1003","username":"other"})):
     try:reg.claim_user(bad,identity)
     except reg.WorkspaceError:pass
@@ -94,13 +99,26 @@ for d,a in ((db,archive_store),(dm,am)):
     assert (d.DOWNLOADS/"files"/"existing.txt").is_file()
     assert len(list((a.ROOT/"live").rglob("*.txt")))==1
     assert a.refresh_file_presence()==0
-assert "firstuser [1001]" in str(archive_store.ROOT) and "seconduser [1002]" in str(am.ROOT)
+assert "firstuser [1001]" in str(archive_store.ROOT) and "user [1002]" in str(am.ROOT)
+# A collision must never merge or overwrite files on either mount.
+ar,dr=reg.base_paths()
+conflict=dr/"兰 [1002]";conflict.mkdir()
+try:reg.upgrade_legacy_folder(wid)
+except reg.WorkspaceError:pass
+else:raise AssertionError("unexpected folder merge")
+assert (ar/"user [1002]"/"live").is_dir() and not (ar/"兰 [1002]").exists()
+assert reg.get(wid)["folder"]=="user [1002]"
+conflict.rmdir()
 p=start()
 try:
     assert request("/api/session")["csrf"]==csrf
     assert request("/api/workspaces")[1]["user_id"]=="1002"
+    assert request("/api/workspaces")[1]["folder"]=="兰 [1002]"
+    assert (dr/"兰 [1002]"/"files"/"existing.txt").is_file()
+    assert len(list((ar/"兰 [1002]"/"live").rglob("*.txt")))==1
+    assert not (ar/"user [1002]").exists() and not (dr/"user [1002]").exists()
     assert request("/api/archive/info")["directory"].endswith("firstuser [1001]")
-    assert request(path+"/archive/info")["directory"].endswith("seconduser [1002]")
+    assert request(path+"/archive/info")["directory"].endswith("兰 [1002]")
     assert request("/api/messages/search")["total"]==1
     assert request(path+"/messages/search")["total"]==1
     request(path+"/archive/clear-live",{"chat":"-100123"},csrf)

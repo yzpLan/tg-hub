@@ -8,7 +8,7 @@ const workspaceId=(()=>{const id=new URLSearchParams(location.search).get("works
 const workspaceStatePrefix=workspaceId==="main"?"tghub:":"tghub:"+workspaceId+":";
 let workspaceList=[];
 function apiPath(path){return (workspaceId==="main"||/^\/(login|logout|session|admin\/profile|workspaces)(?:\/|$)/.test(path)?"":"/w/"+workspaceId)+"/api"+path}
-function workspaceName(r){return r.label||r.name||(r.username?"@"+r.username:r.id==="main"?"默认账号":"新账号")}
+function workspaceName(r){return r.label||(r.username?"@"+r.username:r.name|| (r.id==="main"?"默认账号":"新账号"))}
 function switchWorkspace(id,route="home"){if(!/^(main|[0-9a-f]{16})$/.test(id))return;localStorage.setItem("tghub-workspace",id);location.assign("/?workspace="+encodeURIComponent(id)+"#"+route)}
 function renderWorkspaceSelect(){
  for(const s of [$("#workspace-select"),$("#mobile-workspace-select")]){
@@ -28,7 +28,7 @@ function drawWorkspaces(){
   const row=document.createElement("div");row.className="workspace-entry";
   const title=document.createElement("div");title.className="workspace-entry-text";
   const strong=document.createElement("strong");strong.textContent=workspaceName(r)+(r.id===workspaceId?"（当前）":"");
-  const small=document.createElement("small");small.textContent=[r.username?"@"+r.username:"",r.user_id?"ID "+r.user_id:"",r.status,r.folder?"目录："+r.folder:""].filter(Boolean).join(" · ");
+  const small=document.createElement("small");small.textContent=[r.username?"@"+r.username:"",r.user_id?"ID "+r.user_id:"",r.name&&r.name!==workspaceName(r)?r.name:"",r.status,r.folder?"目录："+r.folder:""].filter(Boolean).join(" · ");
   title.append(strong,small);const actions=document.createElement("div");actions.className="row";
   const rename=document.createElement("button");rename.type="button";rename.textContent="重命名";rename.disabled=r.state!=="active";rename.onclick=()=>{const input=prompt("工作空间显示名称（留空自动显示 Telegram 名称）",r.label);if(input===null)return;api("/workspaces/"+r.id+"/rename",{label:input}).then(async()=>{await loadWorkspaces();drawWorkspaces();toast("名称已保存")}).catch(e=>toast(e.message))};
   const choose=document.createElement("button");choose.type="button";choose.textContent=r.id===workspaceId?"当前账号":"切换";choose.disabled=r.id===workspaceId||r.status==="启动异常"||r.state!=="active";choose.onclick=()=>switchWorkspace(r.id);
