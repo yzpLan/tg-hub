@@ -14,6 +14,37 @@ from .engine import Engine, UserError, KINDS, peer_ref, parse_link, regex_match
 
 engine=Engine(); attempts={}; backfills={}; inspect_cache={}
 COOKIE_SECURE=os.getenv("TG_HUB_SECURE_COOKIE","0")=="1"
+def origin_key(value):
+    try:
+        u=urlsplit(value)
+        if u.scheme not in ("http","https") or not u.hostname or u.username or u.password or u.path or u.query or u.fragment:return None
+        return (u.scheme,u.hostname.lower(),u.port or (443 if u.scheme=="https" else 80))
+    except (ValueError,TypeError):return None
+def trusted_origins():
+    values=set()
+    for item in os.getenv("TG_HUB_PUBLIC_ORIGINS","").split(","):
+        if not item.strip():continue
+        key=origin_key(item.strip().rstrip("/"))
+        if not key:raise RuntimeError("Invalid TG_HUB_PUBLIC_ORIGINS: use full HTTP(S) origins")
+        values.add(key)
+    return frozenset(values)
+PUBLIC_ORIGINS=trusted_origins()
+def origin_allowed(request):
+    value=request.headers.get("origin")
+    if not value:return True
+    origin=origin_key(value)
+    if not origin:return False
+    # Compare the browser's origin authority to Host (including port). Do not trust
+    # arbitrary X-Forwarded-Host/Port headers from untrusted peers.
+    direct=origin_key(origin[0]+"://"+request.headers.get("host",""))
+    if direct==origin or origin in PUBLIC_ORIGINS:return True
+    # Modern browsers generate this restricted Fetch Metadata header themselves.
+    # It preserves same-origin intent even behind proxies that rewrite Host.
+    return request.headers.get("sec-fetch-site","").lower()=="same-origin"
+def secure_login_cookie(request):
+    origin=origin_key(request.headers.get("origin",""))
+    return COOKIE_SECURE or request.url.scheme=="https" or bool(origin and origin[0]=="https" and origin_allowed(request))
+
 @asynccontextmanager
 async def life(app):
     old=os.umask(0o077)
@@ -29,10 +60,8 @@ app=FastAPI(title="TG Hub",version="0.1.0",docs_url=None,redoc_url=None,openapi_
 
 @app.middleware("http")
 async def security(request,call_next):
-    if request.method not in ("GET","HEAD","OPTIONS") and request.headers.get("origin"):
-        origin=urlsplit(request.headers["origin"])
-        if origin.netloc.lower()!=request.headers.get("host","").lower():
-            return JSONResponse({"detail":"请求来源不一致"},status_code=403)
+    if request.method not in ("GET","HEAD","OPTIONS") and not origin_allowed(request):
+        return JSONResponse({"detail":"请求来源不一致，请检查反向代理或配置 TG_HUB_PUBLIC_ORIGINS"},status_code=403)
     response=await call_next(request)
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["X-Frame-Options"]="DENY"
@@ -75,7 +104,7 @@ async def login(body:Login,request:Request):
     if created is None:raise HTTPException(409,"管理员信息已变化，请重新登录")
     token,csrf=created
     r=JSONResponse(session_details(csrf))
-    r.set_cookie("tghub_session",token,httponly=True,samesite="strict",secure=COOKIE_SECURE,max_age=604800,path="/")
+    r.set_cookie("tghub_session",token,httponly=True,samesite="strict",secure=secure_login_cookie(request),max_age=604800,path="/")
     return r
 @app.get("/api/session")
 async def get_session(csrf=Depends(auth_session)):return session_details(csrf)

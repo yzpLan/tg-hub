@@ -21,11 +21,12 @@ db.write("INSERT INTO messages(chat,mid,title,date,sender,body,kind) VALUES(?,?,
 p=subprocess.Popen([sys.executable,"-m","uvicorn","app.web:app","--host","127.0.0.1","--port","8786","--no-access-log"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 base="http://127.0.0.1:8786"
 opener=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-def request(path,data=None,csrf=None,origin=None,code=200):
+def request(path,data=None,csrf=None,origin=None,code=200,fetch_site=None):
     headers={}
     if data is not None:headers["Content-Type"]="application/json"
     if csrf:headers["X-CSRF-Token"]=csrf
     if origin:headers["Origin"]=origin
+    if fetch_site:headers["Sec-Fetch-Site"]=fetch_site
     req=urllib.request.Request(base+path,json.dumps(data).encode() if data is not None else None,headers)
     try:
         with opener.open(req,timeout=4) as r:
@@ -47,6 +48,12 @@ try:
     data=json.loads(request("/api/dashboard"));assert data["engine"]["user"]=="未配置"
     request("/api/settings",{"archive_enabled":True},code=403)
     request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://evil.example",code=403)
+    request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://evil.example",fetch_site="cross-site",code=403)
+    request("/api/settings",{"archive_enabled":True},csrf=c,origin="http://127.0.0.1:8786")
+    request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://rewritten.example:10443",fetch_site="same-origin")
+    if os.getenv("TG_HUB_PUBLIC_ORIGINS"):
+        request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://hub.example.test:10443")
+        request("/api/settings",{"archive_enabled":True},csrf=c,origin="https://hub.example.test:10444",code=403)
     request("/api/settings",{"bot_enabled":True},csrf=c,code=400)
     request("/api/settings",{"archive_enabled":True},csrf=c)
     assert json.loads(request("/api/settings"))["archive_enabled"]
