@@ -5,7 +5,7 @@ queue projects each source/day to a local text file. A crash during projection
 leaves a pending job; retry rewrites the same file atomically, never appends
 duplicates. Use the management UI to remove local data.
 """
-import hashlib,json,os,re,tempfile,threading
+import hashlib,json,os,re,tempfile,threading,time
 from datetime import date,datetime,timedelta,timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -51,6 +51,7 @@ def initialize():
         if "last_ingested_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingested_at TEXT NOT NULL DEFAULT ''")
         if "last_ingest_method" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_method TEXT NOT NULL DEFAULT ''")
         if "last_ingest_lag_ms" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_lag_ms INTEGER")
+        if "last_ingest_processing_ms" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_processing_ms INTEGER")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS archive_folders(chat TEXT PRIMARY KEY,folder TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS archive_records(scope TEXT NOT NULL CHECK(scope IN ('live','history')),batch TEXT NOT NULL DEFAULT '',chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,day TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(scope,batch,chat,mid));
@@ -67,8 +68,10 @@ def initialize():
         c.execute("BEGIN IMMEDIATE")
         c.execute("INSERT OR IGNORE INTO settings VALUES('archive_default_retention',?)",(json.dumps(7),))
         record_cols={r["name"] for r in c.execute("PRAGMA table_info(archive_records)")}
-        for col in ("link","reply_sender","reply_text"):
+        for col in ("link","reply_sender","reply_text","reply_state","reply_retry_at"):
             if col not in record_cols:c.execute(f"ALTER TABLE archive_records ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        if "reply_attempts" not in record_cols:c.execute("ALTER TABLE archive_records ADD COLUMN reply_attempts INTEGER NOT NULL DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS archive_reply_pending ON archive_records(reply_state,reply_retry_at,date) WHERE reply_state='pending'")
         # An old version had one table without a realtime/history discriminator.
         # Preserve those records as a dedicated legacy history task, never silently
         # enable a previously globally paused source or prune ambiguous data.
@@ -128,13 +131,14 @@ def local_reply(c,scope,batch,chat,mid):
 def find_reply(scope,batch,chat,mid):
     with db.conn() as c:return local_reply(c,scope,batch,chat,mid)
 
-def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text=""):
+def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text="",reply_state="",started_at=None):
     chat=str(chat)
     if scope=="live":batch=""
     if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
     stamp=stamp.astimezone(timezone.utc)
     day=day_for(stamp)
-    values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text)
+    if reply_sender or reply_text:reply_state="resolved"
+    values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state)
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if require_enabled:
@@ -143,7 +147,7 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
             if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]):return None
         if scope=="live" and c.execute("SELECT 1 FROM archive_suppressed WHERE chat=? AND mid=?",(chat,mid)).fetchone():return False
         folder(c,chat,title)
-        existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
+        existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
         if existing:
             hidden=c.execute("SELECT 1 FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
             if hidden and scope=="live":return False
@@ -153,17 +157,44 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
             link=link or existing["link"]
             if reply_id==existing["reply_id"] and not (reply_sender or reply_text):
                 reply_sender,reply_text=existing["reply_sender"],existing["reply_text"]
-            values=(*values[:13],link,reply_sender,reply_text)
-            if tuple(existing)!=(day,title,values[5],sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text):
-                c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=?,link=?,reply_sender=?,reply_text=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
+                reply_state="resolved" if reply_sender or reply_text else existing["reply_state"] or reply_state
+            values=(*values[:13],link,reply_sender,reply_text,reply_state)
+            if tuple(existing)!=(day,title,values[5],sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state):
+                c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=?,link=?,reply_sender=?,reply_text=?,reply_state=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
+                if reply_id!=existing["reply_id"]:c.execute("UPDATE archive_records SET reply_attempts=0,reply_retry_at='' WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4])
                 dirty(c,scope,batch,chat,existing["day"]);dirty(c,scope,batch,chat,day)
             return bool(hidden)
-        c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
+        c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
         if scope=="live" and ingest_method in ("event","catchup"):
             received=datetime.now(timezone.utc)
             lag=max(0,int((received-stamp).total_seconds()*1000))
-            c.execute("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=? WHERE chat=?",(received.isoformat(),ingest_method,lag,chat))
+            processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
+            c.execute("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=?,last_ingest_processing_ms=? WHERE chat=?",(received.isoformat(),ingest_method,lag,processing,chat))
         dirty(c,scope,batch,chat,day)
+        return True
+
+def pending_replies(limit=12):
+    return db.rows("""SELECT r.chat,r.mid,r.reply_id,r.reply_attempts FROM archive_records r
+      JOIN sources s ON s.chat=r.chat AND s.enabled=1
+      WHERE r.scope='live' AND r.batch='' AND r.reply_state='pending' AND r.reply_retry_at<=?
+      AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=r.scope AND h.batch=r.batch AND h.chat=r.chat AND h.mid=r.mid)
+      ORDER BY r.reply_retry_at,r.date LIMIT ?""",(db.utcnow(),limit))
+
+def finish_reply(job,state,sender="",body="",delay=0):
+    """Only enrich the still-existing exact record; never create or resurrect it."""
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        key=(str(job["chat"]),job["mid"],job["reply_id"])
+        where="""scope='live' AND batch='' AND chat=? AND mid=? AND reply_id=? AND reply_state='pending'
+          AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid)"""
+        row=c.execute("SELECT day FROM archive_records WHERE "+where,key).fetchone()
+        if not row:return False
+        if delay:
+            retry=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
+            c.execute("UPDATE archive_records SET reply_attempts=reply_attempts+1,reply_retry_at=? WHERE "+where,(retry,*key))
+        else:
+            c.execute("UPDATE archive_records SET reply_state=?,reply_sender=?,reply_text=?,reply_retry_at='' WHERE "+where,(state,sender,body,*key))
+            dirty(c,"live","",job["chat"],row["day"])
         return True
 
 def has_live(chat,mid):
@@ -305,7 +336,7 @@ def message_body(m):
 def reply_line(m):
     if not m.get("reply_id"):return ""
     context=(m.get("reply_sender","")+"："+m.get("reply_text","")) if m.get("reply_sender") else m.get("reply_text","")
-    return f"↳ 回复 #{m['reply_id']} "+(context or "原消息未归档或不可访问")
+    return f"↳ 回复 #{m['reply_id']} "+(context or ("正在补齐原消息" if m.get("reply_state")=="pending" else "原消息未归档或不可访问"))
 
 def display_text(m):
     body=message_body(m)

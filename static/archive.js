@@ -32,7 +32,7 @@ function archiveBadge(s){const tone=["实时采集中","等待新消息","同步
 function archiveSourceStats(row){
  const count=Number(row.live_count||0);
  let details=count?'最近采集：'+dt(row.last_capture):row.enabled&&row.last_checked_at?'最近检查：'+dt(row.last_checked_at):row.enabled?'等待首次检查':'—';
- const ingest=count&&row.last_ingest_method&&row.last_ingest_lag_ms!=null?'<br><span class="hint">'+(row.last_ingest_method==="event"?"实时推送":"断线补齐")+' · '+(Number(row.last_ingest_lag_ms)/1000).toFixed(1)+' 秒</span>':"";
+ const ingest=count&&row.last_ingest_method&&row.last_ingest_lag_ms!=null?'<br><span class="hint">'+(row.last_ingest_method==="event"?"实时推送":"断线补齐")+' · '+(Number(row.last_ingest_lag_ms)/1000).toFixed(1)+' 秒</span>'+(row.last_ingest_processing_ms!=null?'<br><span class="hint" title="从采集处理开始到本地数据库写入，不含 Telegram 传输时间">本地入库 · '+Number(row.last_ingest_processing_ms)+' ms</span>':""):"";
  return count+' 条 <span class="muted">（'+Number(row.live_files||0)+' 个文件）</span><br><span class="muted">'+esc(details)+'</span>'+ingest+(row.enabled&&row.archive_started_at?'<br><span class="hint">开启：'+esc(dt(row.archive_started_at))+'</span>':"");
 }
 function archiveDays(n){return Number(n)===0?"永久":Number(n)+" 天"}
@@ -79,7 +79,7 @@ async function archiveSources(n,body){
  form.elements.ref.addEventListener("input",()=>{dialogSelected="";select.value="";resolveSeq++;clearTimeout(resolveTimer);if(/^https:\/\/(?:t\.me|telegram\.me)\//i.test(form.elements.ref.value.trim()))resolveTimer=setTimeout(()=>resolve().catch(()=>{}),350);saveDraft()});
  function applySnapshot(data,meta){
   if(!archiveHere(n,"sources"))return;
-  const structural=x=>JSON.stringify(x.map(({live_count,live_files,missing_live_files,last_capture,last_id,last_checked_at,last_ingested_at,last_ingest_method,last_ingest_lag_ms,...rest})=>rest));
+  const structural=x=>JSON.stringify(x.map(({live_count,live_files,missing_live_files,last_capture,last_id,last_checked_at,last_ingested_at,last_ingest_method,last_ingest_lag_ms,last_ingest_processing_ms,...rest})=>rest));
   const changed=structural(rows)!==structural(data);rows=data;
   if(changed)drawRows();else for(const row of rows){const cell=[...document.querySelectorAll("[data-source-stats]")].find(e=>e.dataset.sourceStats===row.chat);if(cell){const html=archiveSourceStats(row);if(cell.innerHTML!==html)cell.innerHTML=html}}
   $("#source-pending").textContent=meta.pending_files?"待写入或待清理日志文件："+meta.pending_files:"";
@@ -141,7 +141,7 @@ function archiveMessage(m,q){
  const open=link?'<a class="inline-link" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">原消息 #'+esc(m.mid)+'</a>':'<span class="hint">消息 #'+esc(m.mid)+'</span>';
  const body=m.body?archiveHighlight(m.body,q):"";
  const attachment=m.filename?'<div class="record-attachment">'+archiveHighlight(m.filename,q)+'</div>':"";
- const reply=m.reply_id?'<div class="record-reply"><span class="hint">↳ 回复 #'+esc(m.reply_id)+'</span> '+(m.reply_sender?'<strong>'+archiveHighlight(m.reply_sender,q)+'：</strong>':"")+archiveHighlight(m.reply_text||"原消息未归档或不可访问",q)+'</div>':"";
+ const reply=m.reply_id?'<div class="record-reply"><span class="hint">↳ 回复 #'+esc(m.reply_id)+'</span> '+(m.reply_sender?'<strong>'+archiveHighlight(m.reply_sender,q)+'：</strong>':"")+archiveHighlight(m.reply_text||(m.reply_state==="pending"?"正在补齐原消息…":"原消息未归档或不可访问"),q)+'</div>':"";
  return reply+'<div class="record-content">'+(body||(!attachment?esc("["+m.kind+"]"):""))+attachment+'</div><div class="record-origin">'+open+'</div>';
 }
 async function archiveRecords(n,body){

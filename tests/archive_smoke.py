@@ -1,6 +1,7 @@
 """Archive fixture: validate storage, date selection, retention, task isolation, migration."""
 import asyncio,json
 from datetime import datetime,timedelta,timezone
+from time import monotonic
 from types import SimpleNamespace
 from pathlib import Path
 from app import db,archive_store as store
@@ -111,16 +112,47 @@ async def main():
     body=store.log_text(item,timezone.utc)
     assert all(x in body for x in ("caption","photos-12.jpg","https://t.me/demo_channel/12","↳ 回复 #11","incoming"))
     remote=msg(13,stamp.isoformat(),"remote reply");remote.reply_to_msg_id=1
-    async def parent():return msg(1,stamp.isoformat(),"remote context")
-    remote.get_reply_message=parent
-    await e.record(remote,event_chat,"事件测试")
+    entered=asyncio.Event();release=asyncio.Event()
+    async def get_messages(ent,ids):
+        entered.set()
+        if ids==1:
+            await release.wait()
+            return msg(1,stamp.isoformat(),"remote context")
+        return msg(2,stamp.isoformat(),"protected content",True)
+    e.user.get_messages=get_messages
+    remote.get_reply_message=lambda:(_ for _ in ()).throw(AssertionError("network on event path"))
+    begin=monotonic();await e.on_user(SimpleNamespace(message=remote,chat_id=int(event_chat),chat=SimpleNamespace(noforwards=False)))
+    assert monotonic()-begin<.5
+    row=query_messages(event_chat,q="remote reply")[0]
+    assert row["reply_state"]=="pending" and not entered.is_set()
+    store.flush(100)
+    assert "正在补齐" in store.reply_line(row)
+    db.init() # durable pending state survives a restart
+    assert len(store.pending_replies())==1
+    worker=asyncio.create_task(e.reply_loop());await asyncio.wait_for(entered.wait(),1)
+    # While the old quote is blocked, incoming messages and counter updates continue.
+    nextmsg=msg(14,stamp.isoformat(),"next realtime")
+    begin=monotonic();await e.on_user(SimpleNamespace(message=nextmsg,chat_id=int(event_chat),chat=SimpleNamespace(noforwards=False)))
+    assert monotonic()-begin<.5 and store.has_live(event_chat,14)
+    assert db.rows("SELECT last_ingest_processing_ms FROM sources WHERE chat=?",(event_chat,))[0]["last_ingest_processing_ms"]<500
+    release.set()
+    for _ in range(100):
+        if not store.pending_replies():break
+        await asyncio.sleep(.02)
+    worker.cancel();await asyncio.gather(worker,return_exceptions=True)
     assert query_messages(event_chat,q="remote context")[0]["reply_text"]=="remote context"
-    blocked=msg(14,stamp.isoformat(),"blocked reply");blocked.reply_to_msg_id=2
-    async def denied():return msg(2,stamp.isoformat(),"protected content",True)
-    blocked.get_reply_message=denied
+    assert not store.pending_replies()
+    blocked=msg(15,stamp.isoformat(),"blocked reply");blocked.reply_to_msg_id=2
     await e.record(blocked,event_chat,"事件测试")
+    await e.fill_reply(store.pending_replies()[0])
     assert not query_messages(event_chat,q="protected content") and "不可访问" in store.reply_line(query_messages(event_chat,q="blocked reply")[0])
-    assert store.remove_source(event_chat,True)==5
+    orphan=msg(16,stamp.isoformat(),"removed reply");orphan.reply_to_msg_id=3
+    await e.record(orphan,event_chat,"事件测试")
+    job=store.pending_replies()[0]
+    assert store.remove_source(event_chat,True)==7
+    assert not store.finish_reply(job,"resolved","name","must not restore")
+    assert not query_messages(event_chat)
+
     store.flush(100)
     # A missing clean TXT is diagnosed without implicit deletion. Regenerate and verify,
     # then explicitly purge a live day; catch-up replay cannot restore a manual deletion.

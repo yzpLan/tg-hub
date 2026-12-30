@@ -99,9 +99,9 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.lock=asyncio.Lock()
-        self.busy=None;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0
+        self.busy=None;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
     async def start(self):
-        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop())]
+        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop())]
     async def stop(self):
         for t in self.tasks:t.cancel()
         if self.qr_task:self.qr_task.cancel()
@@ -206,7 +206,8 @@ class Engine:
         if not msg or restricted(msg,ent):raise UserError("消息不可访问或限制保存")
         # Exact message only, not adjacent unrelated messages.
         return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in kinds(msg)]}
-    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method="",entity=None):
+    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method="",entity=None,started_at=None):
+        if started_at is None:started_at=time.monotonic()
         if restricted(msg,entity):return None
         kindlist=kinds(msg)
         media=next((k for k in kindlist if k!="texts"),"texts")
@@ -216,23 +217,72 @@ class Engine:
         entity=entity or getattr(msg,"chat",None)
         link=archive_store.message_link(chat,msg.id,getattr(entity,"username","") or "")
         reply_id=getattr(msg,"reply_to_msg_id",None)
-        reply_sender=reply_text=""
+        reply_sender=reply_text=reply_state=""
         peer=getattr(getattr(msg,"reply_to",None),"reply_to_peer_id",None)
         same_chat=peer is None or str(utils.get_peer_id(peer))==str(chat)
-        if reply_id and same_chat:
-            cached=archive_store.find_reply(scope,batch,chat,reply_id)
-            if cached:reply_sender,reply_text=cached
-            elif hasattr(msg,"get_reply_message") and time.monotonic()>=self.reply_retry_at:
-                try:
-                    parent=await asyncio.wait_for(msg.get_reply_message(),1.5)
-                    if parent and not restricted(parent,getattr(parent,"chat",None)) and str(getattr(parent,"chat_id",chat))==str(chat):
-                        sender=getattr(parent,"sender",None)
-                        reply_sender=utils.get_display_name(sender) if sender else str(getattr(parent,"sender_id","") or "")
-                        pk=next((k for k in kinds(parent) if k!="texts"),"texts")
-                        reply_text=archive_store.message_body({"body":parent.raw_text or "","filename":meta(parent,pk)[0] if pk!="texts" else "","kind":pk})
-                except errors.FloodWaitError as ex:self.reply_retry_at=time.monotonic()+max(60,ex.seconds)
-                except Exception:pass
-        return archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,reply_id,require_enabled,generation,ingest_method,link,reply_sender,reply_text)
+        if reply_id:
+            reply_state="unavailable"
+            if same_chat:
+                cached=archive_store.find_reply(scope,batch,chat,reply_id)
+                if cached:reply_sender,reply_text=cached
+                elif scope=="live":
+                    # Commit new messages immediately. Missing quotes have a
+                    # durable pending state processed by a separate worker.
+                    reply_state="pending"
+                elif hasattr(msg,"get_reply_message") and time.monotonic()>=self.reply_retry_at:
+                    try:
+                        parent=await asyncio.wait_for(msg.get_reply_message(),1.5)
+                        if parent and not restricted(parent,getattr(parent,"chat",None)) and str(getattr(parent,"chat_id",chat))==str(chat):
+                            reply_sender,reply_text=self.reply_content(parent)
+                    except errors.FloodWaitError as ex:self.reply_retry_at=time.monotonic()+max(60,ex.seconds)
+                    except Exception:pass
+        result=archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,reply_id,require_enabled,generation,ingest_method,link,reply_sender,reply_text,reply_state,started_at)
+        if reply_state=="pending" and result is not None:self.reply_wakeup.set()
+        return result
+    def reply_content(self,parent):
+        sender=getattr(parent,"sender",None)
+        name=utils.get_display_name(sender) if sender else str(getattr(parent,"sender_id","") or "")
+        pk=next((k for k in kinds(parent) if k!="texts"),"texts")
+        return name,archive_store.message_body({"body":parent.raw_text or "","filename":meta(parent,pk)[0] if pk!="texts" else "","kind":pk})
+    async def fetch_reply(self,job):
+        cached=archive_store.find_reply("live","",job["chat"],job["reply_id"])
+        if cached:return cached
+        cli=self.require_user()
+        ent=await cli.get_entity(peer_ref(job["chat"]))
+        if getattr(ent,"noforwards",False) or getattr(ent,"left",False) or getattr(ent,"kicked",False):return None
+        parent=await cli.get_messages(ent,ids=job["reply_id"])
+        if not parent or isinstance(parent,types.MessageEmpty) or restricted(parent,ent) or str(getattr(parent,"chat_id",job["chat"]))!=job["chat"]:return None
+        return self.reply_content(parent)
+    async def fill_reply(self,job):
+        try:
+            context=await asyncio.wait_for(self.fetch_reply(job),5)
+            if context:archive_store.finish_reply(job,"resolved",*context)
+            else:archive_store.finish_reply(job,"unavailable")
+        except asyncio.CancelledError:raise
+        except errors.FloodWaitError as ex:
+            delay=max(60,ex.seconds);self.reply_retry_at=time.monotonic()+delay
+            archive_store.finish_reply(job,"pending",delay=delay)
+        except Exception:
+            # Transient network failures get two delayed attempts. This never
+            # blocks the event handler, and a protected/deleted reply isn't retried.
+            if job["reply_attempts"]<2:archive_store.finish_reply(job,"pending",delay=15 if not job["reply_attempts"] else 60)
+            else:archive_store.finish_reply(job,"unavailable")
+    async def reply_loop(self):
+        while True:
+            try:
+                if self.user and self.user_status=="已连接" and time.monotonic()>=self.reply_retry_at:
+                    jobs=archive_store.pending_replies()
+                    if jobs:
+                        for job in jobs:
+                            if time.monotonic()<self.reply_retry_at or self.user_status!="已连接":break
+                            await self.fill_reply(job)
+                            await asyncio.sleep(.15)
+                        continue
+                self.reply_wakeup.clear()
+                try:await asyncio.wait_for(self.reply_wakeup.wait(),2)
+                except asyncio.TimeoutError:pass
+            except asyncio.CancelledError:raise
+            except Exception as ex:db.log("archive","引用补齐异常："+type(ex).__name__,"warning");await asyncio.sleep(2)
     async def latest_checkpoint(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(peer_ref(ref))
@@ -292,11 +342,11 @@ class Engine:
             except Exception as ex:db.log("archive","实时补齐异常："+type(ex).__name__,"warning")
             await asyncio.sleep(interval)
     async def on_user(self,event):
-        cfg=db.settings();msg=event.message;chat=str(event.chat_id)
+        started_at=time.monotonic();cfg=db.settings();msg=event.message;chat=str(event.chat_id)
         if restricted(msg,event.chat):return
         src=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
-            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event",entity=event.chat)
+            await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event",entity=event.chat,started_at=started_at)
         # Outbound messages belong in the archive, but must never trigger relay rules.
         if getattr(msg,"out",False):return
         if cfg["forward_enabled"]:
