@@ -58,6 +58,9 @@ def initialize():
         CREATE INDEX IF NOT EXISTS archive_source_day ON archive_records(scope,chat,day);
         CREATE INDEX IF NOT EXISTS archive_batch ON archive_records(scope,batch,chat);
         CREATE TABLE IF NOT EXISTS archive_dirty(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
+        CREATE TABLE IF NOT EXISTS archive_file_stats(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,count INTEGER NOT NULL,last_date TEXT NOT NULL,last_mid INTEGER NOT NULL,written_at TEXT NOT NULL,present INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
+        CREATE INDEX IF NOT EXISTS archive_file_source ON archive_file_stats(scope,chat,present);
+        CREATE TABLE IF NOT EXISTS archive_hidden(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,mid INTEGER NOT NULL,PRIMARY KEY(scope,batch,chat,mid));
         CREATE TABLE IF NOT EXISTS archive_suppressed(chat TEXT NOT NULL,mid INTEGER NOT NULL,day TEXT NOT NULL,PRIMARY KEY(chat,mid));
         CREATE TABLE IF NOT EXISTS archive_tasks(id TEXT PRIMARY KEY,chat TEXT NOT NULL,title TEXT NOT NULL,keyword TEXT NOT NULL DEFAULT '',start TEXT NOT NULL,end TEXT NOT NULL,scan_limit INTEGER NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL);
         """)
@@ -88,6 +91,21 @@ def initialize():
             if old!=copied:raise RuntimeError("Legacy archive migration count mismatch")
             c.execute("DELETE FROM messages")
             c.execute("INSERT INTO settings VALUES('archive_schema_v2','true')")
+        # One-time index migration: count existing clean projections without
+        # recreating externally deleted files or touching their contents.
+        if not c.execute("SELECT 1 FROM settings WHERE key='archive_file_stats_v1'").fetchone():
+            groups=c.execute("""SELECT r.scope,r.batch,r.chat,r.day,count(*) n,max(r.date) last_date,max(r.mid) last_mid,f.folder
+                FROM archive_records r JOIN archive_folders f ON f.chat=r.chat
+                WHERE NOT EXISTS(SELECT 1 FROM archive_dirty d WHERE d.scope=r.scope AND d.batch=r.batch AND d.chat=r.chat AND d.day=r.day)
+                GROUP BY r.scope,r.batch,r.chat,r.day""").fetchall()
+            for item in groups:
+                r=dict(item);path=file_path(r,r["folder"])
+                try:
+                    present=int(path.is_file());written=datetime.fromtimestamp(path.stat().st_mtime,timezone.utc).isoformat() if present else ""
+                except FileNotFoundError:present=0;written=""
+                c.execute("INSERT OR IGNORE INTO archive_file_stats VALUES(?,?,?,?,?,?,?,?,?)",(r["scope"],r["batch"],r["chat"],r["day"],r["n"],r["last_date"],r["last_mid"],written,present))
+                if not present:hide_projection(c,r,r["last_mid"])
+            c.execute("INSERT INTO settings VALUES('archive_file_stats_v1','true')")
         c.execute("UPDATE archive_tasks SET status='interrupted',error='服务重启，同步已中断，可重新同步',updated=? WHERE status='running'",(db.utcnow(),))
 
 def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method=""):
@@ -107,10 +125,15 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
         folder(c,chat,title)
         existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
         if existing:
+            hidden=c.execute("SELECT 1 FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
+            if hidden and scope=="live":return False
+            if hidden:
+                c.execute("DELETE FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4])
+                dirty(c,scope,batch,chat,day)
             if tuple(existing)!=(day,title,values[5],sender,body,kind,filename,size,reply_id):
                 c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
                 dirty(c,scope,batch,chat,existing["day"]);dirty(c,scope,batch,chat,day)
-            return False
+            return bool(hidden)
         c.execute("INSERT INTO archive_records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
         if scope=="live" and ingest_method in ("event","catchup"):
             received=datetime.now(timezone.utc)
@@ -124,6 +147,7 @@ def has_live(chat,mid):
 
 def delete_where(c,where,args):
     groups=c.execute("SELECT DISTINCT scope,batch,chat,day FROM archive_records WHERE "+where,args).fetchall()
+    c.execute("DELETE FROM archive_hidden WHERE EXISTS(SELECT 1 FROM archive_records r WHERE ("+where+") AND r.scope=archive_hidden.scope AND r.batch=archive_hidden.batch AND r.chat=archive_hidden.chat AND r.mid=archive_hidden.mid)",args)
     n=c.execute("DELETE FROM archive_records WHERE "+where,args).rowcount
     for g in groups:dirty(c,g["scope"],g["batch"],g["chat"],g["day"])
     return n
@@ -172,9 +196,12 @@ def remove_source(chat,erase=False):
         return n
 
 def source_rows():
-    return db.rows("""SELECT s.*,(SELECT count(*) FROM archive_records m WHERE m.scope='live' AND m.chat=s.chat) AS live_count,
-        (SELECT max(date) FROM archive_records m WHERE m.scope='live' AND m.chat=s.chat) AS last_capture
-        FROM sources s ORDER BY s.title""")
+    return db.rows("""SELECT s.*,COALESCE(f.n,0) live_count,f.last_capture,COALESCE(f.files,0) live_files,COALESCE(f.missing,0) missing_live_files
+        FROM sources s LEFT JOIN (
+          SELECT chat,SUM(CASE WHEN present=1 THEN count ELSE 0 END) n,MAX(CASE WHEN present=1 THEN last_date END) last_capture,
+            SUM(CASE WHEN present=1 THEN 1 ELSE 0 END) files,SUM(CASE WHEN present=0 THEN 1 ELSE 0 END) missing
+          FROM archive_file_stats WHERE scope='live' GROUP BY chat
+        ) f ON s.chat=f.chat ORDER BY s.title""")
 
 def available_sources():
     return db.rows("""SELECT chat,COALESCE(MAX(current_title),MAX(title)) AS title FROM (
@@ -188,6 +215,18 @@ def create_task(chat,title,keyword,start,end,limit):
     jid=secrets.token_hex(8);now=db.utcnow()
     db.write("INSERT INTO archive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(jid,chat,title,keyword,start,end,limit,"running",json.dumps(STAT_DEFAULT),"",now,now))
     return task(jid)
+
+def create_task_once(chat,title,keyword,start,end,limit):
+    import secrets
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT id FROM archive_tasks WHERE chat=? AND keyword=? AND start=? AND end=? AND scan_limit=? ORDER BY created DESC LIMIT 1",(chat,keyword,start,end,limit)).fetchone()
+        if row:jid=row["id"];created=False
+        else:
+            jid=secrets.token_hex(8);now=db.utcnow()
+            c.execute("INSERT INTO archive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(jid,chat,title,keyword,start,end,limit,"running",json.dumps(STAT_DEFAULT),"",now,now))
+            created=True
+    return task(jid),created
 
 def task(jid):
     rows=db.rows("SELECT * FROM archive_tasks WHERE id=?",(jid,))
@@ -247,6 +286,13 @@ def file_path(row,folder_name):
     if not resolved.is_relative_to(base) or resolved!=path:raise ValueError("unsafe archive path")
     return path
 
+def hide_projection(c,row,last_mid):
+    # Manual removal affects queries and future projections, not the durable
+    # source data. Hidden records remain until normal retention/explicit cleanup.
+    c.execute("""INSERT OR IGNORE INTO archive_hidden SELECT scope,batch,chat,mid FROM archive_records
+        WHERE scope=? AND batch=? AND chat=? AND day=? AND mid<=?""",(row["scope"],row["batch"],row["chat"],row["day"],last_mid))
+    c.execute("UPDATE archive_file_stats SET present=0 WHERE scope=? AND batch=? AND chat=? AND day=?",(row["scope"],row["batch"],row["chat"],row["day"]))
+
 def flush(limit=100,batch=None):
     """Atomically rewrite a source/day; generation checks preserve concurrent changes."""
     if not LOCK.acquire(blocking=False):return 0
@@ -261,11 +307,14 @@ def flush(limit=100,batch=None):
             temp=None
             try:
                 with db.conn() as c:
-                    c.execute("BEGIN")
+                    c.execute("BEGIN IMMEDIATE")
                     f=c.execute("SELECT folder FROM archive_folders WHERE chat=?",(row["chat"],)).fetchone()
                     if not f:raise ValueError("archive folder missing")
-                    messages=[dict(x) for x in c.execute("SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=? ORDER BY date,mid",args)]
-                path=file_path(row,f["folder"])
+                    path=file_path(row,f["folder"])
+                    old=c.execute("SELECT present,last_mid FROM archive_file_stats WHERE scope=? AND batch=? AND chat=? AND day=?",args).fetchone()
+                    if old and old["present"] and not path.is_file():hide_projection(c,row,old["last_mid"])
+                    messages=[dict(x) for x in c.execute("""SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=?
+                        AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) ORDER BY date,mid""",args)]
                 if messages:
                     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
                     with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=path.parent,prefix=".archive-",delete=False) as fp:
@@ -280,7 +329,16 @@ def flush(limit=100,batch=None):
                         try:parent.rmdir()
                         except OSError:break
                         parent=parent.parent
-                db.write("DELETE FROM archive_dirty WHERE scope=? AND batch=? AND chat=? AND day=? AND revision=?",(*args,row["revision"]))
+                # Index describes the exact snapshot actually written. When a new
+                # record arrives during projection, its newer dirty revision remains.
+                with db.conn() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    if messages:
+                        c.execute("""INSERT INTO archive_file_stats VALUES(?,?,?,?,?,?,?,?,1)
+                            ON CONFLICT(scope,batch,chat,day) DO UPDATE SET count=excluded.count,last_date=excluded.last_date,last_mid=excluded.last_mid,written_at=excluded.written_at,present=1""",
+                            (*args,len(messages),messages[-1]["date"],max(m["mid"] for m in messages),db.utcnow()))
+                    else:c.execute("DELETE FROM archive_file_stats WHERE scope=? AND batch=? AND chat=? AND day=?",args)
+                    c.execute("DELETE FROM archive_dirty WHERE scope=? AND batch=? AND chat=? AND day=? AND revision=?",(*args,row["revision"]))
                 done+=1
             except (OSError,ValueError):
                 if temp is not None:temp.unlink(missing_ok=True)
@@ -324,8 +382,32 @@ def reconcile_file(scope,batch,chat,day,count,action):
         r=next(_missing_rows(c,scope,batch,chat,day),None)
         if not r or r["count"]!=count:return None
         if action=="regenerate":
+            c.execute("DELETE FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid IN (SELECT mid FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=?)",(scope,batch,chat,scope,batch,chat,day))
+            c.execute("UPDATE archive_file_stats SET present=0 WHERE scope=? AND batch=? AND chat=? AND day=?",(scope,batch,chat,day))
             dirty(c,scope,batch,chat,day)
             return 0
         args=(scope,batch,chat,day)
         where="scope=? AND batch=? AND chat=? AND day=?"
         return purge_live(c,where,args) if scope=="live" else delete_where(c,where,args)
+
+def refresh_file_presence():
+    """Inspect metadata only; never automatically delete database records."""
+    if not LOCK.acquire(blocking=False):return 0
+    try:
+        for base in (ROOT,ROOT/"live",ROOT/"history"):
+            if not base.is_dir():raise OSError("archive root unavailable")
+        rows=db.rows("""SELECT f.*,a.folder FROM archive_file_stats f JOIN archive_folders a ON a.chat=f.chat WHERE f.present=1""")
+        missing=[]
+        for r in rows:
+            path=file_path(r,r["folder"])
+            if not path.is_file():missing.append(r)
+        if missing:
+            with db.conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                for r in missing:hide_projection(c,r,r["last_mid"])
+        return len(missing)
+    finally:LOCK.release()
+
+def missing_count():
+    return db.rows("""SELECT count(*) n FROM archive_file_stats f WHERE present=0 AND
+        NOT EXISTS(SELECT 1 FROM archive_dirty d WHERE f.scope=d.scope AND f.batch=d.batch AND f.chat=d.chat AND f.day=d.day)""")[0]["n"]

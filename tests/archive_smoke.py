@@ -41,6 +41,9 @@ async def main():
     store.update_task(task["id"],result,"complete")
     assert store.task(task["id"])["status"]=="complete"
     store.flush(100)
+    found,created=store.create_task_once(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
+    assert not created and found["id"]==task["id"]
+    assert len(store.tasks())==1
     files=list((store.ROOT/"history").rglob("*.txt"));assert len(files)==1
     data=files[0].read_text();assert "alpha end" in data and "alpha start" in data and "alpha protected" not in data
     assert "https://t.me/c/123/6" in data
@@ -71,8 +74,12 @@ async def main():
     store.flush(100)
     assert query_message_page(chat,scope="live")["total"]==1
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
+    sibling_files=[x for x in (store.ROOT/"history").rglob("*.txt") if another["id"] in str(x)]
+    assert sibling_files and all(x.is_file() for x in sibling_files)
     assert store.delete_task(task["id"])==2
     store.flush(100)
+    assert all(x.is_file() for x in sibling_files)
+    assert store.source_rows()[0]["live_count"]==1 and store.source_rows()[0]["live_files"]==1
     assert not any(task["id"] in str(x) for x in (store.ROOT/"history").rglob("*.txt"))
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
     assert query_message_page(chat,scope="live")["total"]==1
@@ -100,12 +107,15 @@ async def main():
     # then explicitly purge a live day; catch-up replay cannot restore a manual deletion.
     live_file=next((store.ROOT/"live").rglob("*.txt"))
     live_file.unlink()
+    assert store.refresh_file_presence()==1 and store.missing_count()==1
+    assert store.source_rows()[0]["live_count"]==0
     missing=store.check_files()["missing"];assert len(missing)==1 and missing[0]["scope"]=="live"
-    assert query_message_page(chat,scope="live")["total"]==1
+    assert query_message_page(chat,scope="live")["total"]==0
     r=missing[0];args=[r[k] for k in ("scope","batch","chat","day","count")]
     assert store.reconcile_file(*args,"regenerate")==0
     assert store.check_files()["total"]==0 # still pending, not missing
     store.flush(100);assert live_file.exists()
+    assert store.source_rows()[0]["live_count"]==1 and store.missing_count()==0
     assert store.reconcile_file(*args,"delete") is None # stale check must not delete
     live_file.unlink();assert store.reconcile_file(*args,"delete")==1
     store.flush(100);assert query_message_page(chat,scope="live")["total"]==0
@@ -115,7 +125,19 @@ async def main():
     assert store.clear_live(chat,"1900-01-01","1900-01-01")==0
     assert store.clear_live(chat)==1
     store.put("live","",chat,"测试频道",103,stamp,"123","after cleanup","texts")
+    store.put("live","",chat,"测试频道",104,stamp-timedelta(days=1),"123","previous day","texts")
     store.flush(100)
+    assert store.source_rows()[0]["live_count"]==2 and store.source_rows()[0]["live_files"]==2
+    assert store.clear_live(chat,store.day_for(stamp-timedelta(days=1)),store.day_for(stamp-timedelta(days=1)))==1
+    store.flush(100)
+    assert store.source_rows()[0]["live_count"]==1 and store.source_rows()[0]["live_files"]==1
+    # External deletion hides only that file's previous snapshot. A newly
+    # arriving message creates a fresh file without resurrecting old records.
+    p=next((store.ROOT/"live").rglob("*.txt"));p.unlink()
+    store.put("live","",chat,"测试频道",105,stamp,"123","new after external deletion","texts")
+    store.flush(100)
+    assert store.source_rows()[0]["live_count"]==1
+    assert [x["mid"] for x in query_messages(chat,scope="live")]==[105]
     assert store.remove_source(chat,False)==0
     assert query_message_page(chat)["total"]==4
     # Simulated interruption persists across restart and becomes retryable.

@@ -221,13 +221,16 @@ class Engine:
         async for m in cli.iter_messages(ent,limit=1):return m.id
         return 0
     async def archive_projection_loop(self):
-        next_clean=0
+        next_clean=0;next_file_check=0
         while True:
             try:
                 if time.monotonic()>=next_clean:
                     await asyncio.to_thread(archive_store.clean_retention)
                     next_clean=time.monotonic()+1800
                 await asyncio.to_thread(archive_store.flush,100)
+                if time.monotonic()>=next_file_check:
+                    next_file_check=time.monotonic()+30
+                    await asyncio.to_thread(archive_store.refresh_file_presence)
             except asyncio.CancelledError:raise
             except Exception as ex:db.log("archive","归档维护异常："+type(ex).__name__,"warning")
             await asyncio.sleep(2)

@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request, Depends
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
@@ -149,14 +149,14 @@ async def save_admin_profile(body:ProfileChange,request:Request,csrf=Depends(aut
         r=JSONResponse(result);r.delete_cookie("tghub_session",path="/");return r
     return {**result,**await admin_profile(csrf)}
 def public_config():
-    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None)
+    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None);cfg.pop("archive_file_stats_v1",None)
     for key in ("api_hash","bot_token","proxy"):
         cfg[key+"_configured"]=bool(cfg.pop(key,None))
     return cfg
 @app.get("/api/dashboard")
 async def dashboard(csrf=Depends(auth)):
     stats={k:db.rows(q)[0]["n"] for k,q in {
-        "messages":"SELECT count(*) n FROM (SELECT DISTINCT chat,mid FROM archive_records)","sources":"SELECT count(*) n FROM sources",
+        "messages":"SELECT count(*) n FROM (SELECT DISTINCT chat,mid FROM archive_records WHERE NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid))","sources":"SELECT count(*) n FROM sources",
         "queued":"SELECT count(*) n FROM jobs WHERE status IN ('queued','running','paused')",
         "completed":"SELECT count(*) n FROM jobs WHERE status='complete'","failed":"SELECT count(*) n FROM jobs WHERE status='failed'",
         "rules":"SELECT count(*) n FROM rules WHERE enabled=1","schedules":"SELECT count(*) n FROM schedules WHERE enabled=1",
@@ -220,8 +220,13 @@ class SourceEdit(BaseModel):
 class Toggle(BaseModel):enabled:bool
 class RemoveSource(BaseModel):erase:bool=False
 @app.get("/api/archive/info")
-async def archive_info(csrf=Depends(auth)):
-    return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"connected":engine.user_status=="已连接"}
+async def archive_info(check:bool=False,csrf=Depends(auth)):
+    if check:
+        try:await asyncio.to_thread(archive_store.refresh_file_presence)
+        except (OSError,ValueError):pass
+    return archive_metadata()
+def archive_metadata():
+    return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"missing_files":archive_store.missing_count(),"connected":engine.user_status=="已连接"}
 class ClearLive(BaseModel):
     chat:str=Field(min_length=1,max_length=150)
     start:date|None=None
@@ -250,12 +255,35 @@ async def archive_reconcile_file(body:FileReconcile,csrf=Depends(auth)):
     if n is None:raise UserError("文件状态已变化，请重新检查")
     await asyncio.to_thread(archive_store.flush,100)
     return {"deleted_records":n,"files_pending":archive_store.pending()}
-@app.get("/api/sources")
-async def sources(csrf=Depends(auth)):
+def source_snapshot():
     rows=archive_store.source_rows()
     for r in rows:
         r["status"]="已暂停" if not r["enabled"] else "账号未连接" if engine.user_status!="已连接" else "采集异常" if r["last_error"] else ("实时采集中" if r["live_count"] else "等待新消息")
     return rows
+@app.get("/api/sources")
+async def sources(csrf=Depends(auth)):return source_snapshot()
+@app.get("/api/archive/source-state")
+async def archive_source_state(check:bool=False,csrf=Depends(auth)):
+    meta=await archive_info(check,csrf)
+    return {"sources":source_snapshot(),"meta":meta}
+@app.get("/api/archive/source-events")
+async def source_events(request:Request,csrf=Depends(auth)):
+    token=request.cookies.get("tghub_session","")
+    async def stream():
+        previous="";heartbeat=0;session_check=0
+        while not await request.is_disconnected():
+            now=time.monotonic()
+            if now>=session_check:
+                if not db.session(token):break
+                session_check=now+15
+            message=json.dumps({"sources":source_snapshot(),"meta":archive_metadata()},ensure_ascii=False,separators=(",",":"))
+            if message!=previous:
+                previous=message;heartbeat=now+10
+                yield "event: sources\ndata: "+message+"\n\n"
+            elif now>=heartbeat:
+                heartbeat=now+10;yield "event: heartbeat\ndata: {}\n\n"
+            await asyncio.sleep(1)
+    return StreamingResponse(stream(),media_type="text/event-stream",headers={"X-Accel-Buffering":"no","Cache-Control":"no-store"})
 @app.get("/api/archive/sources")
 async def archived_sources(csrf=Depends(auth)):return archive_store.available_sources()
 @app.post("/api/sources/resolve")
@@ -299,7 +327,7 @@ async def source_remove(chat:str,body:RemoveSource,csrf=Depends(auth)):
     if body.erase:await asyncio.to_thread(archive_store.flush,500)
     return {"ok":True,"deleted_records":n}
 def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
-    args=[];where=[]
+    args=[];where=["NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid)"]
     tz=ZoneInfo(db.settings()["timezone"])
     if scope not in ("all","live","history"):raise UserError("记录类型无效")
     if task and scope!="history":task=""
@@ -381,14 +409,15 @@ async def backfill(body:Backfill,csrf=Depends(auth)):
     engine.require_user()
     src=db.rows("SELECT title,keyword FROM sources WHERE chat=?",(body.chat,))
     if not src:raise UserError("请选择一个已添加的来源")
-    task=archive_store.create_task(body.chat,src[0]["title"],src[0]["keyword"],str(body.start),str(body.end),body.limit)
+    task,created=archive_store.create_task_once(body.chat,src[0]["title"],src[0]["keyword"],str(body.start),str(body.end),body.limit)
+    if not created:return {"id":task["id"],"reused":True}
     history_active[task["id"]]=asyncio.create_task(launch_history(task))
-    return {"id":task["id"]}
+    return {"id":task["id"],"reused":False}
 @app.get("/api/backfill")
 async def backfill_status(csrf=Depends(auth)):
     rows=archive_store.tasks()
     pending={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_dirty WHERE scope='history' GROUP BY batch")}
-    stored={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_records WHERE scope='history' GROUP BY batch")}
+    stored={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_records WHERE scope='history' AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) GROUP BY batch")}
     for row in rows:
         row["files_pending"]=pending.get(row["id"],0)
         row["stored_count"]=stored.get(row["id"],0)
@@ -398,6 +427,9 @@ async def history_retry(jid:str,csrf=Depends(auth)):
     if history_active:raise UserError("已有历史同步任务运行")
     engine.require_user()
     if jid.startswith("legacy-"):raise UserError("旧版导入任务请通过新的历史同步重新读取")
+    try:await asyncio.to_thread(archive_store.refresh_file_presence)
+    except (OSError,ValueError):raise UserError("归档目录不可用")
+    if history_active:raise UserError("已有历史同步任务运行")
     task=archive_store.retry_task(jid)
     if not task:raise UserError("任务不存在或正在运行")
     history_active[jid]=asyncio.create_task(launch_history(task))
