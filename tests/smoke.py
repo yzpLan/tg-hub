@@ -58,6 +58,10 @@ try:
     request("/api/settings",{"archive_enabled":True},csrf=c)
     assert json.loads(request("/api/settings"))["archive_enabled"]
     data=json.loads(request("/api/messages?q=safe"));assert len(data)==1
+    results=json.loads(request("/api/messages/search?q=safe"));assert results["total"]==1 and len(results["items"])==1
+    results=json.loads(request("/api/messages/search?q=not-found"));assert results["total"]==0 and not results["items"]
+    request("/api/messages/export?q=not-found&format=txt",code=400)
+    request("/api/messages/search?start=2026-12-31&end=2026-12-30",code=400)
     assert b"&lt;script&gt;" in request("/api/messages/export?format=html")
     assert json.loads(request("/api/rules/test",{"include":"abc","exclude":"bad","text":"ABC"},csrf=c))["matches"]
     assert b"TG Hub" in request("/")

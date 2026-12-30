@@ -227,23 +227,36 @@ async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
                 c.execute("DELETE FROM sources WHERE chat=? AND enabled=0",(chat,))
             chat=resolved["chat"]
     db.write("UPDATE sources SET enabled=? WHERE chat=?",(int(body.enabled),chat));return {"ok":True}
-def query_messages(chat="",q="",start="",end="",limit=100,offset=0):
+def message_filters(chat="",q="",start="",end=""):
     args=[];where=[]
     tz=ZoneInfo(db.settings()["timezone"])
     try:
         lo=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc).isoformat() if start else ""
         hi=(datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=tz)+timedelta(days=1)).astimezone(timezone.utc).isoformat() if end else ""
     except ValueError:raise UserError("日期格式无效")
+    if lo and hi and lo>=hi:raise UserError("开始日期不能晚于结束日期")
     for field,value,op in (("chat",chat,"="),("date",lo,">="),("date",hi,"<")):
         if value:where.append(field+op+"?");args.append(value)
     if q:where.append("(body LIKE ? OR filename LIKE ? OR sender LIKE ?)");args.extend(["%"+q+"%"]*3)
-    return db.rows("SELECT * FROM messages"+(" WHERE "+" AND ".join(where) if where else "")+" ORDER BY date DESC,mid DESC LIMIT ? OFFSET ?",(*args,limit,offset))
+    return (" WHERE "+" AND ".join(where) if where else ""),args
+def query_messages(chat="",q="",start="",end="",limit=100,offset=0):
+    where,args=message_filters(chat,q,start,end)
+    return db.rows("SELECT * FROM messages"+where+" ORDER BY date DESC,mid DESC LIMIT ? OFFSET ?",(*args,limit,offset))
 @app.get("/api/messages")
 async def messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,csrf=Depends(auth)):
     return query_messages(chat,q[:300],start,end,max(1,min(200,limit)),max(0,offset))
+@app.get("/api/messages/search")
+async def search_messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,csrf=Depends(auth)):
+    where,args=message_filters(chat,q[:300],start,end)
+    with db.conn() as c:
+        c.execute("BEGIN")
+        total=c.execute("SELECT count(*) FROM messages"+where,args).fetchone()[0]
+        items=[dict(x) for x in c.execute("SELECT * FROM messages"+where+" ORDER BY date DESC,mid DESC LIMIT ? OFFSET ?",(*args,max(1,min(200,limit)),max(0,offset)))]
+    return {"items":items,"total":total}
 @app.get("/api/messages/export")
 async def export(chat:str="",q:str="",start:str="",end:str="",format:str="txt",csrf=Depends(auth)):
     data=query_messages(chat,q[:300],start,end,50001,0)
+    if not data:raise UserError("所选范围没有已同步聊天记录，请先同步或调整筛选条件")
     if len(data)>50000:raise UserError("导出范围太大，请缩小日期范围")
     data.reverse()
     if format=="json":content=json.dumps(data,ensure_ascii=False,indent=2);typ="application/json"
@@ -255,17 +268,27 @@ class Backfill(BaseModel):
     chat:str;start:date;end:date;limit:int=Field(default=5000,ge=1,le=10000)
 @app.post("/api/backfill")
 async def backfill(body:Backfill,csrf=Depends(auth)):
-    if body.end<body.start or (body.end-body.start).days>366:raise UserError("日期范围须在一年以内")
-    if any(x["status"]=="running" for x in backfills.values()):raise UserError("已有补采任务运行")
+    if body.end<body.start or (body.end-body.start).days>366:raise UserError("日期范围须在一年以内，开始日期不能晚于结束日期")
+    if any(x["status"]=="running" for x in backfills.values()):raise UserError("已有同步任务正在运行")
     engine.require_user()
-    jid=secrets.token_hex(8);row={"id":jid,"status":"running","count":0};backfills[jid]=row
+    src=db.rows("SELECT title FROM sources WHERE chat=?",(body.chat,))
+    if not src:raise UserError("请选择一个已添加的来源")
+    while len(backfills)>=20:backfills.pop(next(iter(backfills)))
+    jid=secrets.token_hex(8)
+    row={"id":jid,"chat":body.chat,"title":src[0]["title"],"start":str(body.start),"end":str(body.end),"status":"running","scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
+    backfills[jid]=row
     async def run():
-        try:row["count"]=await engine.backfill(body.chat,str(body.start),str(body.end),body.limit);row["status"]="complete"
-        except Exception as e:row["status"]="failed";row["error"]=str(e) if isinstance(e,UserError) else type(e).__name__
+        try:
+            row.update(await engine.backfill(body.chat,str(body.start),str(body.end),body.limit,lambda p:row.update(p)))
+            row["status"]="complete"
+        except asyncio.CancelledError:
+            row["status"]="interrupted";raise
+        except Exception as e:
+            row["status"]="failed";row["error"]=str(e) if isinstance(e,UserError) else "同步失败（"+type(e).__name__+"）"
     row["task"]=asyncio.create_task(run())
     return {"id":jid}
 @app.get("/api/backfill")
-async def backfill_status(csrf=Depends(auth)):return [{k:v for k,v in x.items() if k!="task"} for x in backfills.values()]
+async def backfill_status(csrf=Depends(auth)):return [{k:v for k,v in x.items() if k!="task"} for x in reversed(list(backfills.values()))]
 class Link(BaseModel):url:str=Field(max_length=512)
 @app.post("/api/download/inspect")
 async def inspect_link(body:Link,csrf=Depends(auth)):

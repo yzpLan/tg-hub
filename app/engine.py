@@ -188,14 +188,19 @@ class Engine:
         # Exact message only, not adjacent unrelated messages.
         return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in kinds(msg)]}
     async def record(self,msg,chat,title):
-        if restricted(msg):return
+        if restricted(msg):return False
         kindlist=kinds(msg)
         media=next((k for k in kindlist if k!="texts"),"texts")
         name,size=meta(msg,media) if media!="texts" else ("",0)
         sender=getattr(msg,"sender",None)
         s=utils.get_display_name(sender) if sender else str(getattr(msg,"sender_id","") or "")
-        db.write("INSERT INTO messages(chat,mid,title,date,sender,body,kind,filename,size,reply_id) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET body=excluded.body,kind=excluded.kind,filename=excluded.filename,size=excluded.size",
-                 (str(chat),msg.id,title,msg.date.isoformat(),s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None)))
+        stamp=msg.date.replace(tzinfo=timezone.utc) if msg.date.tzinfo is None else msg.date.astimezone(timezone.utc)
+        values=(str(chat),msg.id,title,stamp.isoformat(),s,msg.raw_text or "",media,name,size,getattr(msg,"reply_to_msg_id",None))
+        with db.conn() as c:
+            inserted=c.execute("INSERT OR IGNORE INTO messages(chat,mid,title,date,sender,body,kind,filename,size,reply_id) VALUES(?,?,?,?,?,?,?,?,?,?)",values).rowcount
+            if not inserted:
+                c.execute("UPDATE messages SET title=?,date=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=? WHERE chat=? AND mid=?",(*values[2:],values[0],values[1]))
+        return bool(inserted)
     async def on_user(self,event):
         cfg=db.settings();msg=event.message;chat=str(event.chat_id)
         if restricted(msg,event.chat):return
@@ -229,21 +234,43 @@ class Engine:
     async def on_deleted(self,event):
         if event.chat_id:
             for mid in event.deleted_ids:db.write("DELETE FROM messages WHERE chat=? AND mid=?",(str(event.chat_id),mid))
-    async def backfill(self,chat,start,end,limit):
+    async def backfill(self,chat,start,end,limit,progress=None):
         cli=self.require_user()
         src=db.rows("SELECT * FROM sources WHERE chat=?",(chat,))
         if not src:raise UserError("请先添加该归档来源")
         ent=await cli.get_entity(peer_ref(chat))
         if getattr(ent,"noforwards",False):raise UserError("该会话限制保存")
-        begin=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=ZoneInfo(db.settings()["timezone"]))
-        stop=datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=ZoneInfo(db.settings()["timezone"]))+timedelta(days=1)
-        count=0
+        tz=ZoneInfo(db.settings()["timezone"])
+        begin=datetime.fromisoformat(start+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc)
+        stop=(datetime.fromisoformat(end+"T00:00:00").replace(tzinfo=tz)+timedelta(days=1)).astimezone(timezone.utc)
+        result={"scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
+        reached_begin=False
+        fetched=0
         async for msg in cli.iter_messages(ent,limit=limit,offset_date=stop):
-            if msg.date<begin:break
-            if msg.date>=stop or restricted(msg,ent):continue
-            if not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower():
-                await self.record(msg,chat,src[0]["title"]);count+=1
-        db.log("archive",f"历史补采完成：{count} 条");return count
+            fetched+=1
+            stamp=msg.date.replace(tzinfo=timezone.utc) if msg.date.tzinfo is None else msg.date.astimezone(timezone.utc)
+            if stamp<begin:reached_begin=True;break
+            if stamp>=stop:continue
+            result["scanned"]+=1
+            if restricted(msg,ent):result["skipped_restricted"]+=1
+            elif src[0]["keyword"] and src[0]["keyword"].lower() not in (msg.raw_text or "").lower():result["skipped_keyword"]+=1
+            else:
+                fresh=await self.record(msg,chat,src[0]["title"])
+                result["count"]+=1
+                result["new" if fresh else "existing"]+=1
+            if progress:progress(dict(result))
+        result["limit_reached"]=fetched>=limit and not reached_begin
+        if result["scanned"]==0:
+            # Only examine the most recent message's timestamp; never save it outside the requested range.
+            try:
+                async for msg in cli.iter_messages(ent,limit=1):
+                    if not restricted(msg,ent) and msg.date:
+                        result["latest_date"]=msg.date.isoformat()
+                    break
+            except Exception:pass
+        if progress:progress(dict(result))
+        db.log("archive",f"历史同步完成：扫描 {result['scanned']} 条，新增 {result['new']} 条，已存在 {result['existing']} 条")
+        return result
     def allowed(self,event):
         cfg=db.settings()
         return bool(event.is_private and event.sender_id in cfg["allowed_ids"] and cfg["bot_enabled"])
