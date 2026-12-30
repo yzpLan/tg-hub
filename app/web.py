@@ -10,6 +10,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
 from . import db, archive_store
+from app import db as shared_db
+from app import workspaces as registry
 from .version import VERSION
 from .engine import Engine, UserError, KINDS, peer_ref, parse_link, regex_match
 
@@ -49,6 +51,7 @@ def secure_login_cookie(request):
 @asynccontextmanager
 async def life(app):
     old=os.umask(0o077)
+    registry.move_storage(db.WORKSPACE_ID,db,archive_store)
     db.init()
     await engine.start()
     try:yield
@@ -78,7 +81,7 @@ async def user_error(request,e):return JSONResponse({"detail":str(e)},status_cod
 async def health():return {"ok":True,"version":VERSION}
 def auth_session(request:Request):
     token=request.cookies.get("tghub_session","")
-    csrf=db.session(token)
+    csrf=shared_db.session(token)
     if not csrf:raise HTTPException(401,"请先登录")
     if request.method not in ("GET","HEAD") and not secrets.compare_digest(request.headers.get("x-csrf-token",""),csrf):
         raise HTTPException(403,"无效的操作令牌")
@@ -117,7 +120,7 @@ async def logout(request:Request,csrf=Depends(auth_session)):
     r=JSONResponse({"ok":True});r.delete_cookie("tghub_session",path="/");return r
 @app.get("/api/admin/profile")
 async def admin_profile(csrf=Depends(auth)):
-    cfg=db.settings()
+    cfg=shared_db.settings()
     return {"username":cfg["admin_username"],"avatar":cfg.get("admin_avatar",""),"password_is_default":cfg["password_is_default"]}
 def process_avatar(content):
     from PIL import Image,ImageOps
@@ -195,7 +198,14 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
         try:valid=u.scheme in ("socks5","socks4","http") and u.hostname and u.port
         except ValueError:valid=False
         if not valid:raise UserError("代理地址格式不正确")
+    if merged["bot_token"]:
+        try:registry.claim_bot(db.WORKSPACE_ID,merged["bot_token"])
+        except registry.WorkspaceError as e:raise UserError(str(e))
     db.save_settings(data);return public_config()
+@app.post("/api/account/logout-user")
+async def logout_user(csrf=Depends(auth)):
+    if history_active:raise UserError("历史同步正在运行，请稍后退出")
+    return await engine.logout_personal()
 @app.post("/api/account/qr")
 async def start_qr(csrf=Depends(auth)):return await engine.begin_qr()
 class Code(BaseModel):password:str=Field(max_length=256)
@@ -281,7 +291,7 @@ async def source_events(request:Request,csrf=Depends(auth)):
         while not await request.is_disconnected():
             now=time.monotonic()
             if now>=session_check:
-                if not db.session(token):break
+                if not shared_db.session(token):break
                 session_check=now+15
             message=json.dumps({"sources":source_snapshot(),"meta":archive_metadata()},ensure_ascii=False,separators=(",",":"))
             if message!=previous:

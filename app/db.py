@@ -1,10 +1,14 @@
-import hashlib, hmac, json, os, re, secrets, sqlite3, time
+import hashlib, hmac, json, os, re, secrets, sqlite3, time, sys
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+WORKSPACE_ID=getattr(sys.modules[__package__],"WORKSPACE_ID","main")
 DATA=Path(os.getenv("TG_HUB_DATA","/data"))
 DOWNLOADS=Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
+if WORKSPACE_ID!="main":
+    DATA=DATA/"accounts"/WORKSPACE_ID
+    DOWNLOADS=DOWNLOADS/".pending"/WORKSPACE_ID
 DB=DATA/"hub.sqlite3"
 DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
@@ -40,6 +44,9 @@ def init():
         CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY,kind TEXT NOT NULL,created TEXT NOT NULL,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT NOT NULL,level TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
         """)
+        if WORKSPACE_ID=="main":
+            from app.workspaces import init_registry
+            init_registry(c)
         c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status='running'")
         c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
@@ -70,8 +77,21 @@ def verify_password(p,stored):
         return hmac.compare_digest(h,result)
     except (ValueError,TypeError):return False
 def settings():
-    with conn() as c:return {r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings")}
+    with conn() as c:result={r["key"]:json.loads(r["value"]) for r in c.execute("SELECT key,value FROM settings")}
+    if WORKSPACE_ID!="main":
+        from app import db as shared
+        from app.workspaces import GLOBAL_KEYS
+        global_cfg=shared.settings()
+        for k in (*GLOBAL_KEYS,"admin_username","admin_avatar","password_is_default"):
+            result[k]=global_cfg[k]
+    return result
 def save_settings(data):
+    if WORKSPACE_ID!="main":
+        from app import db as shared
+        from app.workspaces import GLOBAL_KEYS
+        common={k:v for k,v in data.items() if k in GLOBAL_KEYS}
+        if common:shared.save_settings(common)
+        data={k:v for k,v in data.items() if k not in GLOBAL_KEYS}
     with conn() as c:
         c.executemany("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[(k,json.dumps(v)) for k,v in data.items()])
 def admin_credentials():

@@ -9,6 +9,7 @@ from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors
 from . import db, archive_store
 from .version import VERSION
+from app import workspaces as registry
 
 KINDS={"files","photos","videos","audios","texts"}
 LABELS={"files":"文件","photos":"图片","videos":"视频","audios":"音频","texts":"文字"}
@@ -118,6 +119,15 @@ class Engine:
             if u.scheme not in ("socks5","socks4","http") or not u.hostname or not u.port:raise UserError("代理地址无效")
             proxy=(u.scheme,u.hostname,u.port,True,u.username,u.password)
         return TelegramClient(str(db.DATA/name),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version=VERSION,sequential_updates=True)
+    def bind_identity(self,me):
+        if not me or getattr(me,"bot",False):raise UserError("个人账号验证失败")
+        identity=self.identity(me)
+        try:
+            if self.busy and not registry.get(db.WORKSPACE_ID)["folder"]:raise registry.WorkspaceError("等待当前下载完成后绑定目录")
+            registry.claim_user(db.WORKSPACE_ID,identity)
+            registry.move_storage(db.WORKSPACE_ID,db,archive_store)
+        except (registry.WorkspaceError,OSError) as ex:raise UserError(str(ex) if isinstance(ex,registry.WorkspaceError) else "账号目录初始化失败，请检查挂载权限")
+        return identity
     async def manage(self):
         while True:
             try:
@@ -145,12 +155,15 @@ class Engine:
                             if reconnected or self.user_status!="已连接" or not self.user_identity:
                                 me=await asyncio.wait_for(self.user.get_me(),20)
                                 if not me or getattr(me,"bot",False):raise UserError("个人账号验证失败")
-                                self.user_identity=self.identity(me)
+                                self.user_identity=self.bind_identity(me)
                             self.user_status="已连接"
                         elif self.user_status not in ("等待扫码","需要两步验证密码"):self.user_status="待登录"
                     else:self.user_status="已关闭" if cfg["api_id"] else "未配置"
                     if cfg["bot_enabled"] and cfg["bot_token"] and cfg["api_id"] and cfg["api_hash"] and cfg["allowed_ids"]:
                         try:
+                            # Separate bot sessions must not compete for the same bot.
+                            if db.WORKSPACE_ID!="main" and not registry.get(db.WORKSPACE_ID)["user_id"]:raise UserError("请先登录此工作空间的个人账号")
+                            registry.claim_bot(db.WORKSPACE_ID,cfg["bot_token"])
                             if self.bot is None:
                                 self.bot=self.client("bot-"+cfg["bot_token"].split(":")[0],cfg)
                                 self.bot.add_event_handler(self.on_bot,events.NewMessage(incoming=True))
@@ -161,12 +174,12 @@ class Engine:
                             if not bot or not bot.bot or str(bot.id)!=cfg["bot_token"].split(":")[0]:raise UserError("Bot 会话不匹配")
                             self.bot_identity=self.identity(bot);self.bot_status="已连接"
                         except Exception as e:
-                            self.bot_status="连接失败："+type(e).__name__
+                            self.bot_status="连接失败："+(str(e) if isinstance(e,(UserError,registry.WorkspaceError)) else type(e).__name__)
                             if self.bot:await self.bot.disconnect()
                     else:self.bot_status="已关闭" if cfg["bot_token"] else "未配置"
             except asyncio.CancelledError:raise
             except Exception as e:
-                self.user_status="连接异常："+type(e).__name__
+                self.user_status="连接异常："+(str(e) if isinstance(e,UserError) else type(e).__name__)
             await asyncio.sleep(5)
     @staticmethod
     def identity(me):
@@ -182,7 +195,7 @@ class Engine:
         except asyncio.TimeoutError:raise UserError("个人账号验证超时，请检查 Telegram 网络")
         except Exception as ex:raise UserError("个人账号验证失败："+type(ex).__name__)
         if not me or getattr(me,"bot",False) or self.user is not cli or db.settings()["user_enabled"] is not True:raise UserError("个人账号登录状态已变化，请重新验证")
-        self.user_identity=self.identity(me)
+        self.user_identity=self.bind_identity(me)
         return {"ok":True,"identity":self.user_identity,"elapsed_ms":round((time.monotonic()-started)*1000)}
     async def test_bot_connection(self,user_id):
         cfg=db.settings()
@@ -217,6 +230,23 @@ class Engine:
     def require_user(self):
         if not self.user or self.user_status!="已连接":raise UserError("个人账号尚未连接")
         return self.user
+    async def logout_personal(self):
+        async with self.lock:
+            if self.busy:raise UserError("当前有下载任务正在运行，请稍后退出")
+            if not self.user or not self.user.is_connected():raise UserError("请先启用并连接个人账号")
+            self.user_status="退出登录中"
+            if self.qr_task:
+                self.qr_task.cancel();await asyncio.gather(self.qr_task,return_exceptions=True);self.qr_task=None
+            cli=self.user
+            try:
+                if await cli.is_user_authorized():
+                    if not await cli.log_out():raise UserError("Telegram 未确认退出，请稍后重试")
+                else:await cli.disconnect()
+            except Exception:
+                self.user_status="连接验证中";raise UserError("退出登录未确认，请先测试连接")
+            self.user=None;self.user_key=None;self.user_identity=None;self.qr=None;self.user_status="待登录"
+            db.log("account","个人账号退出登录，工作空间配置和归档保留")
+            return self.state()
     async def begin_qr(self):
         async with self.lock:
             if not self.user or not self.user.is_connected():raise UserError("请先保存 API 凭据并启用个人账号")
@@ -230,15 +260,15 @@ class Engine:
             return self.state()
     async def wait_qr(self,token):
         try:
-            await token.wait(timeout=120);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.identity(me);self.user_status="已连接";db.log("account","个人账号已登录")
+            await token.wait(timeout=120);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.bind_identity(me);self.user_status="已连接";db.log("account","个人账号已登录")
         except errors.SessionPasswordNeededError:self.user_status="需要两步验证密码"
         except asyncio.TimeoutError:self.user_status="二维码已过期"
         except asyncio.CancelledError:raise
-        except Exception as e:self.user_status="登录失败："+type(e).__name__
+        except Exception as e:self.user_status="登录失败："+(str(e) if isinstance(e,UserError) else type(e).__name__)
         finally:self.qr=None
     async def password(self,password):
         if not self.user or self.user_status!="需要两步验证密码":raise UserError("当前没有等待两步验证的登录")
-        await self.user.sign_in(password=password);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.identity(me);self.user_status="已连接";return self.state()
+        await self.user.sign_in(password=password);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.bind_identity(me);self.user_status="已连接";return self.state()
     async def resolve(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(source_ref(ref))
@@ -391,6 +421,7 @@ class Engine:
             except Exception as ex:db.log("archive","实时补齐异常："+type(ex).__name__,"warning")
             await asyncio.sleep(interval)
     async def on_user(self,event):
+        if self.user_status!="已连接":return
         started_at=time.monotonic();cfg=db.settings();msg=event.message;chat=str(event.chat_id)
         if restricted(msg,event.chat):return
         src=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1",(chat,))
@@ -417,11 +448,13 @@ class Engine:
                         db.finish(key,"uncertain",type(e).__name__);db.log("forward","转发未确认："+type(e).__name__,"warning")
                 except Exception as e:db.log("forward","规则异常："+type(e).__name__,"warning")
     async def on_edit(self,event):
+        if self.user_status!="已连接":return
         chat=str(event.chat_id)
         src=db.rows("SELECT title,archive_started_at FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and archive_store.has_live(chat,event.id) and not restricted(event.message,event.chat):
             await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],entity=event.chat)
     async def on_deleted(self,event):
+        if self.user_status!="已连接":return
         if event.chat_id:
             for mid in event.deleted_ids:archive_store.delete_live_message(event.chat_id,mid)
     async def backfill(self,task,progress=None):
@@ -458,7 +491,7 @@ class Engine:
         return result
     def allowed(self,event):
         cfg=db.settings()
-        return bool(event.is_private and event.sender_id in cfg["allowed_ids"] and cfg["bot_enabled"])
+        return bool(self.bot_status=="已连接" and event.is_private and event.sender_id in cfg["allowed_ids"] and cfg["bot_enabled"])
     async def on_bot(self,event):
         if not self.allowed(event) or event.grouped_id:return
         if event.raw_text=="/start":

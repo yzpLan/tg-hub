@@ -101,7 +101,7 @@ async function archiveSources(n,body){
  drawRows();applySnapshot(sources,info);
  if(archiveHere(n,"sources")){
   closeArchiveStream();let lastSeen=Date.now();
-  const stream=new EventSource("/api/archive/source-events");archiveSourceStream=stream;
+  const stream=new EventSource(apiPath("/archive/source-events"));archiveSourceStream=stream;
   stream.onopen=()=>{lastSeen=Date.now()};
   stream.addEventListener("sources",ev=>{if(!archiveHere(n,"sources"))return;lastSeen=Date.now();try{const state=JSON.parse(ev.data);applySnapshot(state.sources,state.meta)}catch(err){console.warn("Invalid archive update",err)}});
   stream.addEventListener("heartbeat",()=>{lastSeen=Date.now()});
@@ -234,7 +234,7 @@ async function archiveRecords(n,body){
   mf.elements.source_q.oninput=()=>{const q=mf.elements.source_q.value.toLowerCase(),old=chat.value;chat.innerHTML=archiveOptions(sources.filter(x=>x.title.toLowerCase().includes(q)||x.chat.includes(q)),old,"全部来源");loadSenders().catch(e=>toast(e.message))};
   chat.onchange=()=>loadSenders().catch(e=>toast(e.message));mf.elements.sender_q.oninput=()=>{clearTimeout(debounce);debounce=setTimeout(()=>loadSenders().catch(e=>toast(e.message)),250)};loadSenders().catch(e=>toast(e.message));
  };
- bindButtons("[data-record-export]",async d=>{if(!total)throw Error("没有可导出的记录");const res=await fetch("/api/messages/export?"+new URLSearchParams({...filters,format:d.recordExport}),{credentials:"same-origin"});if(!res.ok){const data=await res.json();if(res.status===401)showLogin();throw Error(data.detail||"导出失败")}const url=URL.createObjectURL(await res.blob()),a=document.createElement("a");a.href=url;a.download="tg-hub-export."+d.recordExport;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast("导出完成")});
+ bindButtons("[data-record-export]",async d=>{if(!total)throw Error("没有可导出的记录");const res=await fetch(apiPath("/messages/export")+"?"+new URLSearchParams({...filters,format:d.recordExport}),{credentials:"same-origin"});if(!res.ok){const data=await res.json();if(res.status===401)showLogin();throw Error(data.detail||"导出失败")}const url=URL.createObjectURL(await res.blob()),a=document.createElement("a");a.href=url;a.download="tg-hub-export."+d.recordExport;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast("导出完成")});
  const offset=Number(filters.offset);filters.offset=Number.isFinite(offset)&&offset>=0?Math.floor(offset/pageSize)*pageSize:0;
  await search();
  if(archiveHere(n,"records"))timer=setInterval(()=>{if(!document.hidden&&!searching&&!debounce&&!document.querySelector(".archive-dialog[open]")&&filters.offset===0&&filters.sort==="desc"&&filters.scope!=="history"&&!document.activeElement?.matches('input[type=date]'))search(true).catch(()=>{})},2000);

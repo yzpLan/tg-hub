@@ -11,7 +11,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from . import db
 
-ROOT=Path(os.getenv("TG_HUB_ARCHIVES",str(db.DATA/"archives")))
+from app.workspaces import locations
+ROOT=locations(db.WORKSPACE_ID)[0]
 LOCK=threading.Lock()
 STAT_DEFAULT={"scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
 

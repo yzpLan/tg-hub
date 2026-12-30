@@ -118,3 +118,16 @@ label.field,label.block,label:not(.check):not(.switch){display:block;color:var(-
 @media(min-width:1101px) and (max-width:1350px){.account-columns .card-content>p:first-child{min-height:3lh}}
 @media(max-width:1100px){.account-columns{grid-template-columns:minmax(0,1fr)}.account-columns .card-content>p:first-child{min-height:0}}
 @media(max-width:480px){.field-action-row{gap:8px}.field-action-row>button{padding-inline:12px}}
+
+/* Independent Telegram workspaces */
+.workspace-switcher{padding:10px 10px 12px;border:1px solid var(--line);border-radius:14px;background:var(--input);margin-top:-12px;min-width:0}
+.workspace-switch-head{display:flex;align-items:center;justify-content:space-between;gap:5px}
+.workspace-switch-head label{font-size:.74rem;color:var(--muted);white-space:nowrap}
+.workspace-switch-head .text-button{font-size:.73rem;padding:0 3px;min-height:26px;white-space:nowrap}
+.workspace-switcher select{width:100%;min-width:0;margin-top:3px;padding:8px 10px;min-height:38px;font-size:.78rem}
+.workspace-switcher .hint{display:block;margin:4px 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.workspace-dialog{width:min(620px,calc(100vw - 24px))}
+.workspace-entry{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.workspace-entry-text{min-width:0;flex:1;overflow-wrap:anywhere}.workspace-entry-text strong,.workspace-entry-text small{display:block}.workspace-entry-text small{color:var(--muted);font-size:.73rem;margin-top:3px}
+.workspace-entry .row{gap:6px;flex-shrink:0}.workspace-entry button{font-size:.75rem;padding:6px 10px;min-height:35px}
+@media(max-width:480px){.workspace-entry{align-items:flex-start;flex-direction:column}.workspace-entry .row{align-self:flex-end}}

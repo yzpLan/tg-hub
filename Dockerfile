@@ -13,4 +13,4 @@ RUN mkdir -p /data /downloads /archives && chown -R 1000:1001 /data /downloads /
 USER 1000:1001
 EXPOSE 8786
 HEALTHCHECK --interval=30s --timeout=4s --start-period=10s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8786/healthz', timeout=2)"
-CMD ["python","-m","uvicorn","app.web:app","--host","0.0.0.0","--port","8786","--workers","1","--no-access-log"]
+CMD ["python","-m","uvicorn","app.multi:app","--host","0.0.0.0","--port","8786","--workers","1","--no-access-log"]
