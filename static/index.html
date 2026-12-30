@@ -1,3 +1,25 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>TG Hub · 自托管管理中心</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script></head><body>
-<div id="login" class="login hidden"><div class="login-card"><div class="logo big">↗</div><h1>TG Hub</h1><p class="muted">你的聊天、文件与任务，只留在自己的 NAS。</p><form id="login-form"><label>管理密码<input name="password" type="password" autocomplete="current-password" required placeholder="输入管理员密码"></label><button class="primary full">登录</button></form><p class="hint">首次启动密码位于持久化 data 目录的 initial-admin-password.txt。登录后请修改。</p><div id="login-error" class="error" role="alert"></div></div></div>
-<div id="layout" class="layout hidden"><aside class="sidebar"><div class="brand"><div class="logo">↗</div><div><strong>TG Hub</strong><small>自托管管理中心</small></div></div><div class="nav-label">工作空间</div><nav id="nav"></nav><div class="side-bottom"><span class="status-dot"></span> 本地部署 · v0.1.0 alpha<br><button id="theme" class="link">切换深浅色</button><button id="logout" class="link">退出登录</button></div></aside><section class="workspace"><header><div><div class="eyebrow">WORKSPACE / TG HUB</div><h1 id="title">总览</h1></div><div class="row"><span id="status" class="badge">读取状态中</span><button id="mobile-logout" class="mobile-only">退出</button></div></header><main id="main" aria-live="polite"></main></section></div><div id="toast" role="status"></div></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light"><title>TG Hub · 自托管管理中心</title>
+<link rel="stylesheet" href="/static/style.css?v=2"><script defer src="/static/app.js?v=2"></script>
+</head>
+<body>
+<div id="login" class="login hidden">
+  <div class="login-card"><div class="logo big"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9l-3 4H5a2 2 0 1 1 0-4ZM19 17h-9l3-4h6a2 2 0 1 1 0 4Z"/><path d="m15 5 3 3-3 3M9 19l-3-3 3-3"/></svg></div>
+  <h1>欢迎使用 TG Hub</h1><p class="muted">你的聊天、文件与任务，始终由自己掌控。</p>
+  <form id="login-form"><label class="field">管理密码<input name="password" type="password" autocomplete="current-password" required placeholder="请输入管理密码"></label><button class="primary full">登录</button></form>
+  <p class="hint">首次启动密码保存在 data/initial-admin-password.txt，登录后请修改。</p><div id="login-error" class="error" role="alert"></div></div>
+</div>
+<div id="layout" class="layout hidden">
+  <button id="nav-backdrop" class="nav-backdrop" aria-label="关闭菜单"></button>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9l-3 4H5a2 2 0 1 1 0-4ZM19 17h-9l3-4h6a2 2 0 1 1 0 4Z"/><path d="m15 5 3 3-3 3M9 19l-3-3 3-3"/></svg></div><div><strong>TG Hub</strong><small>Telegram 管理工作台</small></div></div>
+    <nav id="nav" aria-label="主菜单"></nav>
+    <div class="side-bottom"><div class="local-status"><span class="status-dot"></span><span>自托管实例</span><span class="spacer"></span><span class="version">0.1.0 α</span></div><div class="side-footer"><button id="theme" class="icon-action" title="切换主题" aria-label="切换主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></svg><span>主题</span></button><button id="logout" class="icon-action" title="退出登录" aria-label="退出登录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H4v16h6m5-4 5-4-5-4m-6 4h11"/></svg><span>退出</span></button></div></div>
+  </aside>
+  <section class="workspace"><header><div class="header-title"><button id="menu-toggle" class="icon-action mobile-only" aria-label="打开菜单" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="title">总览</h1></div><div class="row header-actions"><span id="status" class="badge">读取状态中</span><button id="mobile-theme" class="icon-action mobile-only" aria-label="切换主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></svg></button><button id="mobile-logout" class="icon-action mobile-only" aria-label="退出登录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H4v16h6m5-4 5-4-5-4m-6 4h11"/></svg></button></div></header>
+  <main id="main" aria-live="polite"></main></section>
+</div><div id="toast" role="status"></div>
+</body></html>

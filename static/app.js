@@ -1,32 +1,45 @@
 "use strict";
 const $=s=>document.querySelector(s), esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const pages=[["home","⌂","总览"],["accounts","◉","账号管理"],["archive","▤","聊天记录"],["downloads","↓","下载中心"],["forward","↪","自动转发"],["schedule","◷","定时任务"],["logs","≡","运行日志"],["settings","⚙","系统设置"]];
+const paths={"home":"<path d=\"M3 11 12 3l9 8\"/><path d=\"M5 10v10h5v-6h4v6h5V10\"/>","accounts":"<circle cx=\"12\" cy=\"8\" r=\"3.5\"/><path d=\"M5 21v-2a7 7 0 0 1 14 0v2\"/>","archive":"<path d=\"M4 4h16v13H9l-5 4V4Z\"/><path d=\"M8 8h8M8 12h5\"/>","downloads":"<path d=\"M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4\"/>","forward":"<path d=\"m14 5 6 5-6 5v-4h-3a7 7 0 0 0-7 7v-2a10 10 0 0 1 10-9V5Z\"/>","schedule":"<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 7v5l3 2\"/>","logs":"<rect x=\"5\" y=\"3\" width=\"14\" height=\"18\" rx=\"2\"/><path d=\"M9 7h6M9 11h6M9 15h6\"/>","settings":"<path d=\"M10 3h4l.5 3 2 .9 2.8-1.2 2 3.5-2.3 2 .1 2.2 2.2 2-2 3.5-2.9-1.1-1.8 1-.6 3h-4l-.6-3-1.8-1-2.9 1.1-2-3.5 2.2-2 .1-2.2-2.3-2 2-3.5L7.8 7l2-.9.2-3Z\"/><circle cx=\"12\" cy=\"12\" r=\"2.7\"/>","check":"<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m8 12 3 3 5-6\"/>","layers":"<path d=\"m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5\"/>","storage":"<rect x=\"3\" y=\"5\" width=\"18\" height=\"6\" rx=\"2\"/><rect x=\"3\" y=\"13\" width=\"18\" height=\"6\" rx=\"2\"/><path d=\"M16 8h2M16 16h2\"/>","sun":"<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19\"/>","moon":"<path d=\"M21 13.5a9 9 0 0 1-10.5-10.5A9 9 0 1 0 21 13.5Z\"/>","logout":"<path d=\"M10 4H4v16h6m5-4 5-4-5-4m-6 4h11\"/>","arrow":"<path d=\"M9 6l6 6-6 6\"/>","logo":"<path d=\"M5 7h9l-3 4H5a2 2 0 1 1 0-4ZM19 17h-9l3-4h6a2 2 0 1 1 0 4Z\"/><path d=\"m15 5 3 3-3 3M9 19l-3-3 3-3\"/>","menu":"<path d=\"M4 6h16M4 12h16M4 18h16\"/>","close":"<path d=\"m6 6 12 12M6 18 18 6\"/>"};
+const icon=(name,cls="")=>'<svg class="'+cls+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(paths[name]||paths.layers)+'</svg>';
+const pages=[["home","home","仪表盘"],["accounts","accounts","账号管理"],["archive","archive","聊天记录"],["downloads","downloads","下载中心"],["forward","forward","自动转发"],["schedule","schedule","定时任务"],["logs","logs","运行日志"],["settings","settings","系统设置"]];
 let csrf="",page="home",timer=null,preview=null,listOffset=0,selectedFilter={},refreshVersion=0;
 function toast(s){const t=$("#toast");t.textContent=s;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),4200)}
 function fmt(b){let v=Number(b||0),u=["B","KB","MB","GB","TB"];for(var i=0;v>=1024&&i<u.length-1;i++)v/=1024;return v.toFixed(i?1:0)+" "+u[i]}
 function dt(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
 function badge(s){return '<span class="badge '+(s==="已连接"||s==="complete"||s==="sent"?"ok":s==="failed"||s==="uncertain"?"bad":"")+'">'+esc(({complete:"已完成",queued:"排队中",running:"下载中",failed:"失败",paused:"暂停",cancelled:"已取消",sent:"已发送",uncertain:"结果待确认"})[s]||s)+'</span>'}
-function empty(s){return '<div class="empty">'+esc(s)+'</div>'}
-function card(title,body){return '<section class="card"><h2>'+esc(title)+'</h2>'+body+'</section>'}
+function empty(s){return '<div class="empty"><span class="empty-icon">'+icon("layers")+'</span><span>'+esc(s)+'</span></div>'}
+function card(title,body){return '<section class="card"><h2>'+esc(title)+'</h2><div class="card-content">'+body+'</div></section>'}
 function field(label,name,value="",type="text",placeholder=""){return '<label class="field">'+esc(label)+'<input name="'+esc(name)+'" type="'+type+'" value="'+esc(value)+'" placeholder="'+esc(placeholder)+'"></label>'}
 function checkbox(label,name,checked=false){return '<label class="check"><input name="'+esc(name)+'" type="checkbox" '+(checked?"checked":"")+'>'+esc(label)+'</label>'}
 function formData(form){const out={};for(const e of form.elements){if(!e.name)continue;out[e.name]=e.type==="checkbox"?e.checked:e.value}return out}
 async function api(url,body){let opt={credentials:"same-origin",headers:{}};if(body!==undefined){opt.method="POST";opt.headers={"Content-Type":"application/json","X-CSRF-Token":csrf};opt.body=JSON.stringify(body)}const r=await fetch("/api"+url,opt);const data=await r.json();if(!r.ok){if(r.status===401&&url!=="/login"){showLogin();throw new Error("登录已失效")}let e=data.detail;throw new Error(typeof e==="string"?e:"请检查输入内容")}return data}
-function showLogin(){$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");clearInterval(timer);csrf=""}
+function showLogin(){drawer(false);$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");clearInterval(timer);csrf=""}
 function showApp(){$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");navigate("home")}
 function bindForm(id,handler){const f=$(id);if(f)f.onsubmit=async e=>{e.preventDefault();try{await handler(formData(f));}catch(err){toast(err.message)}}}
 function statusPage(data){$("#status").textContent="个人账号："+data.user;$("#status").className="badge "+(data.user==="已连接"?"ok":"")}
 function bindButtons(sel,handler){document.querySelectorAll(sel).forEach(b=>b.onclick=async()=>{try{await handler(b.dataset)}catch(e){toast(e.message)}})}
-const nav=$("#nav");nav.innerHTML=pages.map(([id,icon,t])=>'<button class="nav-btn" data-page="'+id+'"><span class="nav-icon">'+icon+'</span>'+t+'</button>').join("");
-nav.onclick=e=>{const b=e.target.closest("[data-page]");if(b)navigate(b.dataset.page)};
-function navigate(p){page=p;clearInterval(timer);refreshVersion++;$("#title").textContent=pages.find(x=>x[0]===p)[2];document.querySelectorAll(".nav-btn").forEach(b=>b.classList.toggle("active",b.dataset.page===p));$("#main").innerHTML='<div class="card muted">正在加载…</div>';render(p).catch(e=>{$("#main").innerHTML=empty(e.message)})}
+const nav=$("#nav");
+nav.innerHTML=pages.map(([id,key,t],i)=>(i===0?'<div class="nav-label">工作台</div>':i===1?'<div class="nav-label">Telegram 管理</div>':i===6?'<div class="nav-label">系统</div>':'')+'<button class="nav-btn" data-page="'+id+'"><span class="nav-icon">'+icon(key)+'</span><span>'+t+'</span></button>').join("");
+function drawer(open){document.body.classList.toggle("drawer-open",open);$("#menu-toggle").setAttribute("aria-expanded",String(open))}
+$("#menu-toggle").onclick=()=>drawer(!document.body.classList.contains("drawer-open"));
+$("#nav-backdrop").onclick=()=>drawer(false);
+document.addEventListener("keydown",e=>{if(e.key==="Escape")drawer(false)});
+nav.onclick=e=>{const b=e.target.closest("[data-page]");if(b){navigate(b.dataset.page);drawer(false)}};
+$("#main").addEventListener("click",e=>{const b=e.target.closest("[data-go]");if(b)navigate(b.dataset.go)});
+function navigate(p){page=p;clearInterval(timer);refreshVersion++;$("#title").textContent=pages.find(x=>x[0]===p)[2];document.querySelectorAll(".nav-btn").forEach(b=>{b.classList.toggle("active",b.dataset.page===p);if(b.dataset.page===p)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")});$("#main").innerHTML='<div class="card loading"><div class="loading-line"></div><div class="loading-line shorter"></div></div>';window.scrollTo(0,0);render(p).catch(e=>{$("#main").innerHTML=empty(e.message)})}
 async function render(p){const n=refreshVersion;const renderers={home,accounts,archive,downloads,forward,schedule,logs,settings};await renderers[p](n)}
 function put(n,content){if(n!==refreshVersion)return false;$("#main").innerHTML=content;return true}
 async function home(n){
-  const d=await api("/dashboard");if(n!==refreshVersion)return;statusPage(d.engine);
-  const stats=[["归档消息",d.stats.messages,"条"],["采集来源",d.stats.sources,"个"],["待处理下载",d.stats.queued,"项"],["完成下载",d.stats.completed,"项"],["转发规则",d.stats.rules,"项"],["定时任务",d.stats.schedules,"项"]];
-  put(n,'<div class="hero"><div><h2>欢迎使用 TG Hub</h2><p>聊天归档、文件下载、自动转发与定时任务，一站式管理。</p></div><span class="badge">NAS 自托管</span></div><div class="grid">'+stats.map(([l,v,u])=>'<div class="card metric"><label>'+l+'</label><strong>'+esc(v)+' <small class="muted">'+u+'</small></strong></div>').join("")+'</div><div class="two">'+card("账号连接",'<div class="row">个人账号 <span class="spacer"></span>'+badge(d.engine.user)+'</div><div class="divider"></div><div class="row">下载机器人 <span class="spacer"></span>'+badge(d.engine.bot)+'</div><div class="hint">请先在账号管理中保存凭据，授权所需功能。</div>')+card("存储概况",'<div class="row">下载文件总量<span class="spacer"></span>'+fmt(d.stats.bytes)+'</div><div class="row">目标盘可用<span class="spacer"></span>'+fmt(d.disk.free)+'</div><div class="progress"><span id="disk-progress"></span></div><p class="hint">下载根目录由 Docker Compose 挂载到 /downloads。</p>')+'</div>'+card("最近活动",logRows(d.events)));
-  $("#disk-progress").style.width=Math.round((1-d.disk.free/d.disk.total)*100)+"%";clearInterval(timer);timer=setInterval(()=>{if(page==="home")home(n).catch(()=>{})},15000)
+ const d=await api("/dashboard");if(n!==refreshVersion)return;statusPage(d.engine);
+ const stats=[["归档消息",d.stats.messages,"条","archive","archive","violet"],["采集来源",d.stats.sources,"个","layers","archive","blue"],["待处理下载",d.stats.queued,"项","downloads","downloads","orange"],["完成下载",d.stats.completed,"项","check","downloads","green"],["转发规则",d.stats.rules,"项","forward","forward","violet"],["定时任务",d.stats.schedules,"项","schedule","schedule","blue"]];
+ const connected=d.engine.user==="已连接";
+ const diskUsed=d.disk.total?Math.max(0,Math.min(100,Math.round((1-d.disk.free/d.disk.total)*100))):0;
+ const metrics=stats.map(([l,v,u,i,target,tone])=>'<button class="card metric" data-go="'+target+'"><div class="metric-main"><div class="metric-label">'+l+'</div><strong>'+esc(v)+'<small>'+u+'</small></strong></div><span class="metric-icon '+tone+'">'+icon(i)+'</span></button>').join("");
+ const accountsHtml='<div class="service-line"><span class="mini-icon violet">'+icon("accounts")+'</span><div><strong>Telegram 个人账号</strong><small>聊天归档 · 自动化任务</small></div><span class="spacer"></span>'+badge(d.engine.user)+'</div><div class="divider"></div><div class="service-line"><span class="mini-icon blue">'+icon("downloads")+'</span><div><strong>下载机器人</strong><small>接收转发 · 分类下载</small></div><span class="spacer"></span>'+badge(d.engine.bot)+'</div><div class="card-footer"><button class="text-button" data-go="accounts">管理账号 '+icon("arrow")+'</button></div>';
+ const diskHtml='<div class="storage-head"><span class="mini-icon green">'+icon("storage")+'</span><div><span class="muted">可用空间</span><strong>'+fmt(d.disk.free)+'</strong></div><span class="spacer"></span><span class="badge">'+diskUsed+'% 已用</span></div><div class="progress storage-progress"><span id="disk-progress"></span></div><div class="storage-detail"><span>容量 '+fmt(d.disk.total)+'</span><span>下载 '+fmt(d.stats.bytes)+'</span></div><div class="card-footer"><button class="text-button" data-go="downloads">下载中心 '+icon("arrow")+'</button></div>';
+ put(n,'<div class="hero"><div><div class="hero-kicker"><span class="status-dot"></span> 本地服务运行中</div><h2>你的 Telegram 工作台</h2><p>集中管理聊天归档、下载、转发与定时任务。</p></div><button class="primary hero-action" data-go="'+(connected?"downloads":"accounts")+'">'+(connected?"进入下载中心":"连接账号")+' '+icon("arrow")+'</button><div class="hero-art">'+icon("logo")+'</div></div><div class="section-heading"><h2>运行概况</h2><span>实时更新</span></div><div class="grid metrics-grid">'+metrics+'</div><div class="two overview-panels">'+card("账号连接",accountsHtml)+card("存储概况",diskHtml)+'</div>'+card("最近活动",logRows(d.events)));
+ $("#disk-progress").style.width=diskUsed+"%";clearInterval(timer);timer=setInterval(()=>{if(page==="home")home(n).catch(()=>{})},15000)
 }
 async function accounts(n){
   const c=await api("/settings"),s=await api("/account/state");if(n!==refreshVersion)return;statusPage(s);
@@ -93,6 +106,8 @@ async function settings(n){const c=await api("/settings");if(n!==refreshVersion)
 $("#login-form").onsubmit=async e=>{e.preventDefault();try{const r=await api("/login",formData(e.target));csrf=r.csrf;$("#login-error").textContent="";e.target.reset();showApp()}catch(e){$("#login-error").textContent=e.message}}
 $("#logout").onclick=async()=>{try{await api("/logout",{})}finally{showLogin()}}
 $("#mobile-logout").onclick=$("#logout").onclick;
-$("#theme").onclick=()=>{document.body.classList.toggle("light");localStorage.setItem("tghub-theme",document.body.classList.contains("light")?"light":"dark")}
-if(localStorage.getItem("tghub-theme")==="light")document.body.classList.add("light")
+function applyTheme(light){document.body.classList.toggle("light",light);$("#theme").innerHTML=icon(light?"moon":"sun")+'<span>主题</span>';$("#mobile-theme").innerHTML=icon(light?"moon":"sun");}
+function toggleTheme(){const light=!document.body.classList.contains("light");applyTheme(light);localStorage.setItem("tghub-theme",light?"light":"dark")}
+$("#theme").onclick=toggleTheme;$("#mobile-theme").onclick=toggleTheme;
+applyTheme(localStorage.getItem("tghub-theme")==="light"||(!localStorage.getItem("tghub-theme")&&matchMedia("(prefers-color-scheme: light)").matches))
 api("/session").then(r=>{csrf=r.csrf;showApp()}).catch(()=>showLogin())
