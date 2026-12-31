@@ -7,7 +7,7 @@ from pathlib import Path
 from app import db as main_db
 
 PRIMARY="main"
-GLOBAL_KEYS=("timezone","archive_default_retention","max_file_mib")
+GLOBAL_KEYS=("timezone","archive_default_retention","max_file_mib","automation_log_retention_days")
 DOWNLOAD_KINDS=("files","photos","videos","audios","texts")
 ARCHIVE_KINDS=("live","history")
 MAX_WORKSPACES=12

@@ -10,7 +10,7 @@ if WORKSPACE_ID!="main":
     DATA=DATA/"accounts"/WORKSPACE_ID
     DOWNLOADS=DOWNLOADS/".pending"/WORKSPACE_ID
 DB=DATA/"hub.sqlite3"
-DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096}
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096,"automation_log_retention_days":30}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
 @contextmanager
 def conn():
@@ -51,6 +51,8 @@ def init(storage=True):
             cols={r["name"] for r in c.execute("PRAGMA table_info("+table+")")}
             for field in fields:
                 if field not in cols:c.execute("ALTER TABLE "+table+" ADD COLUMN "+field+" TEXT NOT NULL DEFAULT ''")
+        from . import log_maintenance
+        log_maintenance.init(c)
         if WORKSPACE_ID=="main":
             from app.workspaces import init_registry
             init_registry(c)

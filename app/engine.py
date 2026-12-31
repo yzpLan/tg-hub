@@ -7,7 +7,7 @@ import qrcode
 import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors, functions
-from . import db, archive_store, link_download, link_tasks, download_queue, automation_store
+from . import db, archive_store, link_download, link_tasks, download_queue, automation_store, log_maintenance
 from .version import VERSION
 from app import workspaces as registry
 
@@ -130,7 +130,7 @@ class Engine:
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0
         self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
     async def start(self):
-        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop())]
+        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
     async def stop(self):
         for t in self.tasks:t.cancel()
         if self.qr_task:self.qr_task.cancel()
@@ -524,6 +524,8 @@ class Engine:
                     if not regex_match(r["include"],body) or (r["exclude"] and regex_match(r["exclude"],body)):continue
                     key=f'fwd:{r["id"]}:{chat}:{msg.id}'
                     if not db.reserve(key,"forward"):continue
+                    try:log_maintenance.dispatch_snapshot(key,"forward",task_id=r["id"],name=r["name"],source=r["source"],source_title=r.get("source_title",""),target=r["target"],target_title=r.get("target_title",""))
+                    except Exception:db.log("forward","转发执行快照保存失败","warning")
                     try:
                         dest=await self.user.get_entity(peer_ref(r["target"]))
                         if utils.get_peer_id(dest)==event.chat_id:raise UserError("来源与目标相同")
@@ -725,6 +727,15 @@ class Engine:
             if isinstance(e,errors.FloodWaitError):detail=f"Telegram 限流，至少等待 {e.seconds} 秒再重试"
             if db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"] in ("running","finalizing"):db.set_job(jid,status="failed",error=detail)
             db.log("download","有任务失败："+type(e).__name__,"warning")
+    async def storage_maintenance_loop(self):
+        await asyncio.sleep(30)
+        while True:
+            try:
+                result=await asyncio.to_thread(log_maintenance.maintenance,db.settings()["automation_log_retention_days"],cleanup=False)
+                if result["logs"]["total"]:db.log("maintenance","自动清理过期可见执行日志 "+str(result["logs"]["total"])+" 条")
+            except asyncio.CancelledError:raise
+            except Exception as e:db.log("maintenance","日志维护异常："+type(e).__name__,"warning")
+            await asyncio.sleep(21600)
     async def schedule_loop(self):
         while True:
             try:
@@ -745,6 +756,8 @@ class Engine:
                         if not current or current[0]!=row or not db.settings()["schedule_enabled"]:continue
                         key=f'sched:{row["id"]}:{minute}'
                         if not db.reserve(key,"schedule"):continue
+                        try:log_maintenance.dispatch_snapshot(key,"schedule",task_id=row["id"],name=row["name"],target=row["target"],target_title=row.get("target_title",""))
+                        except Exception:db.log("schedule","定时任务执行快照保存失败","warning")
                         try:
                             await self.user.send_message(peer_ref(row["target"]),row["message"],link_preview=False)
                             db.finish(key,"sent");db.log("schedule","定时任务发送成功")

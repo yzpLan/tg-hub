@@ -82,3 +82,113 @@ assert current(linked["id"])["file_state"]=="missing"
 assert db.enqueue_link({"url":"https://example.org/again.png","name":"again.png","kind":"photos","size":5})["status"]=="queued"
 assert saved.read_bytes()==b"saved"
 print("PASS download details, pagination, missing-file tracking and restoration, explicit re-download, source privacy, terminal-only cleanup and saved file preservation")
+
+# Explicit file cleanup, synthetic files and historical records only.
+import hashlib
+def exact(mid,name,data=b"verified",*,kind="files",create=True,sha=True,status="complete"):
+    p=db.DOWNLOADS/kind/name
+    if create:p.write_bytes(data)
+    jid=job(mid,status,kind)
+    db.set_job(jid,path=f"{kind}/{name}",bytes=len(data),total=len(data),sha256=hashlib.sha256(data).hexdigest() if sha else "")
+    return jid,p
+
+# Any active worker forbids deleting originals, including a cancelled worker.
+blocked,blocked_path=exact(1700,"busy.apk")
+for active in (busy,None):
+    try:q.clear_jobs("selected",[blocked],busy=active,delete_files=True)
+    except ValueError:pass
+    else:raise AssertionError("active worker allowed physical deletion")
+    assert blocked_path.is_file() and db.rows("SELECT * FROM jobs WHERE id=?",(blocked,))
+db.set_job(running,status="paused")
+r=q.clear_jobs("selected",[blocked],delete_files=True)
+assert r["cleared"]==1 and r["deleted_files"]==1 and not blocked_path.exists()
+assert r["missing_files"]==r["retained_shared"]==r["skipped_files"]==0
+
+# A still referenced deduplicated path is retained even for explicit removal.
+one,shared=exact(1701,"shared.apk")
+two,_=exact(1702,"shared.apk",create=False)
+r=q.clear_jobs("selected",[one],delete_files=True)
+assert r["cleared"]==1 and r["retained_shared"]==1 and shared.is_file()
+r=q.clear_jobs("selected",[two],delete_files=True)
+assert r["cleared"]==1 and r["deleted_files"]==1 and not shared.exists()
+one,shared=exact(1703,"shared-both.apk")
+two,_=exact(1704,"shared-both.apk",create=False)
+r=q.clear_jobs("selected",[one,two],delete_files=True)
+assert r["cleared"]==2 and r["deleted_files"]==1 and not shared.exists()
+one,shared=exact(1705,"legacy-ref.apk")
+two,_=exact(1706,"legacy-ref.apk",create=False)
+db.set_job(two,path="files/./legacy-ref.apk")
+r=q.clear_jobs("selected",[one],delete_files=True)
+assert r["cleared"]==1 and r["retained_shared"]==1 and shared.is_file()
+r=q.clear_jobs("selected",[two],delete_files=True)
+assert r["cleared"]==1 and r["skipped_files"]==1 and shared.is_file()
+
+missing,p=exact(1707,"missing.apk",create=False)
+replacement,replaced=exact(1708,"replaced.apk")
+replaced.write_bytes(b"replace!") # same size, different hash
+legacy,old=exact(1709,"no-hash.apk",sha=False)
+outside=db.DOWNLOADS/"outside.apk";outside.write_bytes(b"verified")
+link,p=exact(1710,"symlink.apk",create=False)
+p.symlink_to(outside)
+hard,p2=exact(1711,"hardlink.apk",create=False)
+os.link(outside,p2)
+traversal=job(1712,"complete")
+db.set_job(traversal,path="files/../outside.apk",bytes=8,total=8,sha256=hashlib.sha256(b"verified").hexdigest())
+r=q.clear_jobs("selected",[missing,replacement,legacy,link,hard,traversal],delete_files=True)
+assert r["cleared"]==6 and r["deleted_files"]==0 and r["missing_files"]==1 and r["skipped_files"]==5,r
+assert replaced.read_bytes()==b"replace!" and old.read_bytes()==b"verified" and outside.read_bytes()==b"verified" and p.is_symlink() and p2.is_file()
+
+# A skipped record with an unsafe partial still protects its shared output.
+one,shared=exact(1713,"partial-shared.apk")
+two,_=exact(1714,"partial-shared.apk",create=False)
+badpart=folder/(".tg-"+two+".part");badpart.symlink_to(outside)
+r=q.clear_jobs("selected",[one,two],delete_files=True)
+assert r["cleared"]==1 and r["skipped"]==1 and r["retained_shared"]==1 and shared.is_file()
+assert badpart.is_symlink() and outside.is_file()
+badpart.unlink()
+r=q.clear_jobs("selected",[two],delete_files=True)
+assert r["deleted_files"]==1 and not shared.exists()
+
+# Explicit deletion requires the registry's exact active workspace root.
+other,actual=exact(1715,"registered.apk")
+db.DOWNLOADS=db.DOWNLOADS/"not-this-account"
+try:
+    try:q.clear_jobs("selected",[other],delete_files=True)
+    except ValueError:pass
+    else:raise AssertionError("foreign download root accepted")
+finally:db.DOWNLOADS=oldroot
+assert actual.is_file()
+# A symlinked category is not followed even if it appears to contain the
+# recorded name/hash. Record itself is also preserved because partial state
+# cannot safely be determined.
+photo_dir=db.DOWNLOADS/"photos"
+photo_hold=db.DOWNLOADS/"photos-hold"
+photo_dir.rename(photo_hold)
+photo_dir.symlink_to(folder,target_is_directory=True)
+photo=job(1716,"complete","photos")
+db.set_job(photo,path="photos/registered.apk",bytes=8,total=8,sha256=hashlib.sha256(b"verified").hexdigest())
+r=q.clear_jobs("selected",[photo],delete_files=True)
+assert r["cleared"]==0 and r["skipped"]==1 and actual.is_file()
+photo_dir.unlink();photo_hold.rename(photo_dir)
+
+# Default cleanup continues to preserve original NAS files.
+default,ordinary=exact(1717,"ordinary.apk")
+r=q.clear_jobs("selected",[default])
+assert r["cleared"]==1 and r["deleted_files"]==0 and ordinary.is_file()
+# Clean remaining synthetic completed records (old pagination data included),
+# then demonstrate category clearing deletes proven originals only.
+while q.info()["counts"].get("complete",0):
+    r=q.clear_jobs("completed",[])
+    assert r["cleared"]>0
+completed,completed_file=exact(1718,"completed.apk")
+failed2=job(1719,"failed");(folder/(".tg-"+failed2+".part")).write_bytes(b"part")
+r=q.clear_jobs("completed",[],delete_files=True)
+assert r["cleared"]==1 and r["deleted_files"]==1 and not completed_file.exists()
+assert db.rows("SELECT id FROM jobs WHERE id=?",(failed2,))
+terminal,terminal_file=exact(1720,"terminal.apk")
+r=q.clear_jobs("terminal",[],delete_files=True)
+# Existing deliberately suspicious partial from prior regression stays.
+assert r["deleted_files"]==1 and not terminal_file.exists()
+assert not db.rows("SELECT id FROM jobs WHERE id IN (?,?)",(terminal,failed2))
+assert ordinary.is_file() and actual.is_file() and outside.read_bytes()==b"verified"
+print("PASS optional physical cleanup: defaults safe, verified originals, missing/replaced/legacy/symlink/hardlink/foreign paths, dedup references, active workers, selected/completed/terminal")

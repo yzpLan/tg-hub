@@ -4,12 +4,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, HTTPException, Request, Depends
+from fastapi import FastAPI, HTTPException, Request, Depends, Query
 from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
-from . import db, archive_store, download_queue, automation_store
+from . import db, archive_store, download_queue, automation_store, archive_lists, log_maintenance
 from app import db as shared_db
 from app import workspaces as registry
 from .version import VERSION
@@ -158,6 +158,30 @@ def public_config():
     for key in ("api_hash","bot_token","proxy"):
         cfg[key+"_configured"]=bool(cfg.pop(key,None))
     return cfg
+_dashboard_file_cache={}
+def dashboard_file_bytes(root):
+    # Count saved files in this account, not historical download records.
+    # Cleared records and deduplicated paths do not distort disk usage.
+    import stat
+    try:
+        if root.resolve()!=root or not stat.S_ISDIR(root.lstat().st_mode):return None
+        seen=set();total=0
+        for kind in ("files","photos","videos","audios","texts"):
+            folder=root/kind
+            if not folder.exists():continue
+            if folder.is_symlink() or not folder.is_dir():continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name.startswith(".tg-") and entry.name.endswith(".part"):continue
+                    try:
+                        info=entry.stat(follow_symlinks=False)
+                        ident=(info.st_dev,info.st_ino)
+                        if stat.S_ISREG(info.st_mode) and ident not in seen:
+                            total+=info.st_size;seen.add(ident)
+                    except OSError:continue
+        return total
+    except OSError:return None
+
 @app.get("/api/dashboard")
 async def dashboard(csrf=Depends(auth)):
     stats={k:db.rows(q)[0]["n"] for k,q in {
@@ -167,9 +191,15 @@ async def dashboard(csrf=Depends(auth)):
         "rules":"SELECT count(*) n FROM rules WHERE enabled=1","schedules":"SELECT count(*) n FROM schedules WHERE enabled=1",
         "bytes":"SELECT COALESCE(sum(bytes),0) n FROM jobs WHERE status='complete'"}.items()}
     import shutil
-    disk=shutil.disk_usage(db.DOWNLOADS)
+    root=db.DOWNLOADS;now=time.monotonic();cached=_dashboard_file_cache.get(str(root))
+    if cached is None or now-cached[0]>=30:
+        value=await asyncio.to_thread(dashboard_file_bytes,root)
+        _dashboard_file_cache.clear();_dashboard_file_cache[str(root)]=(now,value)
+    stats["files_bytes"]=_dashboard_file_cache[str(root)][1]
+    try:disk=shutil.disk_usage(root)
+    except OSError:disk=shutil.disk_usage(registry.base_paths()[1])
     return {"stats":stats,"engine":engine.state(),"config":public_config(),"disk":{"free":disk.free,"total":disk.total},
-            "events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 12")}
+            "events":db.rows("SELECT * FROM events WHERE kind<>'archive' OR level IN ('warning','error') OR detail LIKE '历史同步%' ORDER BY id DESC LIMIT 10")}
 class Settings(BaseModel):
     api_id:int|None=None
     api_hash:str|None=Field(default=None,max_length=64)
@@ -177,7 +207,7 @@ class Settings(BaseModel):
     allowed_ids:list[int]|None=None
     proxy:str|None=Field(default=None,max_length=512)
     user_enabled:bool|None=None;bot_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
-    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096)
+    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096);automation_log_retention_days:int|None=Field(default=None,ge=0,le=3650)
 @app.get("/api/settings")
 async def get_settings(csrf=Depends(auth)):return public_config()
 @app.post("/api/settings")
@@ -282,11 +312,17 @@ def source_snapshot():
 @app.get("/api/sources")
 async def sources(csrf=Depends(auth)):return source_snapshot()
 @app.get("/api/archive/source-state")
-async def archive_source_state(check:bool=False,csrf=Depends(auth)):
+async def archive_source_state(check:bool=False,csrf=Depends(auth),q:str="",status:str="",limit:int|None=None,offset:int=0):
     meta=await archive_info(check,csrf)
-    return {"sources":source_snapshot(),"meta":meta}
+    rows=source_snapshot()
+    if limit is None:return {"sources":rows,"meta":meta}
+    try:return {**archive_lists.source_page(rows,q,status,limit,offset),"meta":meta}
+    except ValueError as e:raise UserError(str(e))
 @app.get("/api/archive/source-events")
-async def source_events(request:Request,csrf=Depends(auth)):
+async def source_events(request:Request,csrf=Depends(auth),q:str="",status:str="",limit:int|None=None,offset:int=0):
+    if limit is not None:
+        try:archive_lists.source_page([],q,status,limit,offset)
+        except ValueError as e:raise UserError(str(e))
     token=request.cookies.get("tghub_session","")
     async def stream():
         previous="";heartbeat=0;session_check=0
@@ -297,7 +333,9 @@ async def source_events(request:Request,csrf=Depends(auth)):
             if now>=session_check:
                 if not shared_db.session(token):break
                 session_check=now+15
-            message=json.dumps({"sources":source_snapshot(),"meta":archive_metadata()},ensure_ascii=False,separators=(",",":"))
+            rows=source_snapshot()
+            payload={"sources":rows} if limit is None else archive_lists.source_page(rows,q,status,limit,offset)
+            message=json.dumps({**payload,"meta":archive_metadata()},ensure_ascii=False,separators=(",",":"))
             if message!=previous:
                 previous=message;heartbeat=now+10
                 yield "event: sources\ndata: "+message+"\n\n"
@@ -470,14 +508,21 @@ async def backfill(body:Backfill,csrf=Depends(auth)):
     history_active[task["id"]]=asyncio.create_task(launch_history(task))
     return {"id":task["id"],"reused":False}
 @app.get("/api/backfill")
-async def backfill_status(csrf=Depends(auth)):
+async def backfill_status(csrf=Depends(auth),include_task:str=""):
     rows=archive_store.tasks()
+    if include_task and not any(r["id"]==include_task for r in rows):
+        task=archive_store.task(include_task)
+        if task:rows.append(task)
     pending={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_dirty WHERE scope='history' GROUP BY batch")}
     stored={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_records WHERE scope='history' AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) GROUP BY batch")}
     for row in rows:
         row["files_pending"]=pending.get(row["id"],0)
         row["stored_count"]=stored.get(row["id"],0)
     return rows
+@app.get("/api/backfill/list")
+async def backfill_list(chat:str="",start:str="",end:str="",status:str="",limit:int=30,offset:int=0,csrf=Depends(auth)):
+    try:return archive_lists.history_page(chat,start,end,status,limit,offset)
+    except ValueError as e:raise UserError(str(e))
 @app.post("/api/backfill/{jid}/retry")
 async def history_retry(jid:str,csrf=Depends(auth)):
     if history_active:raise UserError("已有历史同步任务运行")
@@ -523,12 +568,21 @@ async def jobs(status:str="",page:int|None=None,page_size:int|None=None,csrf=Dep
 @app.get("/api/download/info")
 async def download_info(csrf=Depends(auth)):
     return download_queue.info(engine.busy)
+@app.get("/api/jobs/clear-preview")
+async def preview_clear_jobs(scope:str="terminal",csrf=Depends(auth)):
+    # Freeze the list displayed in the confirmation dialog, so a download
+    # completing while the modal is open cannot silently join file deletion.
+    conditions={"terminal":"status IN ('complete','failed','cancelled')","completed":"status='complete'"}
+    if scope not in conditions:raise UserError("未知清除范围")
+    rows=db.rows("SELECT id FROM jobs WHERE "+conditions[scope]+" AND id<>? ORDER BY created,id LIMIT 500",(engine.busy or "",))
+    return {"ids":[r["id"] for r in rows],"count":len(rows)}
 class ClearJobs(BaseModel):
     scope:str="selected"
     ids:list[str]=Field(default_factory=list,max_length=500)
+    delete_files:bool=False
 @app.post("/api/jobs/clear")
 async def clear_download_jobs(body:ClearJobs,csrf=Depends(auth)):
-    try:return download_queue.clear_jobs(body.scope,body.ids,engine.busy)
+    try:return download_queue.clear_jobs(body.scope,body.ids,engine.busy,body.delete_files)
     except ValueError as e:raise UserError(str(e))
 class JobAction(BaseModel):action:str
 @app.post("/api/jobs/{jid}")
@@ -621,6 +675,34 @@ async def schedule_delete(sid:str,csrf=Depends(auth)):
 @app.get("/api/events")
 async def events(csrf=Depends(auth)):
     return {"events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 200"),"dispatch":db.rows("SELECT * FROM dispatch ORDER BY created DESC LIMIT 100")}
+@app.get("/api/logs")
+async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",csrf=Depends(auth)):
+    try:return log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
+    except ValueError as e:raise UserError(str(e))
+class LogPrune(BaseModel):
+    tab:str="all"
+    days:int=Field(default=30,ge=0,le=3650)
+@app.post("/api/logs/prune")
+async def log_prune(body:LogPrune,csrf=Depends(auth)):
+    try:return await asyncio.to_thread(log_maintenance.prune_logs,body.tab,body.days)
+    except ValueError as e:raise UserError(str(e))
+@app.get("/api/maintenance")
+async def maintenance_info(csrf=Depends(auth)):
+    return await asyncio.to_thread(log_maintenance.maintenance_summary)
+class MaintenanceAction(BaseModel):
+    action:str
+    days:int|None=Field(default=None,ge=1,le=3650)
+@app.post("/api/maintenance")
+async def run_maintenance(body:MaintenanceAction,csrf=Depends(auth)):
+    try:
+        if body.action=="prune":
+            days=body.days or db.settings()["automation_log_retention_days"]
+            if not days:raise UserError("当前设为永久保留，请先设置日志保留天数")
+            return await asyncio.to_thread(log_maintenance.prune_logs,"all",days)
+        if body.action=="temp":
+            return await asyncio.to_thread(log_maintenance.cleanup_orphans,busy=engine.busy)
+        raise UserError("未知存储维护操作")
+    except ValueError as e:raise UserError(str(e))
 @app.get("/api/config/export")
 async def config_export(csrf=Depends(auth)):
     config=public_config()

@@ -23,7 +23,7 @@ function archiveRangeOptions(v){return ARCHIVE_RANGES.map(([k,t])=>'<option valu
 async function archiveCheckFiles(){
  const r=await api("/archive/check-files");
  if(!r.total){toast(r.pending?"未发现缺失文件，还有 "+r.pending+" 个文件等待同步":"未发现缺失的归档文件");return}
- const modal=archiveModal("归档文件检查",'<p>发现 '+r.total+' 个归档文件缺失。数据库中的记录暂时保留，等待你决定。</p><label>缺失文件<select name="item">'+r.missing.map((x,i)=>'<option value="'+i+'">'+esc(x.path)+' · '+x.count+' 条</option>').join("")+'</select></label><label>处理方式<select name="action"><option value="regenerate">根据数据库重新生成 TXT</option><option value="delete">同步删除该文件对应的数据库记录</option></select></label><p class="hint">仅处理选中的文件。待写入文件和运行中的历史任务不属于缺失项；删除只影响本地归档，不影响 Telegram。</p>',"执行",async d=>{const x=r.missing[Number(d.item)];if(!x)throw Error("请选择文件");if(d.action==="delete"&&!confirm("确认永久删除该文件对应的 "+x.count+" 条本地记录？"))throw Error("已取消删除");const out=await api("/archive/reconcile-file",{scope:x.scope,batch:x.batch,chat:x.chat,day:x.day,count:x.count,action:d.action});toast(d.action==="delete"?"已清理 "+out.deleted_records+" 条本地记录":out.files_pending?"已提交重新生成请求":"文件已重新生成")});
+ const modal=archiveModal("归档文件检查",'<p>发现 '+r.total+' 个归档文件缺失。数据库中的记录暂时保留，等待你决定。</p><label>缺失文件<select name="item">'+r.missing.map((x,i)=>'<option value="'+i+'">'+esc(x.path)+' · '+x.count+' 条</option>').join("")+'</select></label><label>处理方式<select name="action"><option value="regenerate">根据数据库重新生成 TXT</option><option value="delete">同步删除该文件对应的数据库记录</option></select></label><p class="hint">仅处理选中的文件。待写入文件和运行中的历史任务不属于缺失项；删除只影响本地归档，不影响 Telegram。</p>'+checkbox("同步删除时确认永久删除所选文件对应的本地记录","confirm_delete",false),"执行",async d=>{const x=r.missing[Number(d.item)];if(!x)throw Error("请选择文件");if(d.action==="delete"&&!d.confirm_delete)throw Error("同步删除前请勾选确认。");const out=await api("/archive/reconcile-file",{scope:x.scope,batch:x.batch,chat:x.chat,day:x.day,count:x.count,action:d.action});toast(d.action==="delete"?"已清理 "+out.deleted_records+" 条本地记录":out.files_pending?"已提交重新生成请求":"文件已重新生成")});
 }
 function archiveClearLive(x,onDone){
  archiveModal("清理实时归档",'<p>清理「'+esc(x.title)+'」的本地实时记录及对应 TXT，不影响历史同步、来源设置或 Telegram 原始消息。</p>'+field("开始日期（留空不限）","start","","date")+field("结束日期（留空不限）","end","","date")+'<p class="hint">两个日期均留空表示删除该来源的全部实时归档。开启的来源仍会继续接收新消息。</p>',"确认清理",async d=>{if(d.start&&d.end&&d.start>d.end)throw Error("开始日期不能晚于结束日期");const r=await api("/archive/clear-live",{chat:x.chat,start:d.start||null,end:d.end||null});toast("已清理 "+r.deleted_records+" 条实时记录"+(r.files_pending?"，文件同步处理中":""));await onDone()},true)
@@ -52,12 +52,47 @@ async function archive(n){
  else if(archiveTab==="history")await archiveHistory(n,body);
  else await archiveRecords(n,body);
 }
+// Source and task pages have independent filters and pager state. Chat records
+// continue to use the existing archive-records state and endpoints.
+function archiveListSize(key){return Math.max(1,Math.min(200,Math.trunc(Number(stateGet(key,30)))||30))}
+function archiveListOffset(value,size){const n=Number(value);return Number.isFinite(n)&&n>=0?Math.floor(n/size)*size:0}
+function archiveListPagerState(prefix,total,size,offset){
+ const count=Math.max(1,Math.ceil(total/size)),current=Math.floor(offset/size)+1;
+ $("#"+prefix+"-page").textContent="第 "+current+" / "+count+" 页";
+ $("#"+prefix+"-prev").disabled=current<=1;$("#"+prefix+"-next").disabled=current>=count;
+ const jump=$("#"+prefix+"-jump");jump.max=count;if(document.activeElement!==jump)jump.value=current;
+}
+function archiveBindListPager(prefix,go,sizeChanged,current){
+ const el=x=>$("#"+prefix+"-"+x);
+ el("prev").onclick=()=>go(current()-1);el("next").onclick=()=>go(current()+1);
+ el("jump-form").onsubmit=e=>{e.preventDefault();go(Number(el("jump").value))};
+ function size(){const input=el("size");if(!input.checkValidity()){input.reportValidity();return}sizeChanged(Number(input.value))}
+ el("size").onchange=size;el("size-form").onsubmit=e=>{e.preventDefault();size()};
+ bindListScroll(prefix);
+}
+const ARCHIVE_SOURCE_STATES=[["","全部状态"],["enabled","已开启"],["paused","已暂停"],["collecting","实时采集中"],["waiting","等待新消息"],["disconnected","账号未连接"],["error","采集异常"]];
+const ARCHIVE_HISTORY_STATES=[["","全部状态"],["running","同步中"],["complete","同步完成"],["failed","同步失败"],["interrupted","已中断"]];
+function archiveStateOptions(states,value){return states.map(([k,label])=>'<option value="'+esc(k)+'" '+(k===value?"selected":"")+'>'+esc(label)+'</option>').join("")}
+function archiveListFilterStatus(states,value){return states.some(([k])=>k===value)?value:""}
+function archiveSourceToolbar(filters,size){
+ const selectionIcon=typeof batchIcon==="function"?batchIcon():'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/></svg>';
+ return '<div class="toolbar archive-list-filter"><input id="source-q" maxlength="200" aria-label="搜索来源名称" placeholder="搜索来源名称或 ID" value="'+esc(filters.q)+'"><select id="source-status" aria-label="筛选来源状态">'+archiveStateOptions(ARCHIVE_SOURCE_STATES,filters.status)+'</select><button id="source-search" type="button">搜索</button><button id="source-reset" type="button">重置</button><span class="spacer"></span><button class="icon-action source-batch-toggle" id="source-batch-toggle" type="button" title="批量选择" aria-label="进入批量选择" aria-pressed="false">'+selectionIcon+'</button></div><div class="source-batch-bar hidden" id="source-batch-bar"><label class="batch-select-all"><input id="source-select-all" class="square-check" type="checkbox">全选本页</label><span id="source-selected-count" class="hint">已选 0 项</span><button id="source-clear-selection" type="button" disabled>清除选择</button><button id="source-batch-exit" type="button">退出</button><div id="source-batch-actions" class="toolbar source-batch-actions hidden"><select id="source-batch-action" aria-label="批量操作"><option value="enable">开启归档</option><option value="pause">暂停归档</option><option value="retention">修改保留天数</option><option value="clear">清理实时归档</option><option value="remove">移除来源</option></select><button id="source-batch-run" type="button" disabled>批量执行</button></div></div><div id="source-batch-result" class="hint" role="status"></div><div id="source-result" class="hint archive-list-summary" aria-live="polite"></div><div id="archive-source-list"></div><div class="hint" id="source-pending"></div>'+listPager("source",size);
+}
+function archiveHistoryToolbar(filters,size){
+ return '<div class="toolbar archive-list-filter archive-history-filter"><label>来源<select id="history-filter-chat" aria-label="筛选来源"><option value="">全部来源</option></select></label><label>状态<select id="history-filter-status" aria-label="筛选任务状态">'+archiveStateOptions(ARCHIVE_HISTORY_STATES,filters.status)+'</select></label><label>同步日期从<input id="history-filter-start" type="date" value="'+esc(filters.start)+'"></label><label>至<input id="history-filter-end" type="date" value="'+esc(filters.end)+'"></label><button id="history-filter-search" type="button">搜索</button><button id="history-filter-reset" type="button">重置</button></div><p class="hint">日期按任务同步区间筛选，包含与所选日期重叠的任务；留空不限。</p><div id="history-result" class="hint archive-list-summary" aria-live="polite"></div><div id="history-list"></div>'+listPager("history",size);
+}
 async function archiveSources(n,body){
- const {sources,meta:info}=await api("/archive/source-state?check=true");if(!archiveHere(n,"sources"))return;
+ let size=archiveListSize("archive-source-page-size");
+ const remembered=stateGet("archive-source-list",{})||{};
+ let filters={q:String(remembered.q||"").slice(0,200),status:archiveListFilterStatus(ARCHIVE_SOURCE_STATES,remembered.status),offset:archiveListOffset(remembered.offset,size)};
+ const query=()=>new URLSearchParams({...filters,limit:size});
+ const initial=await api("/archive/source-state?"+query()+"&check=true");if(!archiveHere(n,"sources"))return;
+ const sources=initial.sources,info=initial.meta;
+ filters.offset=initial.offset;
  const draft=stateGet("archive-source-draft",{ref:"",title:"",keyword:"",dialog:""});
- body.innerHTML=card("添加采集来源",'<p class="hint">选择会话或粘贴一条 Telegram 消息链接，自动解析 ID。添加后默认暂停，由下方列表单独开启实时归档。</p><form id="source-add-form"><div class="source-picker"><label>选择会话<select id="source-dialogs"><option value="">点击刷新读取会话</option></select></label><button id="source-refresh" type="button">刷新</button></div><div id="source-dialog-hint" class="hint"></div><div class="source-fields"><div><label class="field">会话 ID / 用户名 / 消息链接<input name="ref" required placeholder="https://t.me/频道名/123 或 -100…" value="'+esc(draft.ref||"")+'"></label><div class="row"><button id="source-resolve" type="button" class="text-button">解析会话</button><span id="source-resolve-state" class="hint"></span></div></div>'+field("显示名称（可选）","title",draft.title||"")+field("包含关键词（可选）","keyword",draft.keyword||"")+'</div><div class="row"><button class="primary">添加来源</button><span class="hint">新来源默认保留 '+esc(archiveDays(info.default_retention))+'，可在编辑时修改。</span></div></form>')+card("已添加来源",'<p class="hint">打开某个来源的归档开关后，自动保存开启期间的新消息。暂停不会补采暂停期间的消息，已存实时记录仍按保留期清理。</p><div class="source-batch-bar"><label class="batch-select-all"><input id="source-select-all" type="checkbox">全选</label><span id="source-selected-count" class="hint">已选 0 项</span><select id="source-batch-action" aria-label="批量操作"><option value="enable">开启归档</option><option value="pause">暂停归档</option><option value="retention">修改保留天数</option><option value="clear">清理实时归档</option><option value="remove">移除来源</option></select><button id="source-batch-run" type="button" disabled>批量执行</button></div><div id="source-batch-result" class="hint" role="status"></div><div id="archive-source-list"></div><div class="hint" id="source-pending"></div>');
+ body.innerHTML=card("添加采集来源",'<p class="hint">选择会话或粘贴一条 Telegram 消息链接，自动解析 ID。添加后默认暂停，由下方列表单独开启实时归档。</p><form id="source-add-form"><div class="source-picker"><label>选择会话<select id="source-dialogs"><option value="">点击刷新读取会话</option></select></label><button id="source-refresh" type="button">刷新</button></div><div id="source-dialog-hint" class="hint"></div><div class="source-fields"><div><label class="field">会话 ID / 用户名 / 消息链接<input name="ref" required placeholder="https://t.me/频道名/123 或 -100…" value="'+esc(draft.ref||"")+'"></label><div class="row"><button id="source-resolve" type="button" class="text-button">解析会话</button><span id="source-resolve-state" class="hint"></span></div></div>'+field("显示名称（可选）","title",draft.title||"")+field("包含关键词（可选）","keyword",draft.keyword||"")+'</div><div class="row"><button class="primary">添加来源</button><span class="hint">新来源默认保留 '+esc(archiveDays(info.default_retention))+'，可在编辑时修改。</span></div></form>')+card("已添加来源",'<p class="hint">打开某个来源的归档开关后，自动保存开启期间的新消息。暂停不会补采暂停期间的消息，已存实时记录仍按保留期清理。</p>'+archiveSourceToolbar(filters,size))+listScrollTools("source");
  const form=$("#source-add-form"),select=$("#source-dialogs");
- let dialogs=archiveDialogsCache||[],dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false;const selected=new Set();let batchBusy=false;
+ let dialogs=archiveDialogsCache||[],dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false,total=initial.total;const selected=new Set();let batchBusy=false,batchMode=false;
  function saveDraft(){stateSet("archive-source-draft",{...formData(form),dialog:dialogSelected})}
  form.addEventListener("input",saveDraft);
  async function loadDialogs(){
@@ -77,26 +112,69 @@ async function archiveSources(n,body){
  $("#source-refresh").onclick=loadDialogs;
  $("#source-resolve").onclick=()=>resolve().catch(e=>toast(e.message));
  form.elements.ref.addEventListener("input",()=>{dialogSelected="";select.value="";resolveSeq++;clearTimeout(resolveTimer);if(/^https:\/\/(?:t\.me|telegram\.me)\//i.test(form.elements.ref.value.trim()))resolveTimer=setTimeout(()=>resolve().catch(()=>{}),350);saveDraft()});
- function applySnapshot(data,meta){
-  if(!archiveHere(n,"sources"))return;
+ function saveList(){stateSet("archive-source-list",filters)}
+ function applySnapshot(state,force=false){
+  if(!archiveHere(n,"sources"))return false;
+  const {sources:data,meta,total:count,offset}=state;
+  const shifted=filters.offset!==offset;filters.offset=offset;total=count;saveList();
+  if(shifted)selected.clear();
   const structural=x=>JSON.stringify(x.map(({live_count,live_files,missing_live_files,last_capture,last_id,last_checked_at,last_ingested_at,last_ingest_method,last_ingest_lag_ms,last_ingest_processing_ms,...rest})=>rest));
-  const changed=structural(rows)!==structural(data);rows=data;
+  const changed=force||shifted||structural(rows)!==structural(data);rows=data;
   if(changed)drawRows();else for(const row of rows){const cell=[...document.querySelectorAll("[data-source-stats]")].find(e=>e.dataset.sourceStats===row.chat);if(cell){const html=archiveSourceStats(row);if(cell.innerHTML!==html)cell.innerHTML=html}}
+  $("#source-result").textContent="共 "+total+" 个来源 · 当前页 "+rows.length+" 个";
   $("#source-pending").textContent=meta.pending_files?"待写入或待清理日志文件："+meta.pending_files:"";
+  archiveListPagerState("source",total,size,filters.offset);syncSelection();
+  return shifted
  }
- async function refreshRows(){
-  if(polling||!archiveHere(n,"sources"))return;polling=true;
-  try{const {sources:data,meta}=await api("/archive/source-state");applySnapshot(data,meta)}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{polling=false}
+ let sequence=0,revision=0,lastSeen=0;
+ function openStream(){
+  if(!archiveHere(n,"sources"))return;
+  closeArchiveStream();const rev=revision,stream=new EventSource(apiPath("/archive/source-events")+"?"+query());
+  archiveSourceStream=stream;lastSeen=Date.now();
+  stream.onopen=()=>{if(archiveSourceStream===stream)lastSeen=Date.now()};
+  stream.addEventListener("sources",ev=>{if(!archiveHere(n,"sources")||rev!==revision||archiveSourceStream!==stream)return;lastSeen=Date.now();try{if(applySnapshot(JSON.parse(ev.data)))openStream()}catch(err){console.warn("Invalid archive update",err)}});
+  stream.addEventListener("heartbeat",()=>{if(archiveSourceStream===stream)lastSeen=Date.now()});
+ }
+ async function refreshRows(force=false){
+  if(!archiveHere(n,"sources")||(!force&&polling))return;
+  const request=++sequence,rev=revision;polling=true;
+  try{
+   const state=await api("/archive/source-state?"+query());
+   if(!archiveHere(n,"sources")||request!==sequence||rev!==revision)return;
+   const shifted=applySnapshot(state,force);
+   if(shifted||!archiveSourceStream)openStream()
+  }catch(e){if(archiveHere(n,"sources")&&request===sequence&&rev===revision){$("#source-result").textContent="读取来源失败："+e.message;toast(e.message)}}
+  finally{if(request===sequence)polling=false}
  }
  function syncSelection(){
   const ids=new Set(rows.map(x=>x.chat));for(const id of selected)if(!ids.has(id))selected.delete(id);
   const all=$("#source-select-all");all.checked=rows.length>0&&selected.size===rows.length;all.indeterminate=selected.size>0&&selected.size<rows.length;all.disabled=batchBusy||!rows.length;
   $("#source-selected-count").textContent="已选 "+selected.size+" 项";
-  $("#source-batch-run").disabled=batchBusy||!selected.size;
-  $("#source-batch-action").disabled=batchBusy;
+  $("#source-batch-bar").classList.toggle("hidden",!batchMode);
+  $("#source-batch-actions").classList.toggle("hidden",!batchMode||!selected.size);
+  const toggle=$("#source-batch-toggle");toggle.setAttribute("aria-pressed",String(batchMode));toggle.setAttribute("aria-label",batchMode?"退出批量选择":"进入批量选择");toggle.title=batchMode?"退出批量选择":"批量选择";toggle.disabled=batchBusy;toggle.classList.toggle("active",batchMode);
+  $("#source-clear-selection").disabled=batchBusy||!selected.size;
+  $("#source-batch-exit").disabled=batchBusy;
+  $("#source-batch-run").disabled=batchBusy||!selected.size;$("#source-batch-action").disabled=batchBusy;
   document.querySelectorAll("[data-source-select]").forEach(x=>{x.checked=selected.has(x.dataset.sourceSelect);x.disabled=batchBusy});
  }
- $("#source-select-all").onchange=e=>{selected.clear();if(e.target.checked)rows.forEach(x=>selected.add(x.chat));syncSelection()};
+ function setBatch(value){if(batchBusy)return;batchMode=value;selected.clear();drawRows()}
+ $("#source-batch-toggle").onclick=()=>setBatch(!batchMode);
+ $("#source-batch-exit").onclick=()=>setBatch(false);
+ $("#source-clear-selection").onclick=()=>{if(!batchBusy){selected.clear();syncSelection()}};
+ $("#source-select-all").onchange=e=>{if(!batchMode||batchBusy)return;selected.clear();if(e.target.checked)rows.forEach(x=>selected.add(x.chat));syncSelection()};
+ async function newQuery(scroll=false){
+  if(!archiveHere(n,"sources"))return;
+  revision++;sequence++;polling=false;closeArchiveStream();selected.clear();rows=[];saveList();drawRows();
+  $("#source-result").textContent="查询中…";await refreshRows(true);
+  if(scroll&&archiveHere(n,"sources"))$("#source-result").scrollIntoView({block:"start",behavior:listScrollBehavior()})
+ }
+ function doSearch(){if(batchBusy)return;filters.q=$("#source-q").value.trim().slice(0,200);filters.status=$("#source-status").value;filters.offset=0;newQuery().catch(e=>toast(e.message))}
+ $("#source-search").onclick=doSearch;$("#source-status").onchange=doSearch;
+ $("#source-q").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();doSearch()}};
+ $("#source-reset").onclick=()=>{$("#source-q").value="";$("#source-status").value="";doSearch()};
+ function jump(value){if(batchBusy)return;const p=Math.max(1,Math.min(Math.max(1,Math.ceil(total/size)),Math.trunc(Number(value))||1));filters.offset=(p-1)*size;newQuery(true).catch(e=>toast(e.message))}
+ archiveBindListPager("source",jump,value=>{if(batchBusy||value===size)return;size=value;stateSet("archive-source-page-size",size);filters.offset=0;newQuery(true).catch(e=>toast(e.message))},()=>Math.floor(filters.offset/size)+1);
  async function executeBatch(chats,action,extra={}){
   if(batchBusy)return;batchBusy=true;syncSelection();$("#source-batch-result").textContent="正在处理 "+chats.length+" 项，请稍候…";
   try{
@@ -107,7 +185,7 @@ async function archiveSources(n,body){
    result.results.filter(x=>x.ok).forEach(x=>selected.delete(x.chat));
    $("#source-batch-result").textContent="完成 "+result.success+" 项"+(result.failed?"，失败 "+result.failed+" 项："+failures.map(x=>(rows.find(r=>r.chat===x.chat)?.title||x.chat)+"："+x.error).join("；"):"");
    toast("批量操作完成："+result.success+" 成功"+(result.failed?"，"+result.failed+" 失败":""));
-   await refreshRows();
+   await refreshRows(true);
   }finally{batchBusy=false;if(archiveHere(n,"sources"))syncSelection()}
  }
  $("#source-batch-run").onclick=()=>{
@@ -120,46 +198,89 @@ async function archiveSources(n,body){
  };
  function drawRows(){
   if(!archiveHere(n,"sources"))return;
-  $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap source-table"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap source-name-cell"><div class="source-name"><input type="checkbox" data-source-select="'+esc(x.chat)+'" aria-label="选择 '+esc(x.title)+'"><div><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></div></div></td><td class="wrap" data-label="关键词">'+esc(x.keyword||"全部")+'</td><td data-label="保留天数">'+esc(archiveDays(x.retention_days))+'</td><td data-label="实时归档"><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-label="已归档 / 最近采集" data-source-stats="'+esc(x.chat)+'">'+archiveSourceStats(x)+'</td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty("尚未添加来源");
+  $("#archive-source-list").innerHTML=rows.length?'<div class="table-wrap source-table"><table><thead><tr><th>来源</th><th>关键词</th><th>保留天数</th><th>实时归档</th><th>已归档 / 最近采集</th><th>操作</th></tr></thead><tbody>'+rows.map(x=>'<tr><td class="wrap source-name-cell"><div class="source-name">'+(batchMode?'<input class="square-check" type="checkbox" data-source-select="'+esc(x.chat)+'" aria-label="选择 '+esc(x.title)+'">':"")+'<div><strong>'+esc(x.title)+'</strong><br><span class="muted">'+esc(x.chat)+'</span></div></div></td><td class="wrap" data-label="关键词">'+esc(x.keyword||"全部")+'</td><td data-label="保留天数">'+esc(archiveDays(x.retention_days))+'</td><td data-label="实时归档"><label class="check source-toggle"><input type="checkbox" data-source-toggle="'+esc(x.chat)+'" '+(x.enabled?"checked":"")+' aria-label="实时归档 '+esc(x.title)+'">'+archiveBadge(x.status)+'</label>'+(x.last_error?'<div class="hint error">'+esc(x.last_error)+'</div>':"")+'</td><td data-label="已归档 / 最近采集" data-source-stats="'+esc(x.chat)+'">'+archiveSourceStats(x)+'</td><td><div class="row"><button data-source-view="'+esc(x.chat)+'">查看记录</button><button data-source-clear="'+esc(x.chat)+'">清理归档</button><button data-source-edit="'+esc(x.chat)+'">编辑</button><button data-source-remove="'+esc(x.chat)+'" class="danger">移除</button></div></td></tr>').join("")+'</tbody></table></div>':empty(filters.q||filters.status?"暂无匹配来源":"尚未添加来源");
   document.querySelectorAll("[data-source-select]").forEach(el=>el.onchange=()=>{if(el.checked)selected.add(el.dataset.sourceSelect);else selected.delete(el.dataset.sourceSelect);syncSelection()});syncSelection();
-  document.querySelectorAll("[data-source-toggle]").forEach(el=>el.onchange=async()=>{const desired=el.checked;el.disabled=true;try{await api("/sources/"+encodeURIComponent(el.dataset.sourceToggle)+"/toggle",{enabled:desired});toast(desired?"实时归档已开启":"实时归档已暂停");await refreshRows()}catch(err){el.checked=!desired;toast(err.message)}finally{el.disabled=false}});
+  document.querySelectorAll("[data-source-toggle]").forEach(el=>el.onchange=async()=>{const desired=el.checked;el.disabled=true;try{await api("/sources/"+encodeURIComponent(el.dataset.sourceToggle)+"/toggle",{enabled:desired});toast(desired?"实时归档已开启":"实时归档已暂停");await refreshRows(true)}catch(err){el.checked=!desired;toast(err.message)}finally{el.disabled=false}});
   bindButtons("[data-source-view]",d=>{navigate("archive","records",true,{chat:d.sourceView,sender:"",q:"",scope:"live",range:"all",task:"",sort:"desc",offset:0})});
-  bindButtons("[data-source-clear]",d=>{const x=rows.find(r=>r.chat===d.sourceClear);if(x)archiveClearLive(x,refreshRows)});
-  bindButtons("[data-source-edit]",d=>{const x=rows.find(r=>r.chat===d.sourceEdit);if(!x)return;const modal=archiveModal("编辑来源",field("显示名称","title",x.title)+field("包含关键词（可选）","keyword",x.keyword)+field("实时归档保留天数（0=永久）","retention_days",x.retention_days,"number")+'<p class="hint">缩短保留天数会清除已超期的实时归档，不影响历史同步任务。</p>',"保存",async d=>{d.retention_days=Number(d.retention_days);await api("/sources/"+encodeURIComponent(x.chat)+"/edit",d);toast("来源设置已保存");await refreshRows()});const el=modal.querySelector('input[name=retention_days]');el.min="0";el.max="3650";el.required=true});
-  bindButtons("[data-source-remove]",d=>{const x=rows.find(r=>r.chat===d.sourceRemove);if(!x)return;archiveModal("移除来源",'<p>移除「'+esc(x.title)+'」会立即停止实时归档，默认保留已经存储的内容。</p>'+checkbox("同时删除该会话的本地实时与历史记录","erase",false)+'<p class="hint">仅操作本地数据，不删除 Telegram 原始消息。</p>',"确认移除",async v=>{await api("/sources/"+encodeURIComponent(x.chat)+"/remove",{erase:v.erase});toast(v.erase?"来源及本地记录已移除，文件清理处理中":"来源已移除，已有记录保留");await refreshRows()},true)});
+  bindButtons("[data-source-clear]",d=>{const x=rows.find(r=>r.chat===d.sourceClear);if(x)archiveClearLive(x,()=>refreshRows(true))});
+  bindButtons("[data-source-edit]",d=>{const x=rows.find(r=>r.chat===d.sourceEdit);if(!x)return;const modal=archiveModal("编辑来源",field("显示名称","title",x.title)+field("包含关键词（可选）","keyword",x.keyword)+field("实时归档保留天数（0=永久）","retention_days",x.retention_days,"number")+'<p class="hint">缩短保留天数会清除已超期的实时归档，不影响历史同步任务。</p>',"保存",async d=>{d.retention_days=Number(d.retention_days);await api("/sources/"+encodeURIComponent(x.chat)+"/edit",d);toast("来源设置已保存");await refreshRows(true)});const el=modal.querySelector('input[name=retention_days]');el.min="0";el.max="3650";el.required=true});
+  bindButtons("[data-source-remove]",d=>{const x=rows.find(r=>r.chat===d.sourceRemove);if(!x)return;archiveModal("移除来源",'<p>移除「'+esc(x.title)+'」会立即停止实时归档，默认保留已经存储的内容。</p>'+checkbox("同时删除该会话的本地实时与历史记录","erase",false)+'<p class="hint">仅操作本地数据，不删除 Telegram 原始消息。</p>',"确认移除",async v=>{await api("/sources/"+encodeURIComponent(x.chat)+"/remove",{erase:v.erase});toast(v.erase?"来源及本地记录已移除，文件清理处理中":"来源已移除，已有记录保留");await refreshRows(true)},true)});
  }
- bindForm("#source-add-form",async d=>{await api("/sources",d);resolveSeq++;clearTimeout(resolveTimer);for(const name of ["ref","title","keyword"])form.elements[name].value="";dialogSelected="";select.value="";$("#source-resolve-state").textContent="";saveDraft();toast("来源已添加，默认暂停实时归档");await refreshRows()});
- drawRows();applySnapshot(sources,info);
+ bindForm("#source-add-form",async d=>{await api("/sources",d);resolveSeq++;clearTimeout(resolveTimer);for(const name of ["ref","title","keyword"])form.elements[name].value="";dialogSelected="";select.value="";$("#source-resolve-state").textContent="";saveDraft();toast("来源已添加，默认暂停实时归档");await refreshRows(true)});
+ applySnapshot(initial,true);
  if(archiveHere(n,"sources")){
-  closeArchiveStream();let lastSeen=Date.now();
-  const stream=new EventSource(apiPath("/archive/source-events"));archiveSourceStream=stream;
-  stream.onopen=()=>{lastSeen=Date.now()};
-  stream.addEventListener("sources",ev=>{if(!archiveHere(n,"sources"))return;lastSeen=Date.now();try{const state=JSON.parse(ev.data);applySnapshot(state.sources,state.meta)}catch(err){console.warn("Invalid archive update",err)}});
-  stream.addEventListener("heartbeat",()=>{lastSeen=Date.now()});
-  timer=setInterval(()=>{if(stream.readyState!==EventSource.OPEN||Date.now()-lastSeen>22000)refreshRows()},5000);
+  openStream();
+  timer=setInterval(()=>{if(!archiveSourceStream||archiveSourceStream.readyState!==EventSource.OPEN||Date.now()-lastSeen>22000)refreshRows()},5000);
  }
-
 }
 async function archiveHistory(n,body){
  const [sources,cfg]=await Promise.all([api("/sources"),api("/settings")]);if(!archiveHere(n,"history"))return;
+ let size=archiveListSize("archive-history-page-size");
+ const remembered=stateGet("archive-history-list",{})||{};
+ let filters={chat:String(remembered.chat||""),start:String(remembered.start||""),end:String(remembered.end||""),status:archiveListFilterStatus(ARCHIVE_HISTORY_STATES,remembered.status),offset:archiveListOffset(remembered.offset,size)};
+ if(filters.start&&filters.end&&filters.start>filters.end){filters.start="";filters.end=""}
  const today=archiveToday(cfg.timezone);const draft=stateGet("archive-history-form",{chat:sources.length===1?sources[0].chat:"",start:archiveAgo(today,7),end:today,limit:5000});
- body.innerHTML=card("创建历史同步任务",'<p class="hint">手动读取某个来源的指定日期消息。每次任务独立保存在历史目录，不影响实时采集开关或保留期限。</p><form id="history-form"><div class="toolbar quick-range"><button type="button" data-h-range="1">今天</button><button type="button" data-h-range="yesterday">昨天</button><button type="button" data-h-range="3">近 3 天</button><button type="button" data-h-range="7">近 7 天</button><button type="button" data-h-range="30">近 30 天</button></div><div class="filters"><label>来源<select name="chat" required>'+archiveOptions(sources,draft.chat,"请选择来源")+'</select></label>'+field("开始日期","start",draft.start||archiveAgo(today,7),"date")+field("结束日期","end",draft.end||today,"date")+field("最多扫描条数","limit",draft.limit||5000,"number")+'</div><button class="primary" id="history-submit">开始同步</button></form>')+card("历史同步任务",'<div id="history-list"></div>');
+ body.innerHTML=card("创建历史同步任务",'<p class="hint">手动读取某个来源的指定日期消息。每次任务独立保存在历史目录，不影响实时采集开关或保留期限。</p><form id="history-form"><div class="toolbar quick-range"><button type="button" data-h-range="1">今天</button><button type="button" data-h-range="yesterday">昨天</button><button type="button" data-h-range="3">近 3 天</button><button type="button" data-h-range="7">近 7 天</button><button type="button" data-h-range="30">近 30 天</button></div><div class="filters"><label>来源<select name="chat" required>'+archiveOptions(sources,draft.chat,"请选择来源")+'</select></label>'+field("开始日期","start",draft.start||archiveAgo(today,7),"date")+field("结束日期","end",draft.end||today,"date")+field("最多扫描条数","limit",draft.limit||5000,"number")+'</div><button class="primary" id="history-submit">开始同步</button></form>')+card("历史同步任务",archiveHistoryToolbar(filters,size))+listScrollTools("history");
  const form=$("#history-form");form.elements.start.required=true;form.elements.end.required=true;form.elements.limit.min="1";form.elements.limit.max="10000";form.elements.limit.required=true;
- let rows=[],polling=false;
+ let rows=[],polling=false,busy=false,submitting=false,total=0;
  function saveDraft(){stateSet("archive-history-form",formData(form))}
  function showRange(){const today=archiveToday(cfg.timezone);document.querySelectorAll("[data-h-range]").forEach(btn=>{const r=archiveRange(today,btn.dataset.hRange);const selected=r.start===form.elements.start.value&&r.end===form.elements.end.value;btn.classList.toggle("active",selected);btn.setAttribute("aria-pressed",String(selected))})}
  form.addEventListener("input",()=>{saveDraft();showRange()});bindButtons("[data-h-range]",d=>{const range=archiveRange(archiveToday(cfg.timezone),d.hRange);form.elements.start.value=range.start;form.elements.end.value=range.end;saveDraft();showRange()});showRange();
- bindForm("#history-form",async d=>{d.limit=Number(d.limit);if(d.start>d.end)throw Error("开始日期不能晚于结束日期");saveDraft();$("#history-submit").disabled=true;try{const r=await api("/backfill",d);toast(r.reused?"已有相同历史任务，请使用重新同步。":"历史同步已开始");await refresh()}catch(e){$("#history-submit").disabled=false;throw e}});
+ bindForm("#history-form",async d=>{d.limit=Number(d.limit);if(d.start>d.end)throw Error("开始日期不能晚于结束日期");saveDraft();submitting=true;$("#history-submit").disabled=true;try{const r=await api("/backfill",d);toast(r.reused?"已有相同历史任务，请使用重新同步。":"历史同步已开始")}finally{submitting=false;if(archiveHere(n,"history"))await refresh(true)}});
  function draw(){
-  const busy=rows.some(x=>x.status==="running");$("#history-submit").disabled=busy||!sources.length;
+  $("#history-submit").disabled=busy||submitting||!sources.length;
+  $("#history-result").textContent="共 "+total+" 个任务 · 当前页 "+rows.length+" 个";
+  archiveListPagerState("history",total,size,filters.offset);
   const statuses={running:"同步中",complete:"同步完成",failed:"同步失败",interrupted:"已中断"};
-  $("#history-list").innerHTML=rows.length?'<div class="history-cards">'+rows.map(t=>{const name=statuses[t.status]||"未知状态";const no=t.status==="complete"&&Number(t.scanned||0)===0&&Number(t.count||0)===0?(t.latest_date?"所选日期无消息，最新消息："+dt(t.latest_date):"指定日期内没有可读取的消息"):"";return '<article class="history-card"><div class="row"><strong>'+esc(t.title)+'</strong>'+archiveBadge(name)+'<span class="spacer"></span><span class="hint">'+esc(dt(t.created))+'</span></div><p class="muted">'+esc(t.start)+" 至 "+esc(t.end)+' · 最多扫描 '+Number(t.scan_limit||0)+' 条</p><div class="sync-counts">扫描 '+Number(t.scanned||0)+' 条 · 保存 '+Number(t.count||0)+' 条 · 当前保留 '+Number(t.stored_count??t.count??0)+' 条 · 新增 '+Number(t.new||0)+' 条 · 已存在 '+Number(t.existing||0)+' 条</div>'+((t.skipped_keyword||t.skipped_restricted)?'<p class="hint">关键词过滤 '+Number(t.skipped_keyword||0)+' 条 · 内容受限 '+Number(t.skipped_restricted||0)+' 条</p>':"")+(no?'<p class="hint">'+esc(no)+'</p>':"")+(t.limit_reached?'<p class="hint">已达到扫描上限，可创建日期范围更小的任务。</p>':"")+(t.files_pending?'<p class="error">还有 '+Number(t.files_pending)+' 个日志文件等待写入。</p>':"")+(t.error?'<p class="hint">'+esc(t.error)+'</p>':"")+'<div class="row history-actions"><button data-history-view="'+esc(t.id)+'" '+(!(t.stored_count??t.count)?"disabled":"")+'>查看记录</button><button data-history-retry="'+esc(t.id)+'" '+(busy||t.id.startsWith("legacy-")?"disabled":"")+'>重新同步</button><button class="danger" data-history-delete="'+esc(t.id)+'" '+(t.status==="running"?"disabled":"")+'>删除任务</button></div></article>'}).join("")+'</div>':empty("暂无历史同步任务");
+  const cell=(label,value,cls="")=>'<td class="wrap '+cls+'" data-label="'+esc(label)+'">'+value+'</td>';
+  const heads=["来源","日期范围","状态","同步统计","创建时间","操作"];
+  $("#history-list").innerHTML=rows.length?'<div class="table-wrap history-table"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join("")+'</tr></thead><tbody>'+rows.map(t=>{
+   const name=statuses[t.status]||"未知状态";
+   const no=t.status==="complete"&&Number(t.scanned||0)===0&&Number(t.count||0)===0?(t.latest_date?"所选日期无消息，最新消息："+dt(t.latest_date):"指定日期内没有可读取的消息"):"";
+   const ops='<div class="row history-actions"><button data-history-view="'+esc(t.id)+'" '+(!(t.stored_count??t.count)?"disabled":"")+'>查看记录</button><button data-history-retry="'+esc(t.id)+'" '+(busy||submitting||t.id.startsWith("legacy-")?"disabled":"")+'>重新同步</button><button class="danger" data-history-delete="'+esc(t.id)+'" '+(t.status==="running"?"disabled":"")+'>删除任务</button></div>';
+   return '<tr>'+cell("来源",'<strong>'+esc(t.title)+'</strong><br><span class="muted">'+esc(t.chat)+'</span>')+
+    cell("日期范围",esc(t.start)+' 至 '+esc(t.end)+'<br><span class="hint">最多扫描 '+Number(t.scan_limit||0)+' 条</span>')+
+    cell("状态",archiveBadge(name)+(t.error?'<div class="hint">'+esc(t.error)+'</div>':"")+(t.files_pending?'<div class="error">还有 '+Number(t.files_pending)+' 个日志文件等待写入</div>':""))+
+    cell("同步统计",'扫描 '+Number(t.scanned||0)+' · 保存 '+Number(t.count||0)+' · 当前保留 '+Number(t.stored_count??t.count??0)+'<br><span class="hint">新增 '+Number(t.new||0)+' · 已存在 '+Number(t.existing||0)+'</span>'+((t.skipped_keyword||t.skipped_restricted)?'<div class="hint">关键词过滤 '+Number(t.skipped_keyword||0)+' · 内容受限 '+Number(t.skipped_restricted||0)+'</div>':"")+(no?'<div class="hint">'+esc(no)+'</div>':"")+(t.limit_reached?'<div class="hint">已达到扫描上限，可缩小日期范围。</div>':""),"history-stats")+
+    cell("创建时间",esc(dt(t.created)))+cell("操作",ops,"history-operations")+'</tr>'
+  }).join("")+'</tbody></table></div>':empty(filters.chat||filters.status||filters.start||filters.end?"暂无匹配历史任务":"暂无历史同步任务");
   bindButtons("[data-history-view]",d=>{const t=rows.find(x=>x.id===d.historyView);if(!t)return;navigate("archive","records",true,{chat:t.chat,sender:"",q:"",start:t.start,end:t.end,scope:"history",task:t.id,range:"custom",sort:"desc",offset:0})});
-  bindButtons("[data-history-retry]",async d=>{await api("/backfill/"+encodeURIComponent(d.historyRetry)+"/retry",{});toast("已重新同步此任务");await refresh()});
-  bindButtons("[data-history-delete]",d=>{const t=rows.find(x=>x.id===d.historyDelete);if(!t)return;archiveModal("删除历史同步任务",'<p>确定删除「'+esc(t.title)+'」'+esc(t.start)+' 至 '+esc(t.end)+' 的这一次历史同步记录？</p><p class="hint">仅删除本任务的本地记录及日志文件，不影响实时归档、其他历史任务或 Telegram 原始消息。</p>',"确认删除",async()=>{const r=await api("/backfill/"+encodeURIComponent(t.id)+"/delete",{});toast(r.files_pending?"任务已删除，日志文件正在清理":"历史同步任务已删除");await refresh()},true)});
+  bindButtons("[data-history-retry]",async d=>{await api("/backfill/"+encodeURIComponent(d.historyRetry)+"/retry",{});toast("已重新同步此任务");await refresh(true)});
+  bindButtons("[data-history-delete]",d=>{const t=rows.find(x=>x.id===d.historyDelete);if(!t)return;archiveModal("删除历史同步任务",'<p>确定删除「'+esc(t.title)+'」'+esc(t.start)+' 至 '+esc(t.end)+' 的这一次历史同步记录？</p><p class="hint">仅删除本任务的本地记录及日志文件，不影响实时归档、其他历史任务或 Telegram 原始消息。</p>',"确认删除",async()=>{const r=await api("/backfill/"+encodeURIComponent(t.id)+"/delete",{});toast(r.files_pending?"任务已删除，日志文件正在清理":"历史同步任务已删除");await refresh(true)},true)});
  }
- async function refresh(){if(polling||!archiveHere(n,"history"))return;polling=true;try{const r=await api("/backfill");if(archiveHere(n,"history")){rows=r;draw()}}catch(e){if(archiveHere(n,"history"))toast(e.message)}finally{polling=false}}
- await refresh();if(archiveHere(n,"history"))timer=setInterval(()=>{if(!document.querySelector(".archive-dialog[open]"))refresh()},2000);
+ function saveList(){stateSet("archive-history-list",filters)}
+ let signature="",optionSignature="",sequence=0;
+ function updateOptions(options){
+  const next=JSON.stringify(options);
+  if(next===optionSignature)return;optionSignature=next;
+  const sel=$("#history-filter-chat");sel.innerHTML=archiveOptions(options,filters.chat,"全部来源");
+  if(filters.chat&&!options.some(x=>String(x.chat)===filters.chat))sel.add(new Option("当前来源（暂无任务）",filters.chat));
+  sel.value=filters.chat
+ }
+ async function refresh(force=false){
+  if(!archiveHere(n,"history")||(!force&&polling))return;
+  const request=++sequence;polling=true;
+  try{
+   const data=await api("/backfill/list?"+new URLSearchParams({...filters,limit:size}));
+   if(!archiveHere(n,"history")||request!==sequence)return;
+   filters.offset=data.offset;total=data.total;rows=data.items;busy=data.busy;saveList();updateOptions(data.source_options);
+   const next=JSON.stringify([filters,size,rows,total,busy,submitting]);
+   if(force||signature!==next){signature=next;draw()}
+  }catch(e){if(archiveHere(n,"history")&&request===sequence){$("#history-result").textContent="读取历史任务失败："+e.message;toast(e.message)}}
+  finally{if(request===sequence)polling=false}
+ }
+ function search(){
+  const start=$("#history-filter-start").value,end=$("#history-filter-end").value;
+  if(start&&end&&start>end){toast("开始日期不能晚于结束日期");return}
+  filters={chat:$("#history-filter-chat").value,status:$("#history-filter-status").value,start,end,offset:0};saveList();$("#history-result").textContent="查询中…";refresh(true)
+ }
+ $("#history-filter-search").onclick=search;
+ for(const id of ["history-filter-chat","history-filter-status","history-filter-start","history-filter-end"])$("#"+id).onchange=search;
+ $("#history-filter-reset").onclick=()=>{for(const id of ["history-filter-chat","history-filter-status","history-filter-start","history-filter-end"])$("#"+id).value="";search()};
+ function jump(value){const p=Math.max(1,Math.min(Math.max(1,Math.ceil(total/size)),Math.trunc(Number(value))||1));filters.offset=(p-1)*size;refresh(true).then(()=>{if(archiveHere(n,"history"))$("#history-result").scrollIntoView({block:"start",behavior:listScrollBehavior()})})}
+ archiveBindListPager("history",jump,value=>{if(value===size)return;size=value;stateSet("archive-history-page-size",size);jump(1)},()=>Math.floor(filters.offset/size)+1);
+ $("#history-submit").disabled=true;
+ await refresh(true);if(archiveHere(n,"history"))timer=setInterval(()=>{if(!document.hidden&&!document.querySelector(".archive-dialog[open]"))refresh()},2000);
 }
 function archiveHighlight(value,keyword){
  const v=String(value??""),q=String(keyword||"");if(!q)return esc(v);
@@ -176,7 +297,7 @@ function archiveMessage(m,q){
  return reply+'<div class="record-content">'+(body||(!attachment?esc("["+m.kind+"]"):""))+attachment+'</div><div class="record-origin">'+open+'</div>';
 }
 async function archiveRecords(n,body){
- const [sources,tasks,cfg]=await Promise.all([api("/archive/sources"),api("/backfill"),api("/settings")]);if(!archiveHere(n,"records"))return;
+ const chosenTask=stateGet("archive-records",{})?.task||"";const [sources,tasks,cfg]=await Promise.all([api("/archive/sources"),api("/backfill"+(chosenTask?"?include_task="+encodeURIComponent(chosenTask):"")),api("/settings")]);if(!archiveHere(n,"records"))return;
  const initial={chat:"",sender:"",q:"",...archiveRange(archiveToday(cfg.timezone),"7"),range:"7",scope:"all",task:"",sort:"desc",offset:0};
  let pageSize=Math.max(1,Math.min(200,Math.trunc(Number(stateGet("archive-page-size",100)))||100));
  const saved=stateGet("archive-records",{});let filters={...initial,...saved};if(!saved.range&&saved.task)filters.range="custom";if(!ARCHIVE_RANGES.some(([x])=>x===filters.range))filters.range="7";if(filters.range!=="custom")Object.assign(filters,archiveRange(archiveToday(cfg.timezone),filters.range));if(!["all","live","history"].includes(filters.scope))filters.scope="all";if(!["asc","desc"].includes(filters.sort))filters.sort="desc";if(filters.chat&&!sources.some(x=>x.chat===filters.chat))filters.chat="";if(filters.task&&(!tasks.some(x=>x.id===filters.task&&(!filters.chat||x.chat===filters.chat))||filters.scope!=="history")){filters.task="";if(filters.scope==="history"){filters.range="all";filters.start="";filters.end=""}}if(filters.task)filters.chat=tasks.find(x=>x.id===filters.task).chat;
