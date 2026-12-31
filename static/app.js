@@ -83,7 +83,7 @@ function stateSet(key,value){try{sessionStorage.setItem(workspaceStatePrefix+key
 function logRouteType(value){return ["all","system","forward","schedule","account","archive","download","maintenance","workspace","auth","config","bot","telegram"].includes(value)?value:"all"}
 function readRoute(){const text=location.hash.slice(1)||stateGet("route","home");let [p,sub]=text.split("/");if(!pages.some(x=>x[0]===p))p="home";return [p,p==="logs"?logRouteType(sub||"all"):(["sources","history","records"].includes(sub)?sub:stateGet("archive-tab","sources"))]}
 let toastTimer;
-function toast(s){const t=$("#toast");clearTimeout(toastTimer);t.textContent=s;t.classList.add("show");toastTimer=setTimeout(()=>t.classList.remove("show"),5000)}
+function toast(s){const t=$("#toast");clearTimeout(toastTimer);t.textContent=s;t.classList.add("show");toastTimer=setTimeout(()=>t.classList.remove("show"),3000)}
 function fmt(b){let v=Number(b||0),u=["B","KB","MB","GB","TB"];for(var i=0;v>=1024&&i<u.length-1;i++)v/=1024;return v.toFixed(i?1:0)+" "+u[i]}
 function dt(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
 function badge(s){return '<span class="badge '+(s==="已连接"||s==="complete"||s==="sent"?"ok":s==="failed"||s==="uncertain"?"bad":"")+'">'+esc(({complete:"已完成",queued:"排队中",running:"下载中",failed:"失败",paused:"暂停",finalizing:"校验文件",cancelled:"已取消",sent:"已发送",uncertain:"结果待确认"})[s]||s)+'</span>'}
