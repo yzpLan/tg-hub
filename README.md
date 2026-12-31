@@ -2,7 +2,7 @@
 
 把 Telegram 聊天归档、附件下载、自动转发和定时任务集中到一个本地 Web 管理界面。支持多账号独立工作空间，不需要外部数据库、AI API 或共享 Telegram 会话。
 
-> **0.1.0-beta.1 候选发布**：仍处于公开测试版准备阶段。镜像是否可拉取以 GitHub Packages 为准。请先在可信环境试用并备份重要数据。
+> **0.1.0-beta.2 公开测试版**：镜像已在 GitHub Packages 提供，版本以 [镜像页面](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请先在可信环境试用并备份重要数据。
 
 ## 主要功能
 
@@ -32,7 +32,7 @@ docker compose -f compose.release.yml pull
 docker compose -f compose.release.yml up -d
 ~~~
 
-预编译镜像：`ghcr.io/yzplan/tg-hub:0.1.0-beta.1`（固定版本）。当前私有候选镜像使用同版本带 `-preview` 后缀，测试时设置 `TG_HUB_IMAGE` 覆盖。镜像尚未发布前，不要使用无法拉取的标签。
+预编译镜像：`ghcr.io/yzplan/tg-hub:beta`（测试通道）。要锁定具体版本，可设置 `TG_HUB_IMAGE=ghcr.io/yzplan/tg-hub:0.1.0-beta.2-preview`。首次发布的 `0.1.0-beta.1-preview` 也仍可拉取。正式稳定版本发布后才会提供 `:latest`。
 
 **Portainer / NAS**：新建 Stack，将 release Compose 内容填入；根据本机路径设置环境变量。建议使用绝对宿主机目录路径，确保 PUID/PGID 有写入权限。默认只绑定 `127.0.0.1:8786`，要在可信局域网直接访问，可将 `TG_HUB_BIND` 设为 NAS 私有 IP；不建议直接对公网暴露端口。
 
@@ -48,7 +48,7 @@ docker compose -f compose.release.yml up -d
 | /downloads | 分类下载文件 |
 | /archives | 实时聊天及历史同步 TXT 归档 |
 
-以上三个目录应独立挂载。登录后以 Telegram 用户名或昵称和固定 ID 建立账号目录；未实际产生文件时不提前创建暂存目录。SQLite 是归档索引，TXT 是本地文件副本。清理操作请优先通过 Web 管理界面进行。
+以上三个目录应独立挂载。新安装默认使用 /archives，无需额外环境变量；旧版如已有 /data/archives 则保持兼容，可用 TG_HUB_ARCHIVES 明确指定。登录后以 Telegram 用户名或昵称和固定 ID 建立账号目录；未实际产生文件时不提前创建暂存目录。SQLite 是归档索引，TXT 是本地文件副本。清理操作请优先通过 Web 管理界面进行。
 
 TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置安全链接下载器可能通过加密公网 DNS 查询真实公网地址（仅域名，不发送 URL 路径、查询参数或凭据）；可通过 `TG_HUB_PUBLIC_DNS_FALLBACK=0` 关闭。下载器拒绝内网地址、嵌入凭证的 URL 和非标准端口。
 
@@ -76,8 +76,8 @@ TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置
 ~~~sh
 docker compose build
 docker compose up -d
-sh tools/run_smoke_tests.sh tg-hub:0.1.0-beta.1
-sh tools/compose_smoke.sh tg-hub:0.1.0-beta.1
+sh tools/run_smoke_tests.sh tg-hub:0.1.0-beta.2
+sh tools/compose_smoke.sh tg-hub:0.1.0-beta.2
 ~~~
 
 - [更新日志](CHANGELOG.md)

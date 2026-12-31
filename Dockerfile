@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 ARG BASE_IMAGE=python:3.11-slim
 FROM ${BASE_IMAGE}
-ARG VERSION=0.1.0-beta.1
+ARG VERSION=0.1.0-beta.2
 ARG REVISION=unknown
 ENV TG_HUB_SOURCE_REVISION=$REVISION
 LABEL org.opencontainers.image.title="TG Hub" org.opencontainers.image.description="Self-hosted Telegram management hub" org.opencontainers.image.source="https://github.com/yzpLan/tg-hub" org.opencontainers.image.version="$VERSION" org.opencontainers.image.licenses="AGPL-3.0-only" org.opencontainers.image.revision="$REVISION"

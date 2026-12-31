@@ -41,6 +41,7 @@ try:
     request("/api/workspaces",status=401)
     assert not any((reg.base_paths()[1]/kind).exists() for kind in reg.DOWNLOAD_KINDS)
     assert not (reg.base_paths()[1]/".pending").exists()
+    assert archive_store.refresh_file_presence()==0
     from PIL import Image
     import io
     for name,size in (("favicon-192.png",192),("apple-touch-icon.png",180)):
@@ -75,6 +76,8 @@ try:
         assert request(prefix+"/rules")[0]["name"]==name
         assert request(prefix+"/schedules")[0]["name"]==name
     dm,am=modules(wid)
+    assert am.refresh_file_presence()==0
+    assert not am.ROOT.exists()
     for d,a,msg in ((db,archive_store,"PRIMARY_ONLY"),(dm,am,"SECONDARY_ONLY")):
         a.put("live","","-100123","test",1,datetime.now(timezone.utc),"QA",msg,"texts")
         a.flush(100)
@@ -112,6 +115,14 @@ for d,a in ((db,archive_store),(dm,am)):
     assert (d.DOWNLOADS/"files"/"existing.txt").is_file()
     assert len(list((a.ROOT/"live").rglob("*.txt")))==1
     assert a.refresh_file_presence()==0
+    live=a.ROOT/"live";gone=a.ROOT/"live-unavailable"
+    live.rename(gone)
+    try:
+        try:a.refresh_file_presence()
+        except OSError:pass
+        else:raise AssertionError("missing used archive scope was not diagnosed")
+        assert a.missing_count()==0
+    finally:gone.rename(live)
 assert "firstuser [1001]" in str(archive_store.ROOT) and "user [1002]" in str(am.ROOT)
 assert not (reg.base_paths()[1]/".pending").exists()
 assert not (reg.base_paths()[0]/".pending").exists()

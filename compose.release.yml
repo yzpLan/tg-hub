@@ -1,6 +1,6 @@
 services:
   tg-hub:
-    image: ${TG_HUB_IMAGE:-ghcr.io/yzplan/tg-hub:0.1.0-beta.1}
+    image: ${TG_HUB_IMAGE:-ghcr.io/yzplan/tg-hub:beta}
     user: "${PUID:-1000}:${PGID:-1001}"
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
@@ -9,7 +9,6 @@ services:
       TG_HUB_DATA: /data
       TG_HUB_DOWNLOADS: /downloads
       TG_HUB_DOWNLOAD_DISPLAY_ROOT: "${TG_HUB_DOWNLOAD_DIR:-./downloads}"
-      TG_HUB_ARCHIVES: /archives
       TG_HUB_SECURE_COOKIE: "${TG_HUB_SECURE_COOKIE:-0}"
       TG_HUB_PUBLIC_ORIGINS: "${TG_HUB_PUBLIC_ORIGINS:-}"
       TG_HUB_SOURCE_URL: "${TG_HUB_SOURCE_URL:-}"

@@ -2,10 +2,10 @@
 
 ## 私有候选版本
 
-- 开发仓库仍为私有时，main 上的提交触发 amd64 / arm64 原生构建和隔离回归；两组均成功后，GHCR 合并为版本对应的 -preview 镜像。
-- 新建 GHCR 包默认私有。先核对 Package 的可见性、关联仓库和双架构 manifest。预览镜像只用于所有者验收。
+- main 上的预发布版本提交触发 amd64 / arm64 原生构建和隔离回归；两组均成功后，GHCR 合并为版本对应的 -preview 镜像；beta/rc 同步 beta 别名，稳定版仅由显式版本标签发布。
+- 新建 GHCR 包默认私有。先核对 Package 的可见性、关联仓库和双架构 manifest。预览镜像在项目公开后可由所有用户试用。
 - 私有镜像需要有读取包权限的凭据，使用 Portainer Registry 登录或 docker login ghcr.io；不要把令牌写入 Compose、仓库或聊天。
-- 使用 compose.release.yml，设置 TG_HUB_IMAGE 为预览镜像，用全新的 /data、/downloads、/archives 挂载验证第一次部署。验收后才考虑公开。
+- 使用 compose.release.yml，设置 TG_HUB_IMAGE 为预览镜像，用全新的 /data、/downloads、/archives 挂载验证第一次部署。私有发布时验收后才考虑公开。
 
 ## 正式版本
 

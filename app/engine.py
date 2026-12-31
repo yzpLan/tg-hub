@@ -632,7 +632,9 @@ class Engine:
                     next_file_check=time.monotonic()+30
                     await asyncio.to_thread(archive_store.refresh_file_presence)
             except asyncio.CancelledError:raise
-            except Exception as ex:db.log("archive","归档维护异常："+type(ex).__name__,"warning")
+            except Exception as ex:
+                detail="归档目录不可用，请检查挂载或目录权限" if isinstance(ex,OSError) and str(ex)=="archive root unavailable" else diagnostic_reason(ex)
+                db.log("archive","归档维护异常："+detail+"（"+type(ex).__name__+"）","warning")
             await asyncio.sleep(2)
     def _current_archive_source(self,src):
         rows=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1 AND archive_started_at=?",(src["chat"],src["archive_started_at"]))

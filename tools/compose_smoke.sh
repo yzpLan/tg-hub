@@ -29,6 +29,11 @@ req=urllib.request.Request(base+"/api/login",data=json.dumps({"username":"qa-adm
 assert json.load(op.open(req))["username"]=="qa-admin"
 assert json.load(op.open(base+"/api/dashboard"))["stats"]["messages"]==0
 assert json.load(op.open(base+"/api/workspaces"))[0]["user_id"]==""
+assert json.load(op.open(base+"/api/archive/info"))["directory"]=="/archives"
+from app import archive_store
+assert archive_store.refresh_file_presence()==0
+from app import db
+assert not db.rows("SELECT 1 FROM events WHERE kind='archive' AND level='warning' AND detail LIKE '%归档维护异常%'")
 assert not list(Path("/downloads").iterdir()) and not list(Path("/archives").iterdir())
 assert Path("/data/hub.sqlite3").is_file()
 print("PASS: fresh pull-only Compose, first login, empty independent mounts, dashboard")

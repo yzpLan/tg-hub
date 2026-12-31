@@ -47,13 +47,16 @@ jobs:
           version="$(python3 tools/check_release.py)"
           docker run --rm -v "$PWD/tools/audit_dependencies.py:/tmp/audit_dependencies.py:ro" "tg-hub-ci:$version" python /tmp/audit_dependencies.py
       - name: Stage tested architecture image
-        if: github.ref_type == 'tag' || (github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+        if: github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           version="$(python3 tools/check_release.py)"
+          if [[ "$GITHUB_REF_TYPE" != tag && "$version" != *-alpha.* && "$version" != *-beta.* && "$version" != *-rc.* ]]; then
+            echo "Stable releases require an explicit version tag"; exit 0
+          fi
           repo="ghcr.io/${{ github.repository }}"
           repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
           tag="$repo:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
@@ -62,7 +65,7 @@ jobs:
           docker push "$tag"
   publish:
     needs: test
-    if: github.ref_type == 'tag' || (github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+    if: github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -78,6 +81,9 @@ jobs:
         run: |
           set -euo pipefail
           version="$(python3 tools/check_release.py)"
+          if [[ "$GITHUB_REF_TYPE" != tag && "$version" != *-alpha.* && "$version" != *-beta.* && "$version" != *-rc.* ]]; then
+            echo "Stable releases require an explicit version tag"; exit 0
+          fi
           repo="ghcr.io/${{ github.repository }}"
           repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
           base="$repo:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -96,7 +102,10 @@ jobs:
             esac
             docker buildx imagetools inspect "$repo:$version"
           else
-            # Only while the source repository is private: preview for owner acceptance.
+            # Preview builds are published only after both native architectures pass.
             docker buildx imagetools create -t "$repo:$version-preview" "$base-amd64" "$base-arm64"
+            case "$version" in
+              *-beta.*|*-rc.*) docker buildx imagetools create -t "$repo:beta" "$repo:$version-preview";;
+            esac
             docker buildx imagetools inspect "$repo:$version-preview"
           fi

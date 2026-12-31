@@ -8,7 +8,7 @@ if not re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.[1-9]\d*)?", version):
     raise SystemExit("Invalid release version")
 for path, text in [
     ("compose.yml", f"image: tg-hub:{version}"),
-    ("compose.release.yml", f"ghcr.io/yzplan/tg-hub:{version}"),
+    ("compose.release.yml", f"ghcr.io/yzplan/tg-hub:{'beta' if '-beta.' in version or '-rc.' in version else version}"),
     ("Dockerfile", f"ARG VERSION={version}"),
 ]:
     if text not in (ROOT / path).read_text():

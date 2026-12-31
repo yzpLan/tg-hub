@@ -507,9 +507,12 @@ def refresh_file_presence():
     if not LOCK.acquire(blocking=False):return 0
     try:
         if not writes_allowed(db.WORKSPACE_ID):return 0
-        for base in (ROOT,ROOT/"live",ROOT/"history"):
-            if not base.is_dir():raise OSError("archive root unavailable")
         rows=db.rows("""SELECT f.*,a.folder FROM archive_file_stats f JOIN archive_folders a ON a.chat=f.chat WHERE f.present=1""")
+        # An unused workspace has no projected records and deliberately does
+        # not create the live/history directories before the first write.
+        if not rows:return 0
+        for base in (ROOT,*(ROOT/s for s in {r["scope"] for r in rows})):
+            if not base.is_dir() or base.resolve()!=base:raise OSError("archive root unavailable")
         missing=[]
         for r in rows:
             path=file_path(r,r["folder"])

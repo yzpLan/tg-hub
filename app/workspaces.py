@@ -207,9 +207,14 @@ def claim_bot(wid,token):
         if row and row["workspace"]!=wid:raise WorkspaceError("此机器人已分配给另一个工作空间，请使用不同的 Bot Token")
         c.execute("INSERT OR IGNORE INTO workspace_bots VALUES(?,?)",(bot_id,wid))
 
+_legacy_archive=Path(os.getenv("TG_HUB_DATA","/data"))/"archives"
+_default_archive=_legacy_archive if _legacy_archive.is_dir() else Path("/archives")
+
 def base_paths():
-    data=Path(os.getenv("TG_HUB_DATA","/data"))
-    return Path(os.getenv("TG_HUB_ARCHIVES",str(data/"archives"))),Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
+    # New installations use the mounted archive root without extra environment
+    # variables. Older installations that never configured a mount still use
+    # their existing /data/archives; an explicit value always takes precedence.
+    return Path(os.getenv("TG_HUB_ARCHIVES",str(_default_archive))),Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
 
 def locations(wid):
     a,d=base_paths()
