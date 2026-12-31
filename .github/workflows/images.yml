@@ -78,7 +78,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends skopeo
           skopeo copy --retry-times 3 --dest-authfile "$HOME/.docker/config.json" \
             "docker-daemon:tg-hub-ci:$version" "docker://$tag"
-          skopeo inspect --authfile "$HOME/.docker/config.json" "docker://$tag" >/dev/null
+          # Registry PUT can succeed before GET sees the new manifest.
+          for attempt in $(seq 1 12); do
+            if skopeo inspect --authfile "$HOME/.docker/config.json" "docker://$tag" >/dev/null; then exit 0; fi
+            echo "Waiting for staged manifest visibility ($attempt/12)"
+            sleep 10
+          done
+          echo "Staged manifest not readable after waiting"; exit 1
   publish:
     needs: test
     if: github.ref_type == 'tag' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
@@ -115,6 +121,13 @@ jobs:
               exit 1
             fi
             docker buildx imagetools create -t "$repo:$version" "$base-amd64" "$base-arm64"
+            # Do not promote latest until the fixed tag is visible.
+            visible=false
+            for attempt in $(seq 1 12); do
+              if docker buildx imagetools inspect "$repo:$version" >/dev/null 2>&1; then visible=true; break; fi
+              sleep 10
+            done
+            test "$visible" = true
             case "$version" in
               *-alpha.*) ;;
               *-beta.*|*-rc.*) docker buildx imagetools create -t "$repo:beta" "$repo:$version";;
