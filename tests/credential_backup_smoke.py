@@ -7,7 +7,7 @@ from app.engine import UserError
 
 assert not db.DB.exists()
 db.init()
-password="synthetic backup passphrase"
+password="一"
 api_hash="a"*32
 bot_token="987654:"+("b"*30)
 auth_key=base64.b64encode(bytes(range(256))).decode()
@@ -25,12 +25,15 @@ def reject(fn):
     except UserError:return
     raise AssertionError("unsafe input accepted")
 reject(lambda:backup.unseal(encrypted,"wrong passphrase"))
+reject(lambda:backup.seal(payload,""))
 raw=bytearray(base64.b64decode(encrypted));raw[-1]^=1
 reject(lambda:backup.unseal(base64.b64encode(raw).decode(),password))
 bad=json.loads(json.dumps(payload));bad["personal"]["address"]="127.0.0.1"
 reject(lambda:backup.validate(bad))
 bad=json.loads(json.dumps(payload));bad["credentials"]["admin_password"]="bad"
 reject(lambda:backup.validate(bad))
+assert backup.plain_import(json.dumps(backup.plain_export(payload)))==payload
+reject(lambda:backup.plain_import(json.dumps(payload)))
 
 # Direct restore and round-trip through the exact persisted database/session,
 # without starting any Telegram connection or editing a production account.
@@ -83,6 +86,14 @@ try:
     assert backup.unseal(result["content"],password)==payload
     # Occupied workspace: no overwrite.
     req("/api/config/backup/restore",{**data,"content":encrypted},csrf,400)
+    confirm={"confirm":True,"password":admin}
+    req("/api/config/credentials/export",confirm,code=403)
+    req("/api/config/credentials/export",{"confirm":False,"password":admin},csrf,400)
+    req("/api/config/credentials/export",{"confirm":True,"password":"wrong"},csrf,403)
+    plain=req("/api/config/credentials/export",confirm,csrf)
+    assert plain["format"]=="tg-hub-config-credentials" and plain["payload"]==payload
+    assert "password_hash" not in json.dumps(plain)
+    req("/api/config/credentials/restore",{"confirm":True,"content":json.dumps(plain)},csrf,400)
     wid=req("/api/workspaces",{"label":"empty QA"},csrf)["id"]
     path="/w/"+wid+"/api/config/backup/restore"
     req(path,{**data,"content":encrypted},csrf,400) # duplicate account refused
@@ -91,7 +102,18 @@ try:
     assert result["personal_session"] and result["sources"]==1
     cfg=req("/w/"+wid+"/api/settings")
     assert not cfg["user_enabled"] and not cfg["bot_enabled"] and cfg["api_hash_configured"] and cfg["bot_token_configured"]
-    print("PASS encrypted backup, tamper/wrong password, exact synthetic session, redacted credentials, administrator/CSRF, duplicate isolation, disabled restore")
+    wid2=req("/api/workspaces",{"label":"empty QA credential file"},csrf)["id"]
+    path2="/w/"+wid2+"/api/config/credentials/restore"
+    req(path2,{"confirm":True,"content":json.dumps(plain)},csrf,400) # existing account refused
+    alt2=json.loads(json.dumps(payload));alt2["personal"]["user_id"]="55566";alt2["credentials"]["bot_token"]="123457:"+("d"*30)
+    content=json.dumps(backup.plain_export(alt2))
+    req(path2,{"confirm":False,"content":content},csrf,400)
+    result=req(path2,{"confirm":True,"content":content},csrf)
+    assert result["personal_session"] and result["sources"]==1
+    cfg=req("/w/"+wid2+"/api/settings")
+    assert not cfg["user_enabled"] and not cfg["bot_enabled"] and cfg["api_hash_configured"]
+    print("PASS encrypted legacy backup and plaintext credential export with administrator password, tamper and CSRF, duplicate isolation, disabled restore")
+
 finally:
     proc.terminate()
     proc.wait(timeout=10)

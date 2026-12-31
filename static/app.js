@@ -80,12 +80,13 @@ $("#workspace-close").onclick=()=>$("#workspace-dialog").close();
 $("#workspace-add-form").onsubmit=async e=>{e.preventDefault();const b=$("#workspace-add");if(b.disabled)return;b.disabled=true;try{const r=await api("/workspaces",{label:""});switchWorkspace(r.id,"accounts")}catch(err){toast(err.message);b.disabled=false}};
 function stateGet(key,fallback){try{return JSON.parse(sessionStorage.getItem(workspaceStatePrefix+key))??fallback}catch{return fallback}}
 function stateSet(key,value){try{sessionStorage.setItem(workspaceStatePrefix+key,JSON.stringify(value))}catch{}}
-function logRouteType(value){return ["all","system","forward","schedule","account","archive","download","maintenance","workspace","auth","config","bot","telegram"].includes(value)?value:"all"}
+function logRouteType(value){if(["all","system","forward","schedule","download"].includes(value))return value;return ["account","archive","maintenance","workspace","auth","config","bot","telegram"].includes(value)?"system":"all"}
 function readRoute(){const text=location.hash.slice(1)||stateGet("route","home");let [p,sub]=text.split("/");if(!pages.some(x=>x[0]===p))p="home";return [p,p==="logs"?logRouteType(sub||"all"):(["sources","history","records"].includes(sub)?sub:stateGet("archive-tab","sources"))]}
 let toastTimer;
 function toast(s){const t=$("#toast");clearTimeout(toastTimer);t.textContent=s;t.classList.add("show");toastTimer=setTimeout(()=>t.classList.remove("show"),3000)}
 function fmt(b){let v=Number(b||0),u=["B","KB","MB","GB","TB"];for(var i=0;v>=1024&&i<u.length-1;i++)v/=1024;return v.toFixed(i?1:0)+" "+u[i]}
-function dt(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
+let appTimezone="Asia/Shanghai";
+function dt(s){if(!s)return "—";try{return new Intl.DateTimeFormat("zh-CN",{timeZone:appTimezone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(s))}catch{return "—"}}
 function badge(s){return '<span class="badge '+(s==="已连接"||s==="complete"||s==="sent"?"ok":s==="failed"||s==="uncertain"?"bad":"")+'">'+esc(({complete:"已完成",queued:"排队中",running:"下载中",failed:"失败",paused:"暂停",finalizing:"校验文件",cancelled:"已取消",sent:"已发送",uncertain:"结果待确认"})[s]||s)+'</span>'}
 function empty(s){return '<div class="empty"><span class="empty-icon">'+icon("layers")+'</span><span>'+esc(s)+'</span></div>'}
 function card(title,body,header=""){return '<section class="card">'+(header?'<div class="card-heading"><h2>'+esc(title)+'</h2><div class="card-heading-actions">'+header+'</div></div>':'<h2>'+esc(title)+'</h2>')+'<div class="card-content">'+body+'</div></section>'}
@@ -95,7 +96,7 @@ function formData(form){const out={};for(const e of form.elements){if(!e.name)co
 async function api(url,body){let opt={credentials:"same-origin",headers:{}};if(body!==undefined){opt.method="POST";opt.headers={"Content-Type":"application/json","X-CSRF-Token":csrf};opt.body=JSON.stringify(body)}const r=await fetch(apiPath(url),opt);const data=await r.json();if(!r.ok){if(r.status===401&&url!=="/login"){showLogin();throw new Error("登录已失效")}let e=data.detail;throw new Error(typeof e==="string"?e:"请检查输入内容")}return data}
 let profile={username:"root",avatar:"",password_is_default:false};
 function showLogin(){closeUnifiedSelect(false);for(const d of document.querySelectorAll("#main dialog[open]"))d.close();clearInterval(workspaceTimer);workspaceTimer=null;if($("#workspace-delete-dialog").open)$("#workspace-delete-dialog").close();if($("#workspace-dialog").open)$("#workspace-dialog").close();closeArchiveStream();drawer(false);closeProfileMenu();if($("#profile-dialog").open)$("#profile-dialog").close();$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");$("#profile-form").reset();clearInterval(timer);csrf="";$("#login-form input[name=username]").value=localStorage.getItem("tghub-username")||"root"}
-async function showApp(r){csrf=r.csrf;try{const list=await loadWorkspaces();if(!list.some(x=>x.id===workspaceId&&x.state==="active")){const next=list.find(x=>x.state==="active");if(next){switchWorkspace(next.id);return}}localStorage.setItem("tghub-workspace",workspaceId);clearInterval(workspaceTimer);workspaceTimer=setInterval(refreshWorkspaceLabels,30000)}catch(e){toast(e.message)}profile={username:r.username,avatar:"",password_is_default:r.password_is_default};$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");renderProfile();loadProfile().catch(()=>{});api("/account/state").then(statusPage).catch(()=>{});const [p,sub]=readRoute();navigate(p,sub,false)}
+async function showApp(r){csrf=r.csrf;appTimezone=r.timezone||"Asia/Shanghai";try{const list=await loadWorkspaces();if(!list.some(x=>x.id===workspaceId&&x.state==="active")){const next=list.find(x=>x.state==="active");if(next){switchWorkspace(next.id);return}}localStorage.setItem("tghub-workspace",workspaceId);clearInterval(workspaceTimer);workspaceTimer=setInterval(refreshWorkspaceLabels,30000)}catch(e){toast(e.message)}profile={username:r.username,avatar:"",password_is_default:r.password_is_default};$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");renderProfile();loadProfile().catch(()=>{});api("/account/state").then(statusPage).catch(()=>{});const [p,sub]=readRoute();navigate(p,sub,false)}
 function bindForm(id,handler){const f=$(id);if(f)f.onsubmit=async e=>{e.preventDefault();try{await handler(formData(f));}catch(err){toast(err.message)}}}
 function statusPage(data){const current=workspaceList.find(r=>r.id===workspaceId);if(current&&data.user_identity&&(current.user_id!==data.user_identity.id||current.username!==data.user_identity.username||current.name!==data.user_identity.name)){current.user_id=data.user_identity.id;current.username=data.user_identity.username;current.name=data.user_identity.name;renderWorkspaceSelect()}$("#status").textContent="Telegram 账号："+data.user;$("#status").className="badge "+(data.user==="已连接"?"ok":"")}
 function bindButtons(sel,handler){document.querySelectorAll(sel).forEach(b=>b.onclick=async()=>{try{await handler(b.dataset)}catch(e){toast(e.message)}})}
@@ -321,7 +322,7 @@ function autoEditor(kind,x,onSaved){
  for(const el of d.querySelectorAll("[data-auto-peer]")){el.onchange=()=>{if(el.value)form.elements[el.dataset.autoPeer].value=el.value};form.elements[el.dataset.autoPeer].addEventListener("input",()=>{if(form.elements[el.dataset.autoPeer].value!==el.value)el.value=""})}
  loadDialogs();
  if(!forward)form.elements.daily.onchange=()=>{if(form.elements.daily.value){const [h,m]=form.elements.daily.value.split(":").map(Number);form.elements.cron.value=m+" "+h+" * * *"}};
- const previewBtn=d.querySelector("[data-auto-preview]");previewBtn.onclick=async()=>{previewBtn.disabled=true;result.textContent="正在检查…";try{if(forward){const r=await api("/rules/test",{include:form.elements.include.value,exclude:form.elements.exclude.value,text:d.querySelector("[data-auto-test]").value});result.textContent=r.matches?"匹配成功":"不匹配"}else{const r=await api("/schedules/preview",{cron:form.elements.cron.value});result.replaceChildren();const heading=document.createElement("div");heading.textContent="时区："+r.timezone;result.append(heading);for(const t of r.times){const line=document.createElement("div");line.textContent=dt(t);result.append(line)}}}catch(e){result.textContent=e.message}finally{previewBtn.disabled=false}}
+ const previewBtn=d.querySelector("[data-auto-preview]");previewBtn.onclick=async()=>{previewBtn.disabled=true;result.textContent="正在检查…";try{if(forward){const r=await api("/rules/test",{include:form.elements.include.value,exclude:form.elements.exclude.value,text:d.querySelector("[data-auto-test]").value});result.textContent=r.matches?"匹配成功":"不匹配"}else{const r=await api("/schedules/preview",{cron:form.elements.cron.value});result.replaceChildren();const heading=document.createElement("div");heading.textContent="接下来执行时间";result.append(heading);for(const t of r.times){const line=document.createElement("div");line.textContent=dt(t);result.append(line)}}}catch(e){result.textContent=e.message}finally{previewBtn.disabled=false}}
 }
 async function automationManagement(n,kind){
  const forward=kind==="forward",prefix=forward?"fwd":"sched",endpoint=forward?"/rules":"/schedules",title=forward?"转发规则":"定时任务",setting=forward?"forward_enabled":"schedule_enabled";
@@ -345,7 +346,7 @@ async function automationManagement(n,kind){
    $a("master-state").innerHTML='<span class="badge '+(summary.master?"ok":"")+'">'+(summary.master?"已开启":"已关闭")+'</span>';
    $a("master").disabled=false;$a("master").checked=summary.master;
    $a("metrics").innerHTML=[["全部",stats.total],["已启用",stats.enabled],["已暂停",stats.total-stats.enabled]].map(([k,v])=>'<div><span class="muted">'+k+'</span><strong>'+v+'</strong></div>').join("");
-   $a("result").textContent="共 "+summary.total+" 条"+title+" · 当前页 "+rows.length+" 条"+(!forward?" · "+summary.timezone:"");
+   $a("result").textContent="共 "+summary.total+" 条"+title+" · 当前页 "+rows.length+" 条";
    $a("page").textContent="第 "+current+" / "+pages+" 页";$a("prev").disabled=current<=1;$a("next").disabled=current>=pages;$a("jump").max=pages;if(document.activeElement!==$a("jump"))$a("jump").value=current;
    const heads=forward?["名称","来源","目标","匹配 / 转发方式","状态","最近执行","操作"]:["名称 / 目标","执行计划","发送内容","下次计划","状态","最近执行","操作"];
    const cell=(label,content,cls="")=>'<td data-label="'+label+'" class="wrap '+cls+'">'+content+'</td>';
@@ -400,32 +401,69 @@ async function forward(n){return automationManagement(n,"forward")}
 async function schedule(n){return automationManagement(n,"schedule")}
 function logRows(r){return r.length?r.map(x=>'<div class="log"><span class="muted">'+esc(dt(x.date))+'</span><span class="badge">'+esc(logKind(x.kind))+'</span><span>'+logStatus(x.level||"info")+' '+esc(x.detail)+'</span></div>').join(""):empty("暂无重要事件")}
 async function logs(n){return renderLogs(n)}
-async function settings(n){let c=await api("/settings");const archiveInfo=await api("/archive/info");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话独立保存在 /data；当前聊天归档目录 <strong>'+esc(archiveInfo.directory)+'</strong> 由 Docker Compose 挂载。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("系统日志保留天数（0=永久）","log_retention_days",c.log_retention_days??365,"number")+'<p class="hint">每天自动清理超过保留天数的应用日志（运行、转发、定时、下载等）。不会删除防重复发送记录、聊天归档和下载文件。Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出不含登录凭据的配置，任务默认禁用，迁移后需要确认。</p><button id="config-export">导出配置 JSON</button><div class="divider"></div><p class="hint">所有导入项默认停用，凭据不会导入。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p><div class="divider"></div><h3>加密备份与恢复</h3><p class="hint">包含当前工作空间的 Telegram 登录凭据及任务配置，不包含聊天归档、下载文件或 Web 管理员密码。备份文件需妥善保存，恢复到空工作空间。</p><div class="toolbar"><button id="credential-backup">导出加密备份</button><button id="credential-restore">恢复加密备份</button></div>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
+async function settings(n){let c=await api("/settings");const archiveInfo=await api("/archive/info");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话独立保存在 /data；当前聊天归档目录 <strong>'+esc(archiveInfo.directory)+'</strong> 由 Docker Compose 挂载。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("系统日志保留天数（0=永久）","log_retention_days",c.log_retention_days??365,"number")+'<p class="hint">每天自动清理超过保留天数的应用日志（运行、转发、定时、下载等）。不会删除防重复发送记录、聊天归档和下载文件。Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出当前工作空间配置；含登录凭证的配置需妥善保存。</p><div class="toolbar"><button id="config-export">导出配置</button><button id="credential-backup">导出配置（包含登录凭证）</button></div><div class="divider"></div><p class="hint">自动识别普通配置、含登录凭证的配置及旧加密文件。所有导入项默认停用；含凭证的配置仅能导入空工作空间。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt,.tghub"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
  bindForm("#system-form",async d=>{d.archive_default_retention=Number(d.archive_default_retention);d.max_file_mib=Number(d.max_file_mib);d.log_retention_days=Number(d.log_retention_days);c=await api("/settings",d);toast("设置已保存")});
  $("#config-export").onclick=()=>location.href=apiPath("/config/export");
- let importText="";
- $("#import-preview").onclick=async()=>{try{const f=$("#config-file").files[0];if(!f||f.size>120000)throw Error("请选择小于 120 KB 的配置文件");importText=await f.text();const r=await api("/config/import/preview",{content:importText});$("#import-result").textContent="待导入："+r.sources+" 个来源，"+r.rules+" 条转发，"+r.schedules+" 个定时任务，跳过 "+r.skipped+" 项。";$("#import-apply").disabled=false}catch(e){toast(e.message)}};
- $("#config-file").onchange=()=>{$("#import-apply").disabled=true;importText=""};
- $("#import-apply").onclick=async()=>{try{if(!importText)return;await api("/config/import/apply",{content:importText});$("#import-result").textContent="已导入，新增规则均处于关闭状态。";$("#import-apply").disabled=true;importText="";toast("导入完成")}catch(e){toast(e.message)}};
+ let importText="",importKind="",importSeq=0,importBusy=false;
+ function invalidateImport(){importSeq++;importText="";importKind="";$("#import-apply").disabled=true;$("#import-result").textContent=""}
+ $("#config-file").onchange=invalidateImport;
+ $("#import-preview").onclick=async()=>{
+   if(importBusy)return;invalidateImport();const seq=importSeq;importBusy=true;$("#import-preview").disabled=true;
+   try{
+     const f=$("#config-file").files[0];if(!f||f.size>190000)throw Error("请选择有效且不超过 190 KB 的配置文件");
+     const content=(await f.text()).trim();if(n!==refreshVersion||seq!==importSeq)return;
+     let encrypted=false;try{encrypted=atob(content.slice(0,20)).startsWith("TGHUB-BACKUP"+String.fromCharCode(1))}catch{}
+     let credentials=false;try{credentials=JSON.parse(content)?.format==="tg-hub-config-credentials"}catch{}
+     if(encrypted){
+       importText=content;importKind="encrypted";
+       $("#import-result").textContent="已识别包含登录凭证的旧加密配置。确认导入时需验证管理员密码及原备份密码。";
+     }else if(credentials){
+       if(f.size>120000)throw Error("配置文件不得超过 120 KB");
+       importText=content;importKind="credentials";
+       $("#import-result").textContent="已识别包含登录凭证的配置。请确认导入空工作空间。";
+     }else{
+       if(/\.tghub$/i.test(f.name))throw Error("加密配置文件格式无效");
+       if(f.size>120000)throw Error("普通配置文件不得超过 120 KB");
+       const r=await api("/config/import/preview",{content});if(n!==refreshVersion||seq!==importSeq)return;
+       importText=content;importKind="plain";
+       $("#import-result").textContent="待导入："+r.sources+" 个来源，"+r.rules+" 条转发，"+r.schedules+" 个定时任务，跳过 "+r.skipped+" 项。";
+     }
+     $("#import-apply").disabled=false;
+   }catch(e){if(n===refreshVersion&&seq===importSeq)toast(e.message)}
+   finally{importBusy=false;if(n===refreshVersion)$("#import-preview").disabled=false}
+ };
+ $("#import-apply").onclick=async()=>{
+   if(!importText||importBusy)return;
+   const content=importText,seq=importSeq;
+   if(importKind==="encrypted"||importKind==="credentials"){restoreCredentials(content,seq,importKind==="encrypted");return}
+   importBusy=true;$("#import-apply").disabled=true;
+   try{
+     await api("/config/import/apply",{content});if(n!==refreshVersion||seq!==importSeq)return;
+     $("#import-result").textContent="已导入，新增规则均处于关闭状态。";importText="";importKind="";toast("导入完成");
+   }catch(e){if(n===refreshVersion&&seq===importSeq){$("#import-apply").disabled=false;toast(e.message)}}
+   finally{importBusy=false}
+ };
 
- const passwordFields='<label class="field">管理员密码<input type="password" name="password" autocomplete="current-password" required></label><label class="field">备份密码（至少 12 个字符）<input type="password" name="backup_password" autocomplete="new-password" minlength="12" maxlength="256" required></label>';
+ const adminPasswordField='<label class="field">管理员密码<input type="password" name="password" autocomplete="current-password" required></label>';
  $("#credential-backup").onclick=()=>{
-   if(!window.isSecureContext){toast("请通过 HTTPS 页面操作加密凭据备份");return}
-   archiveModal("导出加密备份",'<p>备份包含 Telegram 登录凭据，仅能使用你设置的备份密码解密。请不要分享文件或密码。</p>'+passwordFields+'<label class="field">确认备份密码<input type="password" name="repeat_password" autocomplete="new-password" minlength="12" maxlength="256" required></label>',"加密并下载",async d=>{
-     if(d.backup_password!==d.repeat_password)throw Error("两次备份密码不一致");
-     const r=await api("/config/backup/export",{password:d.password,backup_password:d.backup_password});
-     const url=URL.createObjectURL(new Blob([r.content],{type:"application/octet-stream"})),a=document.createElement("a");a.href=url;a.download="TG-Hub-"+new Date().toISOString().slice(0,10)+".tghub";a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
-     toast(r.personal_session?"加密备份已下载，含个人登录会话":"加密备份已下载，当前没有已绑定的个人会话");
-   });
+   if(!window.isSecureContext){toast("请通过 HTTPS 页面操作含登录凭证的配置");return}
+   archiveModal("导出配置（包含登录凭证）",'<p class="danger">包含 Telegram 登录凭证和已绑定的登录会话，文件未加密。请妥善保存，不要分享给他人。</p>'+adminPasswordField,"确认导出",async d=>{
+     const r=await api("/config/credentials/export",{confirm:true,password:d.password});
+     const url=URL.createObjectURL(new Blob([JSON.stringify(r)],{type:"application/json"})),a=document.createElement("a");a.href=url;a.download="TG-Hub-credentials-"+new Date().toISOString().slice(0,10)+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
+     toast("配置已导出，请妥善保管");
+   },true);
  };
- $("#credential-restore").onclick=()=>{
-   if(!window.isSecureContext){toast("请通过 HTTPS 页面操作加密凭据恢复");return}
-   const d=archiveModal("恢复加密备份",'<p>请先新增并切换至空工作空间，恢复不会覆盖已有账号。所有导入项与 Telegram 连接默认关闭，请停止旧实例后再启用，避免两端同时登录。</p><label class="field">加密备份文件<input type="file" id="credential-restore-file" accept=".tghub" required></label>'+passwordFields,"确认恢复",async values=>{
-     const f=d.querySelector("#credential-restore-file").files[0];if(!f||f.size>190000)throw Error("请选择有效的 .tghub 备份文件");
-     const r=await api("/config/backup/restore",{password:values.password,backup_password:values.backup_password,content:await f.text()});
-     toast("恢复完成："+r.sources+" 个来源、"+r.rules+" 条转发、"+r.schedules+" 个定时任务"+(r.personal_session?"，包含个人登录会话":"")+"；连接及任务默认关闭");
+ function restoreCredentials(content,seq,encrypted){
+   if(!window.isSecureContext){toast("请通过 HTTPS 页面操作含登录凭证的配置");return}
+   const fields=encrypted?adminPasswordField+'<label class="field">原备份密码<input type="password" name="backup_password" autocomplete="current-password" required></label>':"";
+   archiveModal("导入配置（包含登录凭证）",'<p>请使用空工作空间，导入不会覆盖已有账号。所有导入项与 Telegram 连接默认关闭，请停止旧实例后再启用，避免两端同时登录。</p>'+fields,"确认导入",async values=>{
+     if(n!==refreshVersion||seq!==importSeq)throw Error("配置文件已变化，请重新预览");
+     const r=encrypted?await api("/config/backup/restore",{password:values.password,backup_password:values.backup_password,content}):await api("/config/credentials/restore",{confirm:true,content});
+     if(n!==refreshVersion||seq!==importSeq)return;
+     $("#import-result").textContent="已导入："+r.sources+" 个来源、"+r.rules+" 条转发、"+r.schedules+" 个定时任务"+(r.personal_session?"，包含个人登录会话":"")+"；连接及任务默认关闭。";
+     importText="";importKind="";$("#import-apply").disabled=true;toast("导入完成");
    });
- };
+ }
 
 }
 let profileDraft=null,profileOpenSeq=0,avatarReadSeq=0;

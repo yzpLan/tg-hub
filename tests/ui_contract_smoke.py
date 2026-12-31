@@ -22,6 +22,11 @@ async def main():
     original=os.environ.get("TZ")
     os.environ["TZ"]="UTC"
     assert db.settings()["timezone"]=="UTC"
+    db.save_settings({"timezone":"Europe/London"})
+    os.environ.pop("TZ",None)
+    assert db.settings()["timezone"]=="Asia/Shanghai"
+    os.environ["TZ"]="Invalid/Zone"
+    assert db.settings()["timezone"]=="Asia/Shanghai"
     if original is None:os.environ.pop("TZ",None)
     else:os.environ["TZ"]=original
 

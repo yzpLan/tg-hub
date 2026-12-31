@@ -8,6 +8,37 @@ from app import workspaces as registry
 TERMINAL={"complete","failed","cancelled"}
 KINDS={"files":"文件","photos":"图片","videos":"视频","audios":"音频","texts":"文字（旧）"}
 
+STATUS_LABELS={"queued":"待下载","running":"下载中","finalizing":"校验中","paused":"已暂停","complete":"已完成","failed":"失败","cancelled":"已取消"}
+
+def file_size(value, unknown=False):
+    from .engine import size_label
+    n=int(value or 0)
+    return size_label(n) if n>0 else ("大小未知" if unknown else "0 B")
+
+def job_log_label(row, link_info=None):
+    # Lazy import keeps the queue/engine boundary acyclic during startup.
+    from .engine import diagnostic_label
+    j=dict(row);account=j.get("account");kind=KINDS.get(j.get("kind"),"未知类型")
+    source={"user":"Telegram 个人账号","bot":"Telegram 机器人","link":"网络文件"}.get(account,"未知来源")
+    if account=="user":
+        source+=" · 会话 "+diagnostic_label(j.get("peer"),45)+" · 消息 #"+str(int(j.get("mid") or 0))
+    elif account=="bot":
+        source+=" · 机器人消息 #"+str(int(j.get("mid") or 0))
+    elif account=="link":
+        try:
+            if link_info is None:
+                entry=db.link_job(j.get("id",""));link_info=entry["info"] if entry else {}
+            host=urlsplit(link_info.get("url","")).hostname
+            if host:source+=" · 域名 "+diagnostic_label(host,120)
+        except (TypeError,ValueError,KeyError,AttributeError):pass
+    name=diagnostic_label(j.get("name") or "附件",160)
+    return f"下载任务「{name}」({diagnostic_label(j.get('id'),40)}) · {source} · 类型 {kind}"
+
+def job_log_submission(row,via):
+    j=dict(row)
+    db.log("download",job_log_label(j)+" · "+via+"提交 · "+file_size(j.get("total"),True)
+           +" · 队列状态 "+STATUS_LABELS.get(j.get("status"),"未知"))
+
 def display_root():
     root=registry.base_paths()[1]
     configured=os.getenv("TG_HUB_DOWNLOAD_DISPLAY_ROOT","").strip()
@@ -225,6 +256,7 @@ def clear_jobs(scope,ids,busy=None,delete_files=False):
                 try:partial_bytes+=_clean_partial(root,rootfd,jid,kind)
                 except (OSError,ValueError):skipped+=1;continue
                 ready.append(j)
+            outcomes={}
             if delete_files:
                 selected={j["id"] for j in ready}
                 refs={}
@@ -242,20 +274,33 @@ def clear_jobs(scope,ids,busy=None,delete_files=False):
                         else:counts["skipped_files"]+=1
                 for key in set(groups)|set(invalid):
                     if refs.get(key,set())-selected:
-                        counts["retained_shared"]+=1
+                        outcome="retained_shared"
                     elif key in invalid:
-                        counts["skipped_files"]+=1
+                        outcome="skipped_files"
                     else:
-                        counts[_delete_saved(root,rootfd,key,groups[key])]+=1
+                        outcome=_delete_saved(root,rootfd,key,groups[key])
+                    counts[outcome]+=1;outcomes[key]=outcome
+            details=[]
+            outcome_labels={"deleted_files":"已删除保存文件","missing_files":"保存文件已不存在","retained_shared":"其他任务仍引用，保留文件","skipped_files":"无法安全核验，保留文件"}
             for j in ready:
+                row=dict(j);info={}
+                if row["account"]=="link":
+                    link=conn.execute("SELECT info FROM link_jobs WHERE job_id=?",(row["id"],)).fetchone()
+                    try:info=json.loads(link[0]) if link else {}
+                    except (ValueError,TypeError):pass
+                if not delete_files:effect="保留已下载文件"
+                elif row["status"]!="complete":effect="未完成任务，无已保存文件删除"
+                else:effect=outcome_labels.get(outcomes.get(_reference_path(row["path"])),"无法安全核验，保留文件")
+                details.append(job_log_label(row,info)+" · 清除任务记录 · 原状态 "+STATUS_LABELS.get(row["status"],"未知")+" · "+effect)
                 conn.execute("DELETE FROM link_jobs WHERE job_id=?",(j["id"],))
                 conn.execute("DELETE FROM jobs WHERE id=?",(j["id"],))
             cleared=len(ready)
     finally:
         if rootfd is not None:os.close(rootfd)
     if cleared:
-        if delete_files:
+        if len(details)>1 and delete_files:
             db.log("download",f"清除 {cleared} 条任务记录，删除 {counts['deleted_files']} 个文件，保留共享 {counts['retained_shared']} 个，缺失 {counts['missing_files']} 个，未安全核验 {counts['skipped_files']} 个")
-        else:db.log("download",f"清除 {cleared} 条任务记录，保留已下载文件")
+        elif len(details)>1:db.log("download",f"批量清除 {cleared} 条任务记录，保留已下载文件")
+        for detail in details:db.log("download",detail)
     remaining=db.rows("SELECT count(*) n FROM jobs WHERE status IN ('complete','failed','cancelled')")[0]["n"]
     return {"cleared":cleared,"skipped":skipped,"partial_bytes":partial_bytes,"remaining":remaining,**counts}

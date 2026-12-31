@@ -45,6 +45,22 @@ def init(conn):
             tab TEXT PRIMARY KEY,
             cutoff TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS dispatch_log_activity(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            key TEXT NOT NULL UNIQUE REFERENCES dispatch(key) ON DELETE CASCADE,
+            changed TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS dispatch_log_activity_insert AFTER INSERT ON dispatch
+        BEGIN
+            INSERT OR REPLACE INTO dispatch_log_activity(key,changed)
+            VALUES(NEW.key,NEW.created);
+        END;
+        CREATE TRIGGER IF NOT EXISTS dispatch_log_activity_update AFTER UPDATE OF status,error ON dispatch
+        WHEN OLD.status<>NEW.status OR OLD.error<>NEW.error
+        BEGIN
+            INSERT OR REPLACE INTO dispatch_log_activity(key,changed)
+            VALUES(NEW.key,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'));
+        END;
         CREATE INDEX IF NOT EXISTS dispatch_log_kind_date ON dispatch(kind,created);
         CREATE INDEX IF NOT EXISTS dispatch_log_task ON dispatch_log_meta(kind,task_id);
         CREATE INDEX IF NOT EXISTS events_kind_date ON events(kind,date);
@@ -83,7 +99,7 @@ def _cutoff(c, tab):
     return row[0] if row else ""
 
 
-def _automation_sql(tab, selected_alias="selected", visible_alias="visible"):
+def _automation_sql(tab, selected_alias="selected", visible_alias="visible", activity=False):
     """Return a CTE for one automation tab, both dispatch and unique events.
 
     Legacy keys encode rule/task ID before the first following colon. Snapshot
@@ -102,14 +118,17 @@ def _automation_sql(tab, selected_alias="selected", visible_alias="visible"):
     source_join = "LEFT JOIN sources s ON s.chat=r.source" if forward else ""
     deleted_name = "已删除规则" if forward else "已删除任务"
     success = "转发成功" if forward else "定时消息发送成功"
+    activity_join = "LEFT JOIN dispatch_log_activity a ON a.key=d.key" if activity else ""
+    activity_date = "COALESCE(a.changed,d.created)" if activity else "d.created"
     return f"""WITH {selected_alias} AS (
         SELECT d.*,COALESCE(NULLIF(m.task_id,''),{legacy}) task_id,
                m.key snapshot_key,m.name snapshot_name,m.source snapshot_source,
-               m.source_title snapshot_source_title,m.target snapshot_target,m.target_title snapshot_target_title
-        FROM dispatch d LEFT JOIN dispatch_log_meta m ON m.key=d.key
-        WHERE d.kind=? AND (d.created>=? OR d.status='sending')
+               m.source_title snapshot_source_title,m.target snapshot_target,m.target_title snapshot_target_title,
+               {activity_date} log_date
+        FROM dispatch d LEFT JOIN dispatch_log_meta m ON m.key=d.key {activity_join}
+        WHERE d.kind=? AND ({activity_date}>=? OR d.status='sending')
     ), {visible_alias} AS (
-        SELECT 'd:'||d.key id,d.created date,d.kind,d.status,d.task_id,
+        SELECT 'd:'||d.key id,d.log_date date,d.kind,d.status,d.task_id,
             CASE WHEN d.snapshot_key IS NOT NULL THEN d.snapshot_name
                  ELSE COALESCE(NULLIF(r.name,''),CASE WHEN d.task_id<>'' THEN '{deleted_name}' ELSE '自动化任务' END) END name,
             CASE WHEN d.snapshot_key IS NOT NULL THEN d.snapshot_source ELSE {source} END source,
@@ -210,7 +229,7 @@ def event_page(tab="system", start="", end="", status="", task="", page=1, page_
         if tab == "system":
             sql, base_args = _system_sql(), ()
         else:
-            sql, base_args = _automation_sql(tab), (tab, _cutoff(c, tab), tab)
+            sql, base_args = _automation_sql(tab, activity=True), (tab, _cutoff(c, tab), tab)
         total = c.execute(sql + " SELECT COUNT(*) FROM visible" + clause, (*base_args, *args)).fetchone()[0]
         pages = max(1, (total + size - 1) // size)
         page = max(1, min(pages, int(page)))
@@ -231,7 +250,17 @@ def _validate_kind(kind, allow_empty=True):
     return kind
 
 
-def unified_page(kind="", start="", end="", status="", task="", page=1, page_size=50):
+def live_cursor():
+    """Read a workspace snapshot boundary; never delete or update log records."""
+    with db.conn() as c:
+        c.execute("BEGIN")
+        seq = {r["name"]: r["seq"] for r in c.execute(
+            "SELECT name,seq FROM sqlite_sequence WHERE name IN ('events','dispatch_log_activity')")}
+    return {"event":int(seq.get("events",0)), "dispatch":int(seq.get("dispatch_log_activity",0))}
+
+
+def unified_page(kind="", start="", end="", status="", task="", page=1, page_size=50,
+                 live=False, event_after=None, dispatch_after=None):
     """One chronologically merged log stream; legacy event_page remains valid.
 
     A severity filter spans both system events and dispatch outcomes. A
@@ -251,8 +280,18 @@ def unified_page(kind="", start="", end="", status="", task="", page=1, page_siz
         raise ValueError("开始日期不能晚于结束日期")
     size = max(1, min(200, int(page_size)))
     where, args = [], []
-    if kind and kind not in TABS:
+    if kind == "system":
+        where.append("kind<>'download'")
+    elif kind and kind not in TABS:
         where.append("kind=?");args.append(kind)
+    if (event_after is None) != (dispatch_after is None):
+        raise ValueError("实时日志游标不完整")
+    if event_after is not None:
+        if not live or any(type(v) is not int or not 0<=v<2**63 for v in (event_after,dispatch_after)):
+            raise ValueError("实时日志游标无效")
+        where.append("((origin='event' AND CAST(substr(id,3) AS INTEGER)>?) OR "
+                     "(origin='dispatch' AND substr(id,3) IN (SELECT key FROM dispatch_log_activity WHERE id>?)))")
+        args.extend((event_after,dispatch_after))
     if start_at:
         where.append("date>=?");args.append(start_at)
     if end_at:
@@ -275,7 +314,7 @@ def unified_page(kind="", start="", end="", status="", task="", page=1, page_siz
             if kind and kind != tab:
                 continue
             alias = tab + "_visible"
-            ctes.append(_automation_sql(tab, tab + "_selected", alias).removeprefix("WITH "))
+            ctes.append(_automation_sql(tab, tab + "_selected", alias, activity=True).removeprefix("WITH "))
             sources.append("SELECT * FROM " + alias)
             base_args.extend((tab, _cutoff(c, tab), tab))
         sql = "WITH " + ",".join(ctes) + ", visible AS (" + " UNION ALL ".join(sources) + """), graded AS (
@@ -284,11 +323,15 @@ def unified_page(kind="", start="", end="", status="", task="", page=1, page_siz
                           ELSE 'info' END level
             FROM visible
         )"""
-        total = c.execute(sql + " SELECT COUNT(*) FROM graded" + clause, (*base_args,*args)).fetchone()[0]
+        # The initial console is a bounded recent view. Once explicitly
+        # cleared, every new matching row is accessible; history has no cap.
+        visible_query = sql + ", filtered AS (SELECT * FROM graded" + clause + (
+            " ORDER BY date DESC,id DESC LIMIT 100" if live and event_after is None else "") + ")"
+        total = c.execute(visible_query + " SELECT COUNT(*) FROM filtered", (*base_args,*args)).fetchone()[0]
         pages = max(1, (total + size - 1) // size)
         page = max(1, min(pages, int(page)))
         rows = [dict(r) for r in c.execute(
-            sql + " SELECT * FROM graded" + clause + " ORDER BY date DESC,id DESC LIMIT ? OFFSET ?",
+            visible_query + " SELECT * FROM filtered ORDER BY date DESC,id DESC LIMIT ? OFFSET ?",
             (*base_args,*args,size,(page-1)*size))]
         tasks = _tasks(c,kind,sql,base_args) if kind in AUTOMATION_TABS else []
         modules = [r[0] for r in c.execute(
@@ -322,7 +365,7 @@ def _prune(tabs, days):
             previous = _cutoff(c, tab)
             if cutoff > previous:
                 counts[tab] += c.execute("""SELECT COUNT(*) FROM dispatch
-                    WHERE kind=? AND status<>'sending' AND created>=? AND created<?""",
+                    WHERE kind=? AND status<>'sending' AND COALESCE((SELECT changed FROM dispatch_log_activity WHERE key=dispatch.key),created)>=? AND COALESCE((SELECT changed FROM dispatch_log_activity WHERE key=dispatch.key),created)<?""",
                     (tab, previous, cutoff)).fetchone()[0]
                 c.execute("""INSERT INTO log_visibility(tab,cutoff) VALUES(?,?)
                     ON CONFLICT(tab) DO UPDATE SET cutoff=excluded.cutoff""", (tab, cutoff))
@@ -330,8 +373,12 @@ def _prune(tabs, days):
             # statuses, or other metadata used by automation_store.autoLast.
             # A currently sending task remains visible even if its time is old.
             c.execute("""DELETE FROM dispatch_log_meta WHERE kind=? AND key IN
-                (SELECT key FROM dispatch WHERE kind=? AND status<>'sending' AND created<?)""",
+                (SELECT key FROM dispatch WHERE kind=? AND status<>'sending' AND
+                 COALESCE((SELECT changed FROM dispatch_log_activity WHERE key=dispatch.key),created)<?)""",
                 (tab, tab, max(previous, cutoff)))
+            c.execute("""DELETE FROM dispatch_log_activity WHERE changed<? AND key IN
+                (SELECT key FROM dispatch WHERE kind=? AND status<>'sending' AND created<?)""",
+                (max(previous, cutoff),tab,max(previous, cutoff)))
     counts["total"] = sum(counts.values())
     return counts
 
@@ -458,6 +505,6 @@ def maintenance_summary():
             counts[tab + "_logs"] = c.execute("SELECT COUNT(*) FROM events WHERE " + cond, args).fetchone()[0]
             if tab != "system":
                 counts[tab + "_logs"] += c.execute("""SELECT COUNT(*) FROM dispatch
-                    WHERE kind=? AND (created>=? OR status='sending')""", (tab, _cutoff(c, tab))).fetchone()[0]
+                    WHERE kind=? AND (COALESCE((SELECT changed FROM dispatch_log_activity WHERE key=dispatch.key),created)>=? OR status='sending')""", (tab, _cutoff(c, tab))).fetchone()[0]
     counts["visible_logs"] = sum(counts.values())
     return {**counts, **_scan_orphans(), "orphan_age_hours": ORPHAN_AGE_SECONDS // 3600}

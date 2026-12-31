@@ -103,7 +103,8 @@ assert unified["total"] == 71 and len(unified["items"]) == 50 and unified["pages
 assert unified == lm.unified_page("all")
 assert unified["items"] == sorted(unified["items"], key=lambda r:(r["date"],r["id"]), reverse=True)
 assert lm.unified_page(page=2)["total"] == 71 and len(lm.unified_page(page=2)["items"]) == 21
-assert lm.unified_page("system")["total"] == 65
+assert lm.unified_page("system")["total"] == 5
+assert lm.unified_page("download")["total"] == 60
 assert lm.unified_page("account",status="error")["total"] == 1
 assert lm.unified_page("forward",status="warning")["total"] == 2
 assert lm.unified_page("forward",status="info")["total"] == 2
@@ -150,12 +151,12 @@ assert not lm.event_page("schedule", task="old-only")["items"]
 assert not lm.event_page("forward", task="legacy", start="2001-01-01", end="2001-01-01")["items"]
 assert lm.event_page("system", status="error")["total"] == 0  # all visible types now auto-pruned
 db.finish("sched:inflight:2025-01-01", "sent")
-assert not lm.event_page("schedule", task="inflight")["items"]
+assert lm.event_page("schedule", task="inflight")["items"][0]["status"]=="sent"
 lm.maintenance(30, cleanup=False)
-assert not db.rows("SELECT key FROM dispatch_log_meta WHERE task_id='inflight'")
+assert db.rows("SELECT key FROM dispatch_log_meta WHERE task_id='inflight'")
 before = db.rows("SELECT * FROM dispatch ORDER BY key")
 assert lm.prune_logs("forward", 0)["forward"] == 4
-assert lm.event_page("forward")["total"] == 0 and lm.event_page("schedule")["total"] == 2
+assert lm.event_page("forward")["total"] == 0 and lm.event_page("schedule")["total"] == 3
 assert db.rows("SELECT * FROM dispatch ORDER BY key") == before
 assert lm.prune_logs("system", 0)["system"] == 61 and lm.event_page("system")["total"] == 0
 event("archive","module to clear",at=datetime.now(timezone.utc).isoformat())
@@ -209,7 +210,7 @@ archive_file.parent.mkdir(exist_ok=True, parents=True)
 archive_file.write_bytes(b"archive")
 summary=lm.maintenance_summary()
 assert summary["temp_files"]==2 and summary["temp_bytes"]==18,summary
-assert summary["system_logs"]==0 and summary["forward_logs"]==1 and summary["schedule_logs"]==2
+assert summary["system_logs"]==0 and summary["forward_logs"]==1 and summary["schedule_logs"]==3
 r=lm.cleanup_orphans(busy="c"*24)
 assert r["temp_files"]==1 and r["temp_bytes"]==9 and not orphan.exists(),r
 assert busy.exists() and all(x.exists() for x in protected)

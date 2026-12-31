@@ -15,12 +15,13 @@ from app import workspaces as registry
 from app import db as shared_db
 
 MAGIC=b"TGHUB-BACKUP\x01"
+PLAIN_FORMAT="tg-hub-config-credentials"
 MAX_CONFIG=120000
 MAX_FILE=190000
 KEYS=("api_id","api_hash","bot_token","allowed_ids","proxy")
 DC_NETWORKS=tuple(ipaddress.ip_network(x) for x in ("149.154.160.0/20","91.108.0.0/16","2001:b28:f23d::/48","2001:b28:f23f::/48","2001:67c:4e8::/48"))
 def key(password,salt):
-    if not isinstance(password,str) or not 12<=len(password)<=256:raise UserError("备份密码须为 12 至 256 个字符")
+    if not isinstance(password,str) or not password or len(password)>4096:raise UserError("请输入有效的备份密码")
     return hashlib.scrypt(password.encode("utf-8"),salt=salt,n=65536,r=8,p=1,maxmem=128*1024*1024,dklen=32)
 def seal(payload,password):
     plain=json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
@@ -62,6 +63,25 @@ def snapshot():
         for table,cols in (("sources","chat,title,keyword,retention_days"),("rules","id,name,source,target,include,exclude,prefix,source_title,target_title"),("schedules","id,name,target,message,cron,target_title")):
             config[table]=[dict(r) for r in c.execute("SELECT "+cols+" FROM "+table+" ORDER BY "+("chat" if table=="sources" else "id"))]
     return {"format":1,"credentials":values,"personal":personal_session(),"config":config}
+
+def plain_export(payload):
+    validate(payload)
+    envelope={"format":PLAIN_FORMAT,"version":1,"payload":payload}
+    if len(json.dumps(envelope,ensure_ascii=False).encode("utf-8"))>MAX_CONFIG:
+        raise UserError("配置文件超过 120 KB，请先精简配置")
+    return envelope
+
+def plain_import(content):
+    if not isinstance(content,str) or not 1<=len(content.encode("utf-8"))<=MAX_CONFIG:
+        raise UserError("配置文件大小无效")
+    try:
+        envelope=json.loads(content)
+        if not isinstance(envelope,dict) or set(envelope)!={"format","version","payload"} or envelope["format"]!=PLAIN_FORMAT or envelope["version"]!=1:
+            raise ValueError()
+    except (TypeError,ValueError,KeyError):
+        raise UserError("含登录凭证的配置文件格式无效") from None
+    validate(envelope["payload"])
+    return envelope["payload"]
 
 def validate(payload):
     try:

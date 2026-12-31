@@ -57,9 +57,9 @@ async def life(app):
     registry.upgrade_legacy_folder(db.WORKSPACE_ID)
     registry.move_storage(db.WORKSPACE_ID,db,archive_store)
     db.init()
-    db.log("system",f"TG Hub {VERSION} 工作空间服务已启动 · 时区 {db.settings()['timezone']}")
+    db.log("system",f"TG Hub {VERSION} 工作空间服务已启动")
     if os.getenv("TZ") and os.getenv("TZ").strip()!=db.settings()["timezone"]:
-        db.log("system","Compose TZ 配置无效，已使用现有有效时区","warning")
+        db.log("system","Compose TZ 配置无效，已使用默认配置","warning")
     await engine.start()
     try:yield
     finally:
@@ -84,7 +84,7 @@ async def security(request,call_next):
     return response
 @app.exception_handler(RequestValidationError)
 async def validation_error(request,e):
-    if request.url.path.startswith("/api/config/backup/"):
+    if request.url.path.startswith(("/api/config/backup/","/api/config/credentials/")):
         return JSONResponse({"detail":"备份请求内容无效，请检查密码和文件"},status_code=422)
     return await request_validation_exception_handler(request,e)
 @app.exception_handler(UserError)
@@ -92,7 +92,7 @@ async def user_error(request,e):
     if request.method=="POST":
         route=getattr(request.scope.get("route"),"path","")
         kind=next((k for prefix,k in (("/api/sources","archive"),("/api/backfill","archive"),("/api/archive","archive"),("/api/download","download"),("/api/jobs","download"),("/api/rules","forward"),("/api/schedules","schedule"),("/api/account","account"),("/api/settings","config"),("/api/maintenance","maintenance")) if route.startswith(prefix)),None)
-        if kind:
+        if kind and route not in ("/api/download/inspect","/api/jobs/{jid}"):
             try:db.log(kind,f"操作未完成 {route}：{e}","warning")
             except Exception:pass
     return JSONResponse({"detail":str(e)},status_code=400)
@@ -113,7 +113,7 @@ class Login(BaseModel):
     password:str=Field(min_length=1)
 def session_details(csrf):
     cfg=db.admin_credentials()
-    return {"csrf":csrf,"username":cfg["admin_username"],"password_is_default":cfg["password_is_default"]}
+    return {"csrf":csrf,"username":cfg["admin_username"],"password_is_default":cfg["password_is_default"],"timezone":shared_db.settings()["timezone"]}
 @app.post("/api/login")
 async def login(body:Login,request:Request):
     addr=request.client.host
@@ -233,7 +233,7 @@ async def get_settings(csrf=Depends(auth)):return public_config()
 @app.post("/api/settings")
 async def save_settings(body:Settings,csrf=Depends(auth)):
     data=body.model_dump(exclude_none=True);old=db.settings()
-    if "timezone" in data and os.getenv("TZ","").strip():
+    if "timezone" in data:
         if data["timezone"]!=old["timezone"]:raise UserError("执行时区由 Docker Compose 的 TZ 配置决定")
         data.pop("timezone")
     if "automation_log_retention_days" in data and "log_retention_days" not in data:data["log_retention_days"]=data["automation_log_retention_days"]
@@ -617,7 +617,6 @@ async def queue(body:DownloadRequest,csrf=Depends(auth)):
     if not p or time.monotonic()-p["time"]>600:raise UserError("预览已过期，请重新解析")
     v=p["value"];chosen=set(body.kinds)
     jobs=await engine.queue_preview(v,chosen)
-    for j in jobs:db.log("download",f"下载提交 {j['id'][:12]}：{j.get('name','附件')} · 状态 {j['status']}")
     return {"jobs":jobs}
 @app.get("/api/jobs")
 async def jobs(status:str="",page:int|None=None,page_size:int|None=None,csrf=Depends(auth)):
@@ -648,11 +647,14 @@ async def job_action(jid:str,body:JobAction,csrf=Depends(auth)):
     mapping={"pause":("paused",("running","queued")),"resume":("queued",("paused","failed")),"cancel":("cancelled",("running","queued","paused","failed"))}
     if body.action not in mapping:raise UserError("不支持的操作")
     target,states=mapping[body.action]
-    before=db.rows("SELECT name FROM jobs WHERE id=?",(jid,))
+    before=db.rows("SELECT * FROM jobs WHERE id=?",(jid,))
     count=db.write("UPDATE jobs SET status=?,updated=? WHERE id=? AND status IN ("+",".join("?" for _ in states)+")",(target,db.utcnow(),jid,*states))
-    if not count:raise UserError("任务当前无法执行此操作")
     action_label={"pause":"暂停","resume":"继续或重试","cancel":"取消"}[body.action]
-    db.log("download",f"下载任务 {jid[:12]} {action_label}：{before[0]['name'] if before else '附件'}")
+    if not count:
+        if before:db.log("download",download_queue.job_log_label(before[0])+" · "+action_label+"未执行 · 当前状态 "+download_queue.STATUS_LABELS.get(before[0]["status"],"未知"),"warning")
+        else:db.log("download","下载任务不存在，无法执行"+action_label,"warning")
+        raise UserError("任务当前无法执行此操作")
+    if before:db.log("download",download_queue.job_log_label(before[0])+" · "+action_label+" · "+download_queue.STATUS_LABELS.get(before[0]["status"],"未知")+" → "+download_queue.STATUS_LABELS.get(target,"未知")+" · 已保存 "+download_queue.file_size(before[0]["bytes"]))
     return {"ok":True}
 class Rule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);source:str;target:str;include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);prefix:str=Field(default="",max_length=300);enabled:bool=False
@@ -777,18 +779,21 @@ async def schedule_delete(sid:str,csrf=Depends(auth)):
 async def events(csrf=Depends(auth)):
     return {"events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 200"),"dispatch":db.rows("SELECT * FROM dispatch ORDER BY created DESC LIMIT 100")}
 @app.get("/api/logs")
-async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",kind:str|None=None,csrf=Depends(auth)):
+async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",kind:str|None=None,live:bool=False,event_after:int|None=None,dispatch_after:int|None=None,csrf=Depends(auth)):
     try:
-        data=log_maintenance.unified_page(kind,start,end,status,task,page,page_size) if kind is not None else log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
+        data=log_maintenance.unified_page(kind,start,end,status,task,page,page_size,live,event_after,dispatch_after) if kind is not None else log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
         return {**data,"retention_days":db.settings()["log_retention_days"]}
     except ValueError as e:raise UserError(str(e))
+@app.get("/api/logs/cursor")
+async def logs_cursor(csrf=Depends(auth)):
+    return log_maintenance.live_cursor()
 class LogPrune(BaseModel):
     tab:str="all"
     days:int=Field(default=365,ge=0,le=3650)
 @app.post("/api/logs/prune")
 async def log_prune(body:LogPrune,csrf=Depends(auth)):
-    try:return await asyncio.to_thread(log_maintenance.prune_logs,body.tab,body.days)
-    except ValueError as e:raise UserError(str(e))
+    # Older open browser tabs must not erase history after the console redesign.
+    raise UserError("清理日志已改为仅清空实时显示，请刷新页面")
 @app.get("/api/maintenance")
 async def maintenance_info(csrf=Depends(auth)):
     return await asyncio.to_thread(log_maintenance.maintenance_summary)
@@ -824,9 +829,52 @@ async def import_apply(body:ConfigImport,csrf=Depends(auth)):
     from .migration import apply
     return apply(body.content)
 
+class CredentialConfigExport(BaseModel):
+    confirm:bool=False
+    password:str=Field(min_length=1,max_length=4096)
+class CredentialConfigRestore(BaseModel):
+    confirm:bool=False
+    content:str=Field(min_length=1,max_length=190000)
+def verify_credential_config(body,request):
+    # Require an authenticated administrator and explicit confirmation.
+    # Never move credentials over cleartext LAN HTTP.
+    if not body.confirm:raise HTTPException(400,"请确认登录凭证的敏感操作")
+    if not secure_login_cookie(request) and request.url.hostname not in ("127.0.0.1","localhost","::1"):
+        raise HTTPException(400,"请通过 HTTPS 页面操作含登录凭证的配置")
+    creds=shared_db.admin_credentials()
+    if creds["password_is_default"]:raise HTTPException(400,"请先在个人信息中修改默认管理员密码")
+    if not shared_db.session(request.cookies.get("tghub_session","")):
+        raise HTTPException(401,"请重新登录")
+    return creds
+@app.post("/api/config/credentials/export")
+async def credential_config_export(body:CredentialConfigExport,request:Request,csrf=Depends(auth)):
+    from . import credential_backup as backup
+    async with backup_lock:
+        verify_credential_config(body,request)
+        creds=await verify_backup_admin(body,request)
+        async with engine.lock:
+            recheck_backup_admin(creds,request)
+            result=backup.plain_export(backup.snapshot())
+        db.log("config","导出含 Telegram 登录凭证的明文配置")
+        return result
+@app.post("/api/config/credentials/restore")
+async def credential_config_restore(body:CredentialConfigRestore,request:Request,csrf=Depends(auth)):
+    from . import credential_backup as backup
+    async with backup_lock:
+        creds=verify_credential_config(body,request)
+        if not backup.empty_workspace():raise UserError("请新增一个未配置的 Telegram 工作空间，再导入含凭证的配置")
+        payload=backup.plain_import(body.content)
+        async with engine.lock:
+            recheck_backup_admin(creds,request)
+            try:result=backup.restore(payload)
+            except (OSError,sqlite3.Error):
+                raise UserError("导入未完成，请检查存储权限后重试") from None
+        db.log("config","导入含登录凭证的配置，所有连接与任务保持关闭")
+        return result
+
 class CredentialBackupExport(BaseModel):
     password:str=Field(min_length=1,max_length=4096)
-    backup_password:str=Field(min_length=12,max_length=256)
+    backup_password:str=Field(min_length=1,max_length=4096)
 class CredentialBackupRestore(CredentialBackupExport):
     content:str=Field(min_length=1,max_length=190000)
 backup_attempts={}

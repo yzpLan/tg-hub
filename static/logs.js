@@ -1,8 +1,7 @@
 "use strict";
 // One retained log stream, compact severity/type controls, shared pagination.
 const LOG_LEVELS=[["","全部"],["info","信息"],["warning","警告"],["error","错误"]];
-const LOG_PRIMARY_TYPES=[["","全部类型"],["system","系统运行（全部模块）"],["forward","自动转发"],["schedule","定时任务"]];
-const LOG_MODULES=["account","archive","download","maintenance","workspace"];
+const LOG_PRIMARY_TYPES=[["","全部日志"],["system","系统日志"],["schedule","定时任务日志"],["forward","转发日志"],["download","下载日志"]];
 function logStatus(value){
  const names={info:"信息",warning:"警告",error:"错误",sent:"成功",uncertain:"结果待确认",sending:"执行中",failed:"失败"};
  const tone=value==="sent"||value==="info"?"ok":value==="warning"||value==="uncertain"?"log-warning":["error","failed"].includes(value)?"bad":"";
@@ -25,32 +24,28 @@ function logContext(x){
  if(x.origin==="dispatch")bits.push('<span>执行：'+logStatus(x.status)+'</span>');
  return bits.length?'<div class="log-context">'+bits.join("")+'</div>':"";
 }
-function logTypeOptions(modules){
- const fixed=new Set(LOG_PRIMARY_TYPES.map(([k])=>k));
- const extra=[...new Set([...LOG_MODULES,...(modules||[])])].filter(k=>k&&!fixed.has(k));
- return [...LOG_PRIMARY_TYPES,...extra.map(k=>[k,logKind(k)])];
+function logCategory(kind){
+ return ["forward","schedule","download"].includes(kind)?kind:"system";
+}
+function logCategoryCell(kind){
+ const category=logCategory(kind),label=LOG_PRIMARY_TYPES.find(([key])=>key===category)?.[1]||"系统日志";
+ return esc(label)+(category==="system"&&kind!=="system"?'<div class="hint log-module">'+esc(logKind(kind))+'</div>':"");
 }
 async function renderLogs(n){
- const prefix="log",initialKind=["system","forward","schedule",...LOG_MODULES,"auth","config","bot","telegram"].includes(logTab)?logTab:"";
+ const prefix="log",initialKind=LOG_PRIMARY_TYPES.some(([k])=>k===logTab)?logTab:"";
  let size=Math.max(1,Math.min(200,Math.trunc(Number(stateGet("log-page-size",50)))||50));
- let current=1,pages=1,summary=null,busy=false,seq=0,signature="",tz="Asia/Shanghai",level="";
- let applied={kind:initialKind,start:"",end:"",status:"",task:""},typeSignature="",taskSignature="";
+ let current=1,pages=1,summary=null,busy=false,seq=0,signature="",tz=appTimezone,level="",history=false,clearing=false;
+ let cursor=stateGet("log-live-cursor",null);
+ if(!cursor||!Number.isSafeInteger(cursor.event)||!Number.isSafeInteger(cursor.dispatch)||cursor.event<0||cursor.dispatch<0)cursor=null;
+ let applied={kind:initialKind,start:"",end:"",status:"",task:""},taskSignature="";
  const $l=id=>$("#log-"+id);
  const dateFilters='<div id="log-advanced" class="hidden"><div class="filters"><label class="field">日期范围<select id="log-range" aria-label="选择日期范围">'+archiveRangeOptions("all")+'</select></label><label class="field hidden" id="log-task-wrap">自动化任务<select id="log-task" aria-label="筛选任务"><option value="">全部任务</option></select></label><label class="field hidden" id="log-start-wrap">开始日期<input id="log-start" type="date" aria-label="开始日期"></label><label class="field hidden" id="log-end-wrap">结束日期<input id="log-end" type="date" aria-label="结束日期"></label></div><div class="toolbar"><button id="log-search" class="primary" type="submit">应用筛选</button><button id="log-reset-date" type="button">重置日期</button><span id="log-date-note" class="hint"></span></div></div>';
- const toolbar='<div class="log-toolbar"><h2 class="log-toolbar-title">实时日志</h2><div class="log-level-toolbar" role="group" aria-label="日志级别">'+LOG_LEVELS.map(([k,v])=>'<button type="button" data-log-level="'+k+'" aria-pressed="'+(k===""?"true":"false")+'" class="'+(k===""?"active":"")+'">'+esc(v)+'</button>').join("")+'</div><select id="log-type" aria-label="日志类型">'+logTypeOptions([]).map(([k,v])=>'<option value="'+esc(k)+'">'+esc(v)+'</option>').join("")+'</select><button type="button" id="log-filters-toggle" aria-expanded="false" aria-controls="log-advanced">日期 / 任务</button><span class="spacer"></span><button type="button" id="log-prune" class="danger">清理日志</button><button type="button" id="log-view-all" class="primary">查看全部</button></div>';
+ const toolbar='<div class="log-toolbar"><h2 class="log-toolbar-title">实时日志</h2><div class="log-level-toolbar" role="group" aria-label="日志级别">'+LOG_LEVELS.map(([k,v])=>'<button type="button" data-log-level="'+k+'" aria-pressed="'+(k===""?"true":"false")+'" class="'+(k===""?"active":"")+'">'+esc(v)+'</button>').join("")+'</div><select id="log-type" aria-label="日志类型">'+LOG_PRIMARY_TYPES.map(([k,v])=>'<option value="'+esc(k)+'">'+esc(v)+'</option>').join("")+'</select><button type="button" id="log-filters-toggle" aria-expanded="false" aria-controls="log-advanced">日期 / 任务</button><span class="spacer"></span><button type="button" id="log-prune" title="仅清空实时显示，不删除历史">清理日志</button><button type="button" id="log-view-all" class="primary">查看历史</button></div>';
  if(!put(n,'<section class="card log-panel"><div class="card-content"><form id="log-filter">'+toolbar+dateFilters+'</form><div id="log-result" class="hint" aria-live="polite"></div><div id="log-table"></div>'+listPager(prefix,size)+'</div></section>'+listScrollTools(prefix)))return;
  bindListScroll(prefix);
  $l("type").value=initialKind;
  function displayLevels(){
   for(const b of document.querySelectorAll("[data-log-level]")){b.classList.toggle("active",b.dataset.logLevel===level);b.setAttribute("aria-pressed",String(b.dataset.logLevel===level))}
- }
- function drawTypes(modules){
-  const el=$l("type"),old=el.value,opts=logTypeOptions(modules),next=JSON.stringify(opts);
-  if(next===typeSignature||document.activeElement===el||isSelectMenuOpen())return;
-  typeSignature=next;el.replaceChildren();
-  for(const [key,label] of opts)el.add(new Option(label,key));
-  if(old&&!opts.some(([key])=>key===old))el.add(new Option(logKind(old),old));
-  el.value=old;
  }
  function drawTasks(rows){
   const el=$l("task"),old=el.value,kind=$l("type").value,enabled=kind==="forward"||kind==="schedule";
@@ -67,7 +62,7 @@ async function renderLogs(n){
  function dateNote(){
   const a=$l("start").value,b=$l("end").value,range=$l("range").value;
   const detail=range==="all"?"不限日期":a&&b?(a===b?a:a+" 至 "+b):a?"自 "+a:b?"截至 "+b:"不限日期";
-  $l("date-note").textContent=detail+" · 时区 "+tz;
+  $l("date-note").textContent=detail;
  }
  function markAdvanced(){
   const active=Boolean(applied.start||applied.end||applied.task);
@@ -79,24 +74,26 @@ async function renderLogs(n){
  }
  function draw(){
   if(!summary)return;
-  $l("result").textContent="共 "+summary.total+" 条日志 · 当前页 "+summary.items.length+" 条";
+  $l("result").textContent=(history?"共 ":cursor?"清空后新增 ":"最近 ")+summary.total+" 条日志 · 当前页 "+summary.items.length+" 条";
   $l("page").textContent="第 "+current+" / "+pages+" 页";
   $l("prev").disabled=current<=1;$l("next").disabled=current>=pages;$l("jump").max=pages;
   if(document.activeElement!==$l("jump"))$l("jump").value=current;
-  drawTypes(summary.modules||[]);drawTasks(summary.tasks||[]);
+  drawTasks(summary.tasks||[]);
   const heads=["级别","时间","类型","详情"];
   const cell=(label,content,cls="")=>'<td data-label="'+label+'" class="wrap '+cls+'">'+content+'</td>';
   $l("table").innerHTML=summary.items.length?'<div class="table-wrap log-table log-unified-table"><table><thead><tr>'+heads.map(h=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+summary.items.map(x=>{
     const severity=x.level||(["warning","uncertain"].includes(x.status)?"warning":["error","failed"].includes(x.status)?"error":"info");
-    return '<tr>'+cell("级别",logStatus(severity))+cell("时间",esc(logDate(x.date,tz)))+cell("类型",esc(logKind(x.kind)))+cell("详情",'<div class="log-detail">'+esc(x.detail||"—")+'</div>'+logContext(x))+'</tr>';
-   }).join("")+'</tbody></table></div>':empty("暂无匹配日志");
+    return '<tr>'+cell("级别",logStatus(severity))+cell("时间",esc(logDate(x.date,tz)))+cell("类型",logCategoryCell(x.kind))+cell("详情",'<div class="log-detail">'+esc(x.detail||"—")+'</div>'+logContext(x))+'</tr>';
+   }).join("")+'</tbody></table></div>':empty(history?"暂无匹配日志":cursor?"等待新日志…":"暂无实时日志");
   dateNote();markAdvanced();
  }
  async function load(force=false){
-  if(n!==refreshVersion||(!force&&busy))return;
+  if(n!==refreshVersion||(!force&&(busy||clearing)))return;
   const stamp=++seq;busy=true;
   try{
-   const data=await api("/logs?"+new URLSearchParams({page:current,page_size:size,...applied}));
+   const params={page:current,page_size:size,...applied};
+   if(!history){params.live="true";if(cursor){params.event_after=cursor.event;params.dispatch_after=cursor.dispatch}}
+   const data=await api("/logs?"+new URLSearchParams(params));
    if(n!==refreshVersion||stamp!==seq)return;
    summary=data;current=data.page;pages=data.pages;tz=data.timezone||tz;
    const next=JSON.stringify(data);if(force||next!==signature){signature=next;draw()}
@@ -129,23 +126,35 @@ async function renderLogs(n){
  $l("filter").onsubmit=e=>{e.preventDefault();preset();search()};
  bindButtons("[data-log-level]",d=>{level=d.logLevel;displayLevels();search()});
  $l("type").onchange=()=>{$l("task").replaceChildren(new Option("全部任务",""));taskSignature="";drawTasks([]);search()};
- $l("type").onblur=()=>{if(summary)drawTypes(summary.modules||[])};
  $l("task").onchange=search;$l("task").onblur=()=>{if(summary)drawTasks(summary.tasks||[])};
  $l("range").onchange=()=>{preset();if($l("range").value!=="custom")search()};
  $l("start").onchange=dateNote;$l("end").onchange=dateNote;
  $l("reset-date").onclick=()=>{$l("range").value="all";$l("task").value="";preset();search()};
  $l("filters-toggle").onclick=()=>setAdvanced($l("advanced").classList.contains("hidden"));
- $l("view-all").onclick=()=>{
-  level="";displayLevels();$l("type").value="";$l("task").value="";$l("range").value="all";
-  preset();setAdvanced(false);search();
- };
- $l("prune").onclick=()=>{
-  const chosen=$l("type").value;
-  const options=logTypeOptions(summary?.modules||[]).map(([k,v])=>'<option value="'+esc(k||"all")+'" '+(k===chosen?"selected":"")+'>'+esc(k?v:"全部日志")+'</option>').join("");
-  archiveModal("清理日志",'<p>按选定类型清理当前账号日志，不受当前级别、日期或任务筛选限制。自动化去重键和最后执行状态保留，不会删除配置、下载文件、Telegram 会话或聊天归档。</p><label class="field">日志类型<select name="tab">'+options+'</select></label><label class="field">清理范围<select name="days"><option value="0">全部已结束日志</option><option value="365">超过 365 天</option><option value="30">超过 30 天</option><option value="7">超过 7 天</option><option value="1">超过 1 天</option></select></label><p class="hint">正在执行中的任务记录不会被清理。本操作无法恢复日志显示。</p>',"确认清理",async d=>{
-    const r=await api("/logs/prune",{tab:d.tab,days:Number(d.days)});toast("已清理 "+Number(r.total||0)+" 条日志");current=1;await load(true);
-  },true)
+ function switchMode(){
+  history=!history;current=1;summary=null;signature="";
+  document.querySelector(".log-toolbar-title").textContent=history?"历史日志":"实时日志";
+  $l("view-all").textContent=history?"返回实时":"查看历史";
+  $l("prune").classList.toggle("hidden",history);
+  setAdvanced(false);$l("task").value="";$l("range").value="all";preset();taskSignature="";
+  $l("table").innerHTML=empty("正在加载日志…");$l("result").textContent="";
+  search();
+ }
+ $l("view-all").onclick=()=>{if(!clearing)switchMode()};
+ $l("prune").onclick=async()=>{
+  if(history||clearing)return;
+  clearing=true;$l("prune").disabled=true;$l("view-all").disabled=true;seq++;busy=false;
+  try{
+   const boundary=await api("/logs/cursor");
+   if(n!==refreshVersion)return;
+   if(!Number.isSafeInteger(boundary.event)||!Number.isSafeInteger(boundary.dispatch))throw Error("无法读取实时日志游标");
+   cursor=boundary;stateSet("log-live-cursor",cursor);
+   current=1;summary=null;signature="";
+   $l("table").innerHTML=empty("等待新日志…");$l("result").textContent="清空后新增 0 条日志";
+   toast("已清空实时显示，历史日志保留");await load(true);
+  }catch(e){if(n===refreshVersion)toast(e.message)}
+  finally{clearing=false;if(n===refreshVersion){$l("prune").disabled=false;$l("view-all").disabled=false}}
  };
  await load(true);
- if(n===refreshVersion)timer=setInterval(()=>{if(current===1&&document.visibilityState==="visible"&&!document.querySelector("dialog[open]")&&!isSelectMenuOpen())load().catch(()=>{})},5000);
+ if(n===refreshVersion)timer=setInterval(()=>{if(!history&&!clearing&&current===1&&document.visibilityState==="visible"&&!document.querySelector("dialog[open]")&&!isSelectMenuOpen())load().catch(()=>{})},5000);
 }

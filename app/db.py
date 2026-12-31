@@ -104,12 +104,11 @@ def settings():
         global_cfg=shared.settings()
         for k in (*GLOBAL_KEYS,"admin_username","admin_avatar","password_is_default"):
             result[k]=global_cfg[k]
-    # Compose TZ is authoritative when supplied; the stored zone is a
-    # backwards-compatible fallback for older standalone installations.
-    env_tz=os.getenv("TZ","").strip()
-    if env_tz:
-        try:ZoneInfo(env_tz);result["timezone"]=env_tz
-        except (ValueError,KeyError):pass
+    # Compose TZ is authoritative. Historical database settings never
+    # override the deployment environment or the standard fallback.
+    env_tz=os.getenv("TZ","").strip() or "Asia/Shanghai"
+    try:ZoneInfo(env_tz);result["timezone"]=env_tz
+    except (ValueError,KeyError):result["timezone"]="Asia/Shanghai"
     return result
 def save_settings(data):
     if WORKSPACE_ID!="main":
