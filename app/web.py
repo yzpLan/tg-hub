@@ -1,10 +1,12 @@
-import asyncio, base64, binascii, html, io, json, os, re, time, secrets
+import asyncio, base64, binascii, html, io, json, os, re, time, secrets, sqlite3
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request, Depends, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -55,6 +57,9 @@ async def life(app):
     registry.upgrade_legacy_folder(db.WORKSPACE_ID)
     registry.move_storage(db.WORKSPACE_ID,db,archive_store)
     db.init()
+    db.log("system",f"TG Hub {VERSION} 工作空间服务已启动 · 时区 {db.settings()['timezone']}")
+    if os.getenv("TZ") and os.getenv("TZ").strip()!=db.settings()["timezone"]:
+        db.log("system","Compose TZ 配置无效，已使用现有有效时区","warning")
     await engine.start()
     try:yield
     finally:
@@ -77,8 +82,20 @@ async def security(request,call_next):
     response.headers["Cache-Control"]="no-store, no-cache, must-revalidate"
     response.headers["X-TG-Hub-Version"]=VERSION
     return response
+@app.exception_handler(RequestValidationError)
+async def validation_error(request,e):
+    if request.url.path.startswith("/api/config/backup/"):
+        return JSONResponse({"detail":"备份请求内容无效，请检查密码和文件"},status_code=422)
+    return await request_validation_exception_handler(request,e)
 @app.exception_handler(UserError)
-async def user_error(request,e):return JSONResponse({"detail":str(e)},status_code=400)
+async def user_error(request,e):
+    if request.method=="POST":
+        route=getattr(request.scope.get("route"),"path","")
+        kind=next((k for prefix,k in (("/api/sources","archive"),("/api/backfill","archive"),("/api/archive","archive"),("/api/download","download"),("/api/jobs","download"),("/api/rules","forward"),("/api/schedules","schedule"),("/api/account","account"),("/api/settings","config"),("/api/maintenance","maintenance")) if route.startswith(prefix)),None)
+        if kind:
+            try:db.log(kind,f"操作未完成 {route}：{e}","warning")
+            except Exception:pass
+    return JSONResponse({"detail":str(e)},status_code=400)
 @app.get("/healthz")
 async def health():return {"ok":True,"version":VERSION}
 def auth_session(request:Request):
@@ -154,7 +171,7 @@ async def save_admin_profile(body:ProfileChange,request:Request,csrf=Depends(aut
         r=JSONResponse(result);r.delete_cookie("tghub_session",path="/");return r
     return {**result,**await admin_profile(csrf)}
 def public_config():
-    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None);cfg.pop("archive_file_stats_v1",None)
+    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None);cfg.pop("archive_file_stats_v1",None);cfg.pop("log_maintenance_last_day",None)
     for key in ("api_hash","bot_token","proxy"):
         cfg[key+"_configured"]=bool(cfg.pop(key,None))
     return cfg
@@ -199,7 +216,10 @@ async def dashboard(csrf=Depends(auth)):
     try:disk=shutil.disk_usage(root)
     except OSError:disk=shutil.disk_usage(registry.base_paths()[1])
     return {"stats":stats,"engine":engine.state(),"config":public_config(),"disk":{"free":disk.free,"total":disk.total},
-            "events":db.rows("SELECT * FROM events WHERE kind<>'archive' OR level IN ('warning','error') OR detail LIKE '历史同步%' ORDER BY id DESC LIMIT 10")}
+            "events":db.rows("""SELECT * FROM events WHERE level IN ('warning','error') OR
+              (kind IN ('account','auth','config','maintenance','system') AND level='info') OR
+              (kind IN ('archive','download','forward','schedule') AND (detail LIKE '%完成%' OR detail LIKE '%成功%' OR detail LIKE '%已保存%' OR detail LIKE '%已删除%'))
+              ORDER BY id DESC LIMIT 10""")}
 class Settings(BaseModel):
     api_id:int|None=None
     api_hash:str|None=Field(default=None,max_length=64)
@@ -207,12 +227,16 @@ class Settings(BaseModel):
     allowed_ids:list[int]|None=None
     proxy:str|None=Field(default=None,max_length=512)
     user_enabled:bool|None=None;bot_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
-    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096);automation_log_retention_days:int|None=Field(default=None,ge=0,le=3650)
+    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096);automation_log_retention_days:int|None=Field(default=None,ge=0,le=3650);log_retention_days:int|None=Field(default=None,ge=0,le=3650)
 @app.get("/api/settings")
 async def get_settings(csrf=Depends(auth)):return public_config()
 @app.post("/api/settings")
 async def save_settings(body:Settings,csrf=Depends(auth)):
     data=body.model_dump(exclude_none=True);old=db.settings()
+    if "timezone" in data and os.getenv("TZ","").strip():
+        if data["timezone"]!=old["timezone"]:raise UserError("执行时区由 Docker Compose 的 TZ 配置决定")
+        data.pop("timezone")
+    if "automation_log_retention_days" in data and "log_retention_days" not in data:data["log_retention_days"]=data["automation_log_retention_days"]
     for secret in ("api_hash","bot_token","proxy"):
         if secret in data and not data[secret]:data.pop(secret)
     merged={**old,**data}
@@ -233,7 +257,12 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
     if merged["bot_token"]:
         try:registry.claim_bot(db.WORKSPACE_ID,merged["bot_token"])
         except registry.WorkspaceError as e:raise UserError(str(e))
-    db.save_settings(data);return public_config()
+    db.save_settings(data)
+    for key,kind,label in (("forward_enabled","forward","自动转发总开关"),("schedule_enabled","schedule","定时任务总开关"),("user_enabled","account","个人账号开关"),("bot_enabled","account","机器人开关")):
+        if key in data and old.get(key)!=data[key]:db.log(kind,label+"："+("已开启" if data[key] else "已关闭"))
+    if "log_retention_days" in data and old.get("log_retention_days")!=data["log_retention_days"]:db.log("config",f"应用日志保留设置：{data['log_retention_days']} 天（0=永久）")
+    if any(k in data and old.get(k)!=data[k] for k in ("api_id","api_hash","bot_token","proxy","allowed_ids")):db.log("account","Telegram 账号或机器人连接配置已更新")
+    return public_config()
 @app.post("/api/account/logout-user")
 async def logout_user(csrf=Depends(auth)):
     if history_active:raise UserError("历史同步正在运行，请稍后退出")
@@ -255,7 +284,13 @@ class TestBot(BaseModel):
 @app.post("/api/account/test-bot")
 async def test_bot_connection(body:TestBot,csrf=Depends(auth)):return await engine.test_bot_connection(body.user_id)
 @app.get("/api/dialogs")
-async def dialogs(csrf=Depends(auth)):return await engine.dialogs()
+async def dialogs(csrf=Depends(auth)):return engine.cached_dialogs()
+@app.post("/api/dialogs/refresh")
+async def refresh_dialogs(csrf=Depends(auth)):
+    try:return await engine.dialogs()
+    except UserError as e:
+        db.log("account",f"刷新会话缓存失败：{e}","warning")
+        raise
 class Source(BaseModel):
     ref:str=Field(min_length=1,max_length=512)
     title:str=Field(default="",max_length=150)
@@ -352,6 +387,7 @@ async def source_add(body:Source,csrf=Depends(auth)):
     v=await engine.resolve(body.ref)
     n=db.write("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled,retention_days,archive_started_at) VALUES(?,?,?,0,?,'')",(v["chat"],body.title.strip() or v["title"],body.keyword,archive_store.default_days()))
     if not n:raise UserError("该来源已存在，请在列表中编辑")
+    db.log("archive",f"添加来源：{body.title.strip() or v['title']} ({v['chat']})，默认暂停")
     return v
 @app.post("/api/sources/{chat}/edit")
 async def source_edit(chat:str,body:SourceEdit,csrf=Depends(auth)):
@@ -359,6 +395,7 @@ async def source_edit(chat:str,body:SourceEdit,csrf=Depends(auth)):
     if not db.write("UPDATE sources SET title=?,keyword=?,retention_days=? WHERE chat=?",(body.title.strip(),body.keyword,body.retention_days,chat)):raise UserError("来源不存在")
     await asyncio.to_thread(archive_store.clean_retention)
     await asyncio.to_thread(archive_store.flush,100)
+    db.log("archive",f"来源设置已保存：{body.title.strip()} ({chat})，保留 {body.retention_days} 天")
     return {"ok":True}
 @app.post("/api/sources/{chat}/toggle")
 async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
@@ -377,13 +414,19 @@ async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
             c.execute("UPDATE sources SET enabled=1,last_id=?,archive_started_at=?,last_error='',last_checked_at='' WHERE chat=? AND enabled=0",(checkpoint,generation,chat))
     elif not body.enabled:
         db.write("UPDATE sources SET enabled=0,last_error='' WHERE chat=?",(chat,))
+    if bool(current[0]["enabled"])!=body.enabled:db.log("archive",f"来源{'已启用' if body.enabled else '已暂停'}：{current[0]['title']} ({chat})")
     return {"ok":True}
+@app.post("/api/sources/{chat}/retry")
+async def retry_source(chat:str,csrf=Depends(auth)):
+    return await engine.retry_archive_source(chat)
 @app.post("/api/sources/{chat}/remove")
 async def source_remove(chat:str,body:RemoveSource,csrf=Depends(auth)):
+    before=db.rows("SELECT title FROM sources WHERE chat=?",(chat,))
     n=archive_store.remove_source(chat,body.erase)
     if n is None:raise UserError("来源不存在")
     if n=="busy":raise UserError("此会话有正在运行的历史任务，请完成后再清理")
     if body.erase:await asyncio.to_thread(archive_store.flush,500)
+    db.log("archive",f"来源已移除：{before[0]['title'] if before else chat} ({chat})，{'清理本地记录 '+str(n)+' 条' if body.erase else '保留已有归档'}")
     return {"ok":True,"deleted_records":n}
 class SourceBatch(BaseModel):
     chats:list[str]=Field(min_length=1,max_length=300)
@@ -417,7 +460,12 @@ async def batch_sources(body:SourceBatch,csrf=Depends(auth)):
         except Exception as ex:results.append({"chat":chat,"ok":False,"error":"操作失败："+type(ex).__name__})
     if body.action=="retention":await asyncio.to_thread(archive_store.clean_retention)
     if body.action in ("retention","clear","remove"):await asyncio.to_thread(archive_store.flush,500)
-    return {"results":results,"success":sum(x["ok"] for x in results),"failed":sum(not x["ok"] for x in results)}
+    success=sum(x["ok"] for x in results);failed=len(results)-success
+    labels={"enable":"开启","pause":"暂停","retention":"设置保留期","clear":"清理实时归档","remove":"移除"}
+    db.log("archive",f"批量{labels[body.action]}来源：成功 {success}，失败 {failed}","warning" if failed else "info")
+    for x in results:
+        if not x["ok"]:db.log("archive",f"批量操作失败 来源 {x['chat']}：{x.get('error','未知错误')}","warning")
+    return {"results":results,"success":success,"failed":failed}
 
 def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
     args=[];where=["NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid)"]
@@ -476,6 +524,8 @@ class Backfill(BaseModel):
     chat:str;start:date;end:date;limit:int=Field(default=5000,ge=1,le=10000)
 async def launch_history(task):
     jid=task["id"]
+    label=f"历史同步任务 {jid[:12]} · {task['title']} ({task['chat']})"
+    db.log("archive",f"{label} 开始，日期 {task['start']} 至 {task['end']}，扫描上限 {task['scan_limit']} 条")
     result=dict(archive_store.STAT_DEFAULT)
     last=0
     def progress(p):
@@ -490,10 +540,13 @@ async def launch_history(task):
             if not archive_store.pending(jid):break
             if not await asyncio.to_thread(archive_store.flush,100,jid):break
         archive_store.update_task(jid,result,"complete")
+        db.log("archive",f"{label} 完成：扫描 {result.get('scanned',0)} 条，新增 {result.get('new',0)}，已存在 {result.get('existing',0)}；待写文件 {archive_store.pending(jid)}")
     except asyncio.CancelledError:
-        archive_store.update_task(jid,result,"interrupted","同步已中断，可重新同步");raise
+        archive_store.update_task(jid,result,"interrupted","同步已中断，可重新同步");db.log("archive",f"{label} 中断，可重新同步","warning");raise
     except Exception as ex:
-        archive_store.update_task(jid,result,"failed",str(ex) if isinstance(ex,UserError) else "同步失败（"+type(ex).__name__+"）")
+        detail=db.safe_log_detail(str(ex) if isinstance(ex,UserError) else "同步失败（"+type(ex).__name__+"）")
+        archive_store.update_task(jid,result,"failed",detail)
+        db.log("archive",f"{label} 失败：{detail}；已扫描 {result.get('scanned',0)} 条","error")
     finally:
         history_active.pop(jid,None)
 @app.post("/api/backfill")
@@ -504,7 +557,9 @@ async def backfill(body:Backfill,csrf=Depends(auth)):
     src=db.rows("SELECT title,keyword FROM sources WHERE chat=?",(body.chat,))
     if not src:raise UserError("请选择一个已添加的来源")
     task,created=archive_store.create_task_once(body.chat,src[0]["title"],src[0]["keyword"],str(body.start),str(body.end),body.limit)
-    if not created:return {"id":task["id"],"reused":True}
+    if not created:
+        db.log("archive",f"历史同步复用既有任务 {task['id'][:12]}：{task['title']} ({task['chat']})")
+        return {"id":task["id"],"reused":True}
     history_active[task["id"]]=asyncio.create_task(launch_history(task))
     return {"id":task["id"],"reused":False}
 @app.get("/api/backfill")
@@ -541,6 +596,7 @@ async def history_delete(jid:str,csrf=Depends(auth)):
     if n is None:raise UserError("任务不存在")
     if n=="busy":raise UserError("正在同步的任务不能删除")
     await asyncio.to_thread(archive_store.flush,500,jid)
+    db.log("archive",f"历史任务已删除 {jid[:12]}，移除记录 {n} 条")
     return {"ok":True,"deleted_records":n,"files_pending":archive_store.pending(jid)}
 class Link(BaseModel):url:str=Field(min_length=1,max_length=4096)
 @app.get("/api/download/engines")
@@ -560,7 +616,9 @@ async def queue(body:DownloadRequest,csrf=Depends(auth)):
     p=inspect_cache.get(body.id)
     if not p or time.monotonic()-p["time"]>600:raise UserError("预览已过期，请重新解析")
     v=p["value"];chosen=set(body.kinds)
-    return {"jobs":await engine.queue_preview(v,chosen)}
+    jobs=await engine.queue_preview(v,chosen)
+    for j in jobs:db.log("download",f"下载提交 {j['id'][:12]}：{j.get('name','附件')} · 状态 {j['status']}")
+    return {"jobs":jobs}
 @app.get("/api/jobs")
 async def jobs(status:str="",page:int|None=None,page_size:int|None=None,csrf=Depends(auth)):
     if page is None and page_size is None:return download_queue.list_jobs(status,engine.busy)
@@ -590,8 +648,11 @@ async def job_action(jid:str,body:JobAction,csrf=Depends(auth)):
     mapping={"pause":("paused",("running","queued")),"resume":("queued",("paused","failed")),"cancel":("cancelled",("running","queued","paused","failed"))}
     if body.action not in mapping:raise UserError("不支持的操作")
     target,states=mapping[body.action]
+    before=db.rows("SELECT name FROM jobs WHERE id=?",(jid,))
     count=db.write("UPDATE jobs SET status=?,updated=? WHERE id=? AND status IN ("+",".join("?" for _ in states)+")",(target,db.utcnow(),jid,*states))
     if not count:raise UserError("任务当前无法执行此操作")
+    action_label={"pause":"暂停","resume":"继续或重试","cancel":"取消"}[body.action]
+    db.log("download",f"下载任务 {jid[:12]} {action_label}：{before[0]['name'] if before else '附件'}")
     return {"ok":True}
 class Rule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);source:str;target:str;include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);prefix:str=Field(default="",max_length=300);enabled:bool=False
@@ -613,6 +674,7 @@ async def rule_save(body:Rule,csrf=Depends(auth)):
     if source["chat"]==dest["chat"]:raise UserError("来源与目标不能相同")
     rid=body.id or secrets.token_hex(8)
     db.write("INSERT INTO rules(id,name,source,target,include,exclude,prefix,enabled,source_title,target_title) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=excluded.source,target=excluded.target,include=excluded.include,exclude=excluded.exclude,prefix=excluded.prefix,enabled=excluded.enabled,source_title=excluded.source_title,target_title=excluded.target_title",(rid,body.name.strip(),source["chat"],dest["chat"],body.include,body.exclude,body.prefix,int(body.enabled),source["title"],dest["title"]))
+    db.log("forward",f"转发规则{'已更新' if body.id else '已创建'}：{body.name.strip()} ({rid[:12]}) · {source['title']} → {dest['title']} · {'启用' if body.enabled else '暂停'}")
     return {"id":rid}
 class RuleTest(BaseModel):include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);text:str=Field(max_length=20000)
 @app.post("/api/rules/test")
@@ -627,7 +689,28 @@ async def rule_toggle(rid:str,body:Toggle,csrf=Depends(auth)):
         a=await engine.resolve(r[0]["source"]);b=await engine.resolve(r[0]["target"])
         if a["chat"]==b["chat"]:raise UserError("来源与目标相同")
         db.write("UPDATE rules SET source=?,target=?,source_title=?,target_title=? WHERE id=?",(a["chat"],b["chat"],a["title"],b["title"],rid))
-    db.write("UPDATE rules SET enabled=? WHERE id=?",(int(body.enabled),rid));return {"ok":True}
+    db.write("UPDATE rules SET enabled=? WHERE id=?",(int(body.enabled),rid))
+    db.log("forward",f"转发规则{'已启用' if body.enabled else '已暂停'}：{r[0]['name']} ({rid[:12]})")
+    return {"ok":True}
+class AutomationBatch(BaseModel):
+    action:str
+    ids:list[str]=Field(min_length=1,max_length=500)
+@app.post("/api/rules/batch")
+async def rule_batch(body:AutomationBatch,csrf=Depends(auth)):
+    try:return await automation_store.batch("forward",body.action,body.ids,engine)
+    except ValueError as e:raise UserError(str(e))
+@app.post("/api/rules/{rid}/validate")
+async def rule_validate(rid:str,csrf=Depends(auth)):
+    rows=db.rows("SELECT * FROM rules WHERE id=?",(rid,))
+    if not rows:raise UserError("规则不存在")
+    r=rows[0]
+    try:
+        for pattern in (r["include"],r["exclude"]):re.compile(pattern)
+    except re.error:raise UserError("匹配正则格式错误")
+    a=await engine.resolve(r["source"]);b=await engine.resolve(r["target"])
+    if a["chat"]==b["chat"]:raise UserError("来源与目标相同")
+    db.log("forward",f"转发配置检查通过：{r['name']} ({rid[:12]})；未发送消息，未改变启停状态")
+    return {"ok":True,"message":"配置检查通过，未发送消息"}
 @app.post("/api/rules/{rid}/delete")
 async def rule_delete(rid:str,csrf=Depends(auth)):
     try:automation_store.delete("forward",rid)
@@ -656,6 +739,7 @@ async def schedule_save(body:Schedule,csrf=Depends(auth)):
     except ValueError as e:raise UserError(str(e))
     dest=await engine.resolve(body.target);sid=body.id or secrets.token_hex(8)
     db.write("INSERT INTO schedules(id,name,target,message,cron,enabled,target_title) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,target=excluded.target,message=excluded.message,cron=excluded.cron,enabled=excluded.enabled,target_title=excluded.target_title",(sid,body.name.strip(),dest["chat"],body.message,cron,int(body.enabled),dest["title"]))
+    db.log("schedule",f"定时任务{'已更新' if body.id else '已创建'}：{body.name.strip()} ({sid[:12]}) · 目标 {dest['title']} · Cron {cron} · {'启用' if body.enabled else '暂停'}")
     return {"id":sid}
 @app.post("/api/schedules/{sid}/toggle")
 async def schedule_toggle(sid:str,body:Toggle,csrf=Depends(auth)):
@@ -666,7 +750,24 @@ async def schedule_toggle(sid:str,body:Toggle,csrf=Depends(auth)):
         except ValueError as e:raise UserError(str(e))
         dest=await engine.resolve(r[0]["target"])
         db.write("UPDATE schedules SET target=?,target_title=? WHERE id=?",(dest["chat"],dest["title"],sid))
-    db.write("UPDATE schedules SET enabled=? WHERE id=?",(int(body.enabled),sid));return {"ok":True}
+    db.write("UPDATE schedules SET enabled=? WHERE id=?",(int(body.enabled),sid))
+    db.log("schedule",f"定时任务{'已启用' if body.enabled else '已暂停'}：{r[0]['name']} ({sid[:12]})")
+    return {"ok":True}
+@app.post("/api/schedules/batch")
+async def schedule_batch(body:AutomationBatch,csrf=Depends(auth)):
+    try:return await automation_store.batch("schedule",body.action,body.ids,engine)
+    except ValueError as e:raise UserError(str(e))
+@app.post("/api/schedules/{sid}/validate")
+async def schedule_validate(sid:str,csrf=Depends(auth)):
+    rows=db.rows("SELECT * FROM schedules WHERE id=?",(sid,))
+    if not rows:raise UserError("任务不存在")
+    r=rows[0]
+    if not r["message"].strip():raise UserError("发送内容不能为空")
+    try:automation_store.next_runs(r["cron"],db.settings()["timezone"],1)
+    except ValueError as e:raise UserError(str(e))
+    await engine.resolve(r["target"])
+    db.log("schedule",f"定时配置检查通过：{r['name']} ({sid[:12]})；未发送消息，未改变启停状态")
+    return {"ok":True,"message":"配置检查通过，未发送消息"}
 @app.post("/api/schedules/{sid}/delete")
 async def schedule_delete(sid:str,csrf=Depends(auth)):
     try:automation_store.delete("schedule",sid)
@@ -676,12 +777,14 @@ async def schedule_delete(sid:str,csrf=Depends(auth)):
 async def events(csrf=Depends(auth)):
     return {"events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 200"),"dispatch":db.rows("SELECT * FROM dispatch ORDER BY created DESC LIMIT 100")}
 @app.get("/api/logs")
-async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",csrf=Depends(auth)):
-    try:return log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
+async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",kind:str|None=None,csrf=Depends(auth)):
+    try:
+        data=log_maintenance.unified_page(kind,start,end,status,task,page,page_size) if kind is not None else log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
+        return {**data,"retention_days":db.settings()["log_retention_days"]}
     except ValueError as e:raise UserError(str(e))
 class LogPrune(BaseModel):
     tab:str="all"
-    days:int=Field(default=30,ge=0,le=3650)
+    days:int=Field(default=365,ge=0,le=3650)
 @app.post("/api/logs/prune")
 async def log_prune(body:LogPrune,csrf=Depends(auth)):
     try:return await asyncio.to_thread(log_maintenance.prune_logs,body.tab,body.days)
@@ -696,7 +799,7 @@ class MaintenanceAction(BaseModel):
 async def run_maintenance(body:MaintenanceAction,csrf=Depends(auth)):
     try:
         if body.action=="prune":
-            days=body.days or db.settings()["automation_log_retention_days"]
+            days=body.days or db.settings()["log_retention_days"]
             if not days:raise UserError("当前设为永久保留，请先设置日志保留天数")
             return await asyncio.to_thread(log_maintenance.prune_logs,"all",days)
         if body.action=="temp":
@@ -720,6 +823,63 @@ async def import_preview(body:ConfigImport,csrf=Depends(auth)):
 async def import_apply(body:ConfigImport,csrf=Depends(auth)):
     from .migration import apply
     return apply(body.content)
+
+class CredentialBackupExport(BaseModel):
+    password:str=Field(min_length=1,max_length=4096)
+    backup_password:str=Field(min_length=12,max_length=256)
+class CredentialBackupRestore(CredentialBackupExport):
+    content:str=Field(min_length=1,max_length=190000)
+backup_attempts={}
+backup_lock=asyncio.Lock()
+async def verify_backup_admin(body,request):
+    # Passwords may only travel over HTTPS (or loopback during local setup).
+    if not secure_login_cookie(request) and request.url.hostname not in ("127.0.0.1","localhost","::1"):
+        raise HTTPException(400,"加密凭据备份请通过 HTTPS 页面操作")
+    addr=request.client.host;now=time.monotonic()
+    for k in list(backup_attempts):
+        backup_attempts[k]=[t for t in backup_attempts[k] if now-t<300]
+        if not backup_attempts[k]:backup_attempts.pop(k,None)
+    recent=backup_attempts.get(addr,[])
+    if len(recent)>=5:raise HTTPException(429,"操作过于频繁，请五分钟后重试")
+    backup_attempts[addr]=recent+[now]
+    creds=shared_db.admin_credentials()
+    if creds["password_is_default"]:raise HTTPException(400,"请先在个人信息中修改默认管理员密码")
+    if not await asyncio.to_thread(shared_db.verify_password,body.password,creds["password_hash"]):
+        raise HTTPException(403,"管理员密码错误")
+    if creds!=shared_db.admin_credentials() or not shared_db.session(request.cookies.get("tghub_session","")):
+        raise HTTPException(401,"登录已失效，请重新登录")
+    return creds
+def recheck_backup_admin(creds,request):
+    if creds!=shared_db.admin_credentials() or not shared_db.session(request.cookies.get("tghub_session","")):
+        raise HTTPException(401,"登录已失效，请重新登录")
+@app.post("/api/config/backup/export")
+async def credential_backup_export(body:CredentialBackupExport,request:Request,csrf=Depends(auth)):
+    from . import credential_backup as backup
+    async with backup_lock:
+        creds=await verify_backup_admin(body,request)
+        # Snapshot under the same account lock as login/connection changes.
+        async with engine.lock:
+            payload=backup.snapshot()
+        backup.validate(payload)
+        content=await asyncio.to_thread(backup.seal,payload,body.backup_password)
+        recheck_backup_admin(creds,request)
+        db.log("config","导出加密配置与登录凭据备份")
+        return {"content":content,"personal_session":bool(payload["personal"]),"bot_configured":bool(payload["credentials"]["bot_token"])}
+@app.post("/api/config/backup/restore")
+async def credential_backup_restore(body:CredentialBackupRestore,request:Request,csrf=Depends(auth)):
+    from . import credential_backup as backup
+    async with backup_lock:
+        creds=await verify_backup_admin(body,request)
+        if not backup.empty_workspace():raise UserError("请新增一个未配置的 Telegram 工作空间，再恢复备份")
+        payload=await asyncio.to_thread(backup.unseal,body.content,body.backup_password)
+        async with engine.lock:
+            recheck_backup_admin(creds,request)
+            try:result=backup.restore(payload)
+            except (OSError,sqlite3.Error):
+                raise UserError("恢复未完成，请检查存储权限后重试") from None
+        db.log("config","恢复加密备份，所有连接与任务保持关闭")
+        return result
+
 app.mount("/static",StaticFiles(directory=Path(__file__).resolve().parent.parent/"static"),name="static")
 @app.get("/")
 async def index():

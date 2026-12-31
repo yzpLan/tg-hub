@@ -1,11 +1,11 @@
 services:
   tg-hub:
-    image: tg-hub:0.1.0-alpha.25
+    image: tg-hub:0.1.0-alpha.28
     build: .
     container_name: tg-hub
     user: "${PUID:-1000}:${PGID:-1001}"
     environment:
-      TZ: Asia/Shanghai
+      TZ: "${TZ:-Asia/Shanghai}"
       TG_HUB_ADMIN_USERNAME: "${TG_HUB_ADMIN_USERNAME:-root}"
       TG_HUB_ADMIN_PASSWORD: "${TG_HUB_ADMIN_PASSWORD:-}"
       TG_HUB_DATA: /data

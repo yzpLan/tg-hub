@@ -97,6 +97,9 @@ try:
     request("/api/account/test-user",{},code=403)
     request("/api/account/test-bot",{"user_id":789},code=403)
     request("/api/account/test-user",{},csrf=c,code=400)
+    assert json.loads(request("/api/dialogs"))=={"items":[],"updated_at":None}
+    request("/api/dialogs/refresh",{},code=403)
+    request("/api/dialogs/refresh",{},csrf=c,code=400)
     request("/api/account/test-bot",{"user_id":789},csrf=c,code=400)
     request("/api/settings",{"bot_enabled":True},csrf=c,code=400)
     request("/api/settings",{"archive_default_retention":9},csrf=c)

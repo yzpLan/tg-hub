@@ -17,6 +17,21 @@ async def main():
     data=await web.logs_page(module="qa",status="warning")
     assert data["total"]==1 and "qa" in data["modules"]
     settings=await web.get_settings()
-    assert settings["automation_log_retention_days"]==30
-    print("PASS frozen clear scope, scoped log module and retention API contract")
+    assert settings["automation_log_retention_days"]==30 and settings["log_retention_days"]==365
+    import os
+    original=os.environ.get("TZ")
+    os.environ["TZ"]="UTC"
+    assert db.settings()["timezone"]=="UTC"
+    if original is None:os.environ.pop("TZ",None)
+    else:os.environ["TZ"]=original
+
+    combined=await web.logs_page(kind="all")
+    assert combined["total"]>=1 and combined["retention_days"]==365
+    with db.conn() as c:
+        c.executemany("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",[(db.utcnow(),"info","qa","retained") for _ in range(5010)])
+    db.log("qa","test token=very-private-secret; url https://example.org/path?token=hidden")
+    assert db.rows("SELECT COUNT(*) n FROM events")[0]["n"]>5000
+    last=db.rows("SELECT detail FROM events ORDER BY id DESC LIMIT 1")[0]["detail"]
+    assert "very-private-secret" not in last and "token=hidden" not in last
+    print("PASS frozen clear scope, unified logging API, 365-day setting, no short row cap and credential redaction")
 asyncio.run(main())

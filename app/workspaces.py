@@ -7,7 +7,7 @@ from pathlib import Path
 from app import db as main_db
 
 PRIMARY="main"
-GLOBAL_KEYS=("timezone","archive_default_retention","max_file_mib","automation_log_retention_days")
+GLOBAL_KEYS=("timezone","archive_default_retention","max_file_mib","automation_log_retention_days","log_retention_days")
 DOWNLOAD_KINDS=("files","photos","videos","audios","texts")
 ARCHIVE_KINDS=("live","history")
 MAX_WORKSPACES=12
@@ -309,7 +309,7 @@ def purge(row,delete_downloads):
         for kind in DOWNLOAD_KINDS:
             if delete_downloads:remove(dr,dr/kind)
             else:retain(dr,dr/kind,kind)
-        names=("sources","messages","jobs","rules","schedules","dispatch","events","archive_folders","archive_records","archive_dirty","archive_file_stats","archive_hidden","archive_suppressed","archive_tasks")
+        names=("sources","messages","jobs","rules","schedules","dispatch","events","dialog_cache","archive_folders","archive_records","archive_dirty","archive_file_stats","archive_hidden","archive_suppressed","archive_tasks")
         keep=(*GLOBAL_KEYS,"admin_username","admin_avatar","password_hash","password_is_default")
         with main_db.conn() as c:
             c.execute("PRAGMA secure_delete=ON")

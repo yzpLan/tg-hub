@@ -23,8 +23,10 @@ KINDS = ("files", "photos", "videos", "audios", "texts")
 PART_RE = re.compile(r"\.tg-([0-9a-f]{24})\.part\Z")
 # Old versions wrote the same send as both dispatch and event. The dispatch
 # row is authoritative; preserve other operational/configuration events.
-_DUPLICATE = """NOT ((kind='forward' AND (detail='转发任务完成' OR detail LIKE '转发未确认：%'))
-                      OR (kind='schedule' AND (detail='定时任务发送成功' OR detail LIKE '发送结果未确认：%')))"""
+_DUPLICATE = """NOT ((kind='forward' AND (detail='转发任务完成' OR detail LIKE '转发未确认：%'
+                        OR detail LIKE '转发规则「% · 转发完成' OR detail LIKE '转发规则「% · 转发未确认：%'))
+                      OR (kind='schedule' AND (detail='定时任务发送成功' OR detail LIKE '发送结果未确认：%'
+                        OR detail LIKE '定时任务「% · 定时任务发送成功' OR detail LIKE '定时任务「% · 发送结果未确认：%')))"""
 
 
 def init(conn):
@@ -81,7 +83,7 @@ def _cutoff(c, tab):
     return row[0] if row else ""
 
 
-def _automation_sql(tab):
+def _automation_sql(tab, selected_alias="selected", visible_alias="visible"):
     """Return a CTE for one automation tab, both dispatch and unique events.
 
     Legacy keys encode rule/task ID before the first following colon. Snapshot
@@ -100,13 +102,13 @@ def _automation_sql(tab):
     source_join = "LEFT JOIN sources s ON s.chat=r.source" if forward else ""
     deleted_name = "已删除规则" if forward else "已删除任务"
     success = "转发成功" if forward else "定时消息发送成功"
-    return f"""WITH selected AS (
+    return f"""WITH {selected_alias} AS (
         SELECT d.*,COALESCE(NULLIF(m.task_id,''),{legacy}) task_id,
                m.key snapshot_key,m.name snapshot_name,m.source snapshot_source,
                m.source_title snapshot_source_title,m.target snapshot_target,m.target_title snapshot_target_title
         FROM dispatch d LEFT JOIN dispatch_log_meta m ON m.key=d.key
         WHERE d.kind=? AND (d.created>=? OR d.status='sending')
-    ), visible AS (
+    ), {visible_alias} AS (
         SELECT 'd:'||d.key id,d.created date,d.kind,d.status,d.task_id,
             CASE WHEN d.snapshot_key IS NOT NULL THEN d.snapshot_name
                  ELSE COALESCE(NULLIF(r.name,''),CASE WHEN d.task_id<>'' THEN '{deleted_name}' ELSE '自动化任务' END) END name,
@@ -122,7 +124,7 @@ def _automation_sql(tab):
                  ELSE '执行结果' END ||
                  CASE WHEN d.error<>'' THEN '：'||d.error ELSE '' END detail,
             'dispatch' origin
-        FROM selected d LEFT JOIN {table} r ON r.id=d.task_id
+        FROM {selected_alias} d LEFT JOIN {table} r ON r.id=d.task_id
         {source_join} LEFT JOIN sources t ON t.chat=r.target
         UNION ALL
         SELECT 'e:'||id,date,kind,level,'','','','','','',detail,'event'
@@ -130,8 +132,8 @@ def _automation_sql(tab):
     )"""
 
 
-def _system_sql():
-    return """WITH visible AS (
+def _system_sql(visible_alias="visible"):
+    return f"""WITH {visible_alias} AS (
         SELECT 'e:'||id id,date,kind,level status,'' task_id,'' name,
                '' source,'' source_title,'' target,'' target_title,detail,'event' origin
         FROM events WHERE kind NOT IN ('forward','schedule')
@@ -221,6 +223,80 @@ def event_page(tab="system", start="", end="", status="", task="", page=1, page_
             "pages": pages, "tasks": tasks, "modules": modules, "timezone": cfg["timezone"]}
 
 
+def _validate_kind(kind, allow_empty=True):
+    if kind in ("", "all") and allow_empty:
+        return ""
+    if not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,99}", kind):
+        raise ValueError("无效日志类型")
+    return kind
+
+
+def unified_page(kind="", start="", end="", status="", task="", page=1, page_size=50):
+    """One chronologically merged log stream; legacy event_page remains valid.
+
+    A severity filter spans both system events and dispatch outcomes. A
+    successful/in-progress dispatch is info, uncertain is warning, and a
+    failed dispatch is error. The real status is still retained per row.
+    """
+    kind = _validate_kind(kind)
+    allowed = {"info", "warning", "error", "sent", "uncertain", "sending", "failed"}
+    if status and status not in allowed:
+        raise ValueError("未知日志状态")
+    if task and (kind not in ("", *AUTOMATION_TABS) or len(task) > 200):
+        raise ValueError("无效任务筛选")
+    cfg = db.settings()
+    tz = ZoneInfo(cfg["timezone"])
+    start_at, end_at = _day(start, tz), _day(end, tz, end=True)
+    if start_at and end_at and start_at >= end_at:
+        raise ValueError("开始日期不能晚于结束日期")
+    size = max(1, min(200, int(page_size)))
+    where, args = [], []
+    if kind and kind not in TABS:
+        where.append("kind=?");args.append(kind)
+    if start_at:
+        where.append("date>=?");args.append(start_at)
+    if end_at:
+        where.append("date<?");args.append(end_at)
+    if status:
+        where.append(("level" if status in ("info", "warning", "error") else "status") + "=?")
+        args.append(status)
+    if task:
+        where.append("task_id=?");args.append(task)
+    clause = " WHERE " + " AND ".join(where) if where else ""
+    with db.conn() as c:
+        c.execute("BEGIN")
+        # Include only the necessary partitions when filtered, with one
+        # transaction and global database ordering/pagination for mixed logs.
+        ctes, sources, base_args = [], [], []
+        if kind not in AUTOMATION_TABS:
+            ctes.append(_system_sql("system_visible").removeprefix("WITH "))
+            sources.append("SELECT * FROM system_visible")
+        for tab in AUTOMATION_TABS:
+            if kind and kind != tab:
+                continue
+            alias = tab + "_visible"
+            ctes.append(_automation_sql(tab, tab + "_selected", alias).removeprefix("WITH "))
+            sources.append("SELECT * FROM " + alias)
+            base_args.extend((tab, _cutoff(c, tab), tab))
+        sql = "WITH " + ",".join(ctes) + ", visible AS (" + " UNION ALL ".join(sources) + """), graded AS (
+            SELECT *,CASE WHEN status IN ('error','failed') THEN 'error'
+                          WHEN status IN ('warning','uncertain') THEN 'warning'
+                          ELSE 'info' END level
+            FROM visible
+        )"""
+        total = c.execute(sql + " SELECT COUNT(*) FROM graded" + clause, (*base_args,*args)).fetchone()[0]
+        pages = max(1, (total + size - 1) // size)
+        page = max(1, min(pages, int(page)))
+        rows = [dict(r) for r in c.execute(
+            sql + " SELECT * FROM graded" + clause + " ORDER BY date DESC,id DESC LIMIT ? OFFSET ?",
+            (*base_args,*args,size,(page-1)*size))]
+        tasks = _tasks(c,kind,sql,base_args) if kind in AUTOMATION_TABS else []
+        modules = [r[0] for r in c.execute(
+            "SELECT DISTINCT kind FROM events WHERE kind NOT IN ('forward','schedule') ORDER BY kind")]
+    return {"items":rows,"total":total,"page":page,"page_size":size,"pages":pages,
+            "tasks":tasks,"modules":modules,"timezone":cfg["timezone"]}
+
+
 def _validate_days(days):
     if isinstance(days, bool) or not isinstance(days, int) or not 0 <= days <= MAX_DAYS:
         raise ValueError("日志保留天数必须为 0–3650 的整数")
@@ -239,7 +315,7 @@ def _prune(tabs, days):
             # execution events too once they expire.
             counts[tab] = c.execute(
                 "SELECT COUNT(*) FROM events WHERE date<? AND " + cond, (cutoff, *args)).fetchone()[0]
-            if tab == "system":
+            if tab not in AUTOMATION_TABS:
                 c.execute("DELETE FROM events WHERE date<? AND " + cond, (cutoff, *args))
                 continue
             c.execute("DELETE FROM events WHERE date<? AND kind=?", (cutoff, tab))
@@ -260,11 +336,19 @@ def _prune(tabs, days):
     return counts
 
 
-def prune_logs(tab="all", days=30):
-    """Remove visible rows older than days; zero means all currently visible."""
-    if tab != "all" and tab not in TABS:
-        raise ValueError("未知日志清理范围")
-    return _prune(TABS if tab == "all" else (tab,), days)
+def prune_logs(tab="all", days=365):
+    """Remove visible rows older than days; zero means all currently visible.
+
+    Specific system-module scopes are safe, parameterized event deletes.
+    They never advance a dispatch display cutoff or touch another module.
+    """
+    scope = _validate_kind(tab)
+    if scope and scope not in TABS:
+        with db.conn() as c:
+            if not c.execute("SELECT 1 FROM events WHERE kind=? LIMIT 1",(scope,)).fetchone():
+                # A stale empty module filter is harmless.
+                return {"system":0,"forward":0,"schedule":0,scope:0,"total":0}
+    return _prune(TABS if not scope else (scope,), days)
 
 
 def _safe_dir(path):
@@ -357,10 +441,10 @@ def cleanup_orphans(*, busy=None):
     return _scan_orphans(cleanup=True, busy=busy)
 
 
-def maintenance(max_age_days=30, *, cleanup=True, busy=None):
-    """Periodic forward/schedule visible retention; zero means permanent."""
+def maintenance(max_age_days=365, *, cleanup=True, busy=None):
+    """Periodic retention of all visible logs; zero means permanent."""
     _validate_days(max_age_days)
-    logs = (_prune(AUTOMATION_TABS, max_age_days) if max_age_days
+    logs = (_prune(TABS, max_age_days) if max_age_days
             else {"system": 0, "forward": 0, "schedule": 0, "total": 0})
     temp = cleanup_orphans(busy=busy) if cleanup else {"temp_files": 0, "temp_bytes": 0, "temp_skipped": 0}
     return {"logs": logs, **temp}

@@ -3,7 +3,7 @@ const $=s=>document.querySelector(s), esc=v=>String(v??"").replace(/[&<>"']/g,c=
 const paths={"home":"<path d=\"M3 11 12 3l9 8\"/><path d=\"M5 10v10h5v-6h4v6h5V10\"/>","accounts":"<circle cx=\"12\" cy=\"8\" r=\"3.5\"/><path d=\"M5 21v-2a7 7 0 0 1 14 0v2\"/>","archive":"<path d=\"M4 4h16v13H9l-5 4V4Z\"/><path d=\"M8 8h8M8 12h5\"/>","downloads":"<path d=\"M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4\"/>","forward":"<path d=\"m14 5 6 5-6 5v-4h-3a7 7 0 0 0-7 7v-2a10 10 0 0 1 10-9V5Z\"/>","schedule":"<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 7v5l3 2\"/>","logs":"<rect x=\"5\" y=\"3\" width=\"14\" height=\"18\" rx=\"2\"/><path d=\"M9 7h6M9 11h6M9 15h6\"/>","settings":"<path d=\"M10 3h4l.5 3 2 .9 2.8-1.2 2 3.5-2.3 2 .1 2.2 2.2 2-2 3.5-2.9-1.1-1.8 1-.6 3h-4l-.6-3-1.8-1-2.9 1.1-2-3.5 2.2-2 .1-2.2-2.3-2 2-3.5L7.8 7l2-.9.2-3Z\"/><circle cx=\"12\" cy=\"12\" r=\"2.7\"/>","check":"<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m8 12 3 3 5-6\"/>","layers":"<path d=\"m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5\"/>","storage":"<rect x=\"3\" y=\"5\" width=\"18\" height=\"6\" rx=\"2\"/><rect x=\"3\" y=\"13\" width=\"18\" height=\"6\" rx=\"2\"/><path d=\"M16 8h2M16 16h2\"/>","sun":"<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19\"/>","moon":"<path d=\"M21 13.5a9 9 0 0 1-10.5-10.5A9 9 0 1 0 21 13.5Z\"/>","logout":"<path d=\"M10 4H4v16h6m5-4 5-4-5-4m-6 4h11\"/>","arrow":"<path d=\"M9 6l6 6-6 6\"/>","logo":"<path d=\"M5 7h9l-3 4H5a2 2 0 1 1 0-4ZM19 17h-9l3-4h6a2 2 0 1 1 0 4Z\"/><path d=\"m15 5 3 3-3 3M9 19l-3-3 3-3\"/>","menu":"<path d=\"M4 6h16M4 12h16M4 18h16\"/>","close":"<path d=\"m6 6 12 12M6 18 18 6\"/>"};
 const icon=(name,cls="")=>'<svg class="'+cls+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(paths[name]||paths.layers)+'</svg>';
 const pages=[["home","home","仪表盘"],["accounts","accounts","账号管理"],["archive","archive","聊天记录"],["downloads","downloads","下载中心"],["forward","forward","自动转发"],["schedule","schedule","定时任务"],["logs","logs","运行日志"],["settings","settings","系统设置"]];
-let csrf="",page="home",archiveTab="sources",logTab="system",timer=null,preview=null,listOffset=0,selectedFilter={},refreshVersion=0;
+let csrf="",page="home",archiveTab="sources",logTab="all",timer=null,preview=null,listOffset=0,selectedFilter={},refreshVersion=0;
 const workspaceId=(()=>{const id=new URLSearchParams(location.search).get("workspace")||localStorage.getItem("tghub-workspace")||"main";return /^(main|[0-9a-f]{16})$/.test(id)?id:"main"})();
 const workspaceStatePrefix=workspaceId==="main"?"tghub:":"tghub:"+workspaceId+":";
 let workspaceList=[],workspaceTimer=null,workspaceRefreshBusy=false;
@@ -80,7 +80,8 @@ $("#workspace-close").onclick=()=>$("#workspace-dialog").close();
 $("#workspace-add-form").onsubmit=async e=>{e.preventDefault();const b=$("#workspace-add");if(b.disabled)return;b.disabled=true;try{const r=await api("/workspaces",{label:""});switchWorkspace(r.id,"accounts")}catch(err){toast(err.message);b.disabled=false}};
 function stateGet(key,fallback){try{return JSON.parse(sessionStorage.getItem(workspaceStatePrefix+key))??fallback}catch{return fallback}}
 function stateSet(key,value){try{sessionStorage.setItem(workspaceStatePrefix+key,JSON.stringify(value))}catch{}}
-function readRoute(){const text=location.hash.slice(1)||stateGet("route","home");let [p,sub]=text.split("/");if(!pages.some(x=>x[0]===p))p="home";return [p,p==="logs"?(["system","forward","schedule"].includes(sub)?sub:stateGet("logs-tab","system")):(["sources","history","records"].includes(sub)?sub:stateGet("archive-tab","sources"))]}
+function logRouteType(value){return ["all","system","forward","schedule","account","archive","download","maintenance","workspace","auth","config","bot","telegram"].includes(value)?value:"all"}
+function readRoute(){const text=location.hash.slice(1)||stateGet("route","home");let [p,sub]=text.split("/");if(!pages.some(x=>x[0]===p))p="home";return [p,p==="logs"?logRouteType(sub||"all"):(["sources","history","records"].includes(sub)?sub:stateGet("archive-tab","sources"))]}
 function toast(s){const t=$("#toast");t.textContent=s;t.classList.add("show");setTimeout(()=>t.classList.remove("show"),4200)}
 function fmt(b){let v=Number(b||0),u=["B","KB","MB","GB","TB"];for(var i=0;v>=1024&&i<u.length-1;i++)v/=1024;return v.toFixed(i?1:0)+" "+u[i]}
 function dt(s){return s?new Date(s).toLocaleString("zh-CN",{hour12:false}):"—"}
@@ -92,7 +93,7 @@ function checkbox(label,name,checked=false){return '<label class="check"><input 
 function formData(form){const out={};for(const e of form.elements){if(!e.name)continue;out[e.name]=e.type==="checkbox"?e.checked:e.value}return out}
 async function api(url,body){let opt={credentials:"same-origin",headers:{}};if(body!==undefined){opt.method="POST";opt.headers={"Content-Type":"application/json","X-CSRF-Token":csrf};opt.body=JSON.stringify(body)}const r=await fetch(apiPath(url),opt);const data=await r.json();if(!r.ok){if(r.status===401&&url!=="/login"){showLogin();throw new Error("登录已失效")}let e=data.detail;throw new Error(typeof e==="string"?e:"请检查输入内容")}return data}
 let profile={username:"root",avatar:"",password_is_default:false};
-function showLogin(){closeUnifiedSelect(false);for(const d of document.querySelectorAll("#main dialog[open]"))d.close();clearInterval(workspaceTimer);workspaceTimer=null;if($("#workspace-delete-dialog").open)$("#workspace-delete-dialog").close();if($("#workspace-dialog").open)$("#workspace-dialog").close();closeArchiveStream();archiveDialogsCache=null;drawer(false);closeProfileMenu();if($("#profile-dialog").open)$("#profile-dialog").close();$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");$("#profile-form").reset();clearInterval(timer);csrf="";$("#login-form input[name=username]").value=localStorage.getItem("tghub-username")||"root"}
+function showLogin(){closeUnifiedSelect(false);for(const d of document.querySelectorAll("#main dialog[open]"))d.close();clearInterval(workspaceTimer);workspaceTimer=null;if($("#workspace-delete-dialog").open)$("#workspace-delete-dialog").close();if($("#workspace-dialog").open)$("#workspace-dialog").close();closeArchiveStream();drawer(false);closeProfileMenu();if($("#profile-dialog").open)$("#profile-dialog").close();$("#login").classList.remove("hidden");$("#layout").classList.add("hidden");$("#profile-form").reset();clearInterval(timer);csrf="";$("#login-form input[name=username]").value=localStorage.getItem("tghub-username")||"root"}
 async function showApp(r){csrf=r.csrf;try{const list=await loadWorkspaces();if(!list.some(x=>x.id===workspaceId&&x.state==="active")){const next=list.find(x=>x.state==="active");if(next){switchWorkspace(next.id);return}}localStorage.setItem("tghub-workspace",workspaceId);clearInterval(workspaceTimer);workspaceTimer=setInterval(refreshWorkspaceLabels,30000)}catch(e){toast(e.message)}profile={username:r.username,avatar:"",password_is_default:r.password_is_default};$("#login").classList.add("hidden");$("#layout").classList.remove("hidden");renderProfile();loadProfile().catch(()=>{});api("/account/state").then(statusPage).catch(()=>{});const [p,sub]=readRoute();navigate(p,sub,false)}
 function bindForm(id,handler){const f=$(id);if(f)f.onsubmit=async e=>{e.preventDefault();try{await handler(formData(f));}catch(err){toast(err.message)}}}
 function statusPage(data){const current=workspaceList.find(r=>r.id===workspaceId);if(current&&data.user_identity&&(current.user_id!==data.user_identity.id||current.username!==data.user_identity.username||current.name!==data.user_identity.name)){current.user_id=data.user_identity.id;current.username=data.user_identity.username;current.name=data.user_identity.name;renderWorkspaceSelect()}$("#status").textContent="Telegram 账号："+data.user;$("#status").className="badge "+(data.user==="已连接"?"ok":"")}
@@ -103,13 +104,13 @@ function drawer(open){document.body.classList.toggle("drawer-open",open);$("#men
 $("#menu-toggle").onclick=()=>drawer(!document.body.classList.contains("drawer-open"));
 $("#nav-backdrop").onclick=()=>drawer(false);
 document.addEventListener("keydown",e=>{if(e.key==="Escape")drawer(false)});
-nav.onclick=e=>{const b=e.target.closest("[data-page]");if(b){navigate(b.dataset.page,b.dataset.page==="archive"&&page!=="archive"?"sources":null);drawer(false)}};
+nav.onclick=e=>{const b=e.target.closest("[data-page]");if(b){navigate(b.dataset.page,b.dataset.page==="logs"?"all":b.dataset.page==="archive"&&page!=="archive"?"sources":null);drawer(false)}};
 $("#main").addEventListener("click",e=>{const b=e.target.closest("[data-go]");if(b){const sub=b.dataset.goTab||null;navigate(b.dataset.go,sub,true,sub==="records"?{scope:"all",range:"all",chat:"",sender:"",q:"",task:"",sort:"desc",offset:0}:undefined,b.dataset.jobStatus||"");}if(e.target.closest("[data-profile]"))openProfile()});
 let downloadEntryFilter="",routeReady=false;
 function navigate(p,sub=null,write=true,recordEntry=undefined,jobStatus=""){
  if(!pages.some(x=>x[0]===p))p="home";
  const previousPage=page,previousTab=archiveTab;
- if(p==="logs"){logTab=["system","forward","schedule"].includes(sub)?sub:stateGet("logs-tab","system");if(!["system","forward","schedule"].includes(logTab))logTab="system";stateSet("logs-tab",logTab)}
+ if(p==="logs"){logTab=logRouteType(sub||"all");stateSet("logs-tab",logTab)}
  if(p==="archive"){archiveTab=["sources","history","records"].includes(sub)?sub:stateGet("archive-tab","sources");if(!["sources","history","records"].includes(archiveTab))archiveTab="sources";stateSet("archive-tab",archiveTab)}
  if(write||previousPage!==p||previousTab!==archiveTab){
   if(previousPage==="archive"&&previousTab==="records"&&(p!=="archive"||archiveTab!=="records"))stateSet("archive-records",{});
@@ -143,7 +144,7 @@ async function home(n){
  const accountsHtml='<div class="service-line"><span class="mini-icon violet">'+icon("accounts")+'</span><div><strong>Telegram 个人账号</strong><small>聊天归档 · 自动化任务</small></div><span class="spacer"></span>'+badge(d.engine.user)+'</div><div class="divider"></div><div class="service-line"><span class="mini-icon blue">'+icon("downloads")+'</span><div><strong>Telegram 机器人</strong><small>接收转发 · 分类下载</small></div><span class="spacer"></span>'+badge(d.engine.bot)+'</div><div class="card-footer"><button class="text-button" data-go="accounts">管理账号 '+icon("arrow")+'</button></div>';
  const files=d.stats.files_bytes===null?"暂不可用":fmt(d.stats.files_bytes??d.stats.bytes);
  const diskHtml='<div class="storage-head"><span class="mini-icon green">'+icon("storage")+'</span><div><span class="muted">磁盘可用空间</span><strong>'+fmt(d.disk.free)+'</strong></div><span class="spacer"></span><span class="badge">'+diskUsed+'% 已用</span></div><div class="progress storage-progress"><span id="disk-progress"></span></div><div class="storage-detail"><span>磁盘总容量 '+fmt(d.disk.total)+'</span><span>当前账号下载文件 '+files+'</span></div>';
- put(n,'<div class="hero dashboard-hero"><div><div class="hero-kicker"><span class="status-dot"></span> 本地服务运行中</div><h2>你的 Telegram 工作台</h2></div><div class="hero-art">'+icon("logo")+'</div></div><div class="section-heading"><h2>运行概况</h2></div><div class="dashboard-groups">'+groups+'</div><div class="two overview-panels dashboard-panels">'+card("账号连接",accountsHtml)+card("存储概况",diskHtml)+'</div>'+card("最近活动",logRows(d.events)));
+ put(n,'<div class="hero dashboard-hero"><div><div class="hero-kicker"><span class="status-dot"></span> 本地服务运行中</div><h2>你的 Telegram 工作台</h2></div><div class="hero-art">'+icon("logo")+'</div></div><div class="section-heading"><h2>运行概况</h2></div><div class="dashboard-groups">'+groups+'</div><div class="two overview-panels dashboard-panels">'+card("账号连接",accountsHtml)+card("存储概况",diskHtml)+'</div>'+card("最近活动",'<p class="hint">运行日志中的最近重要事件，不是独立日志。</p>'+logRows(d.events)+'<div class="card-footer"><button class="text-button" data-go="logs" data-go-tab="all">查看全部日志 '+icon("arrow")+'</button></div>'));
  $("#disk-progress").style.width=diskUsed+"%";clearInterval(timer);timer=setInterval(()=>{if(page==="home")home(n).catch(()=>{})},15000)
 }
 async function accounts(n){
@@ -282,12 +283,15 @@ function autoStatus(x){
 function autoPeer(id,title){return title?'<strong>'+esc(title)+'</strong><br><span class="muted">'+esc(id)+'</span>':esc(id)}
 function autoLast(x){return x.last?badge(x.last.status)+'<br><span class="hint">'+esc(dt(x.last.created))+'</span>'+(x.last.error?'<br><span class="hint">'+esc(x.last.error)+'</span>':""):'<span class="muted">暂未运行</span>'}
 function autoCron(cron){const m=/^(\d{1,2}) (\d{1,2}) \* \* \*$/.exec(cron||"");return m?"每天 "+m[2].padStart(2,"0")+":"+m[1].padStart(2,"0"):cron||"—"}
+function dialogCacheSummary(data){
+ return data.updated_at?"已缓存 "+(data.items||[]).length+" 个会话 · "+dt(data.updated_at):"尚未读取会话，点击刷新；也可手动填写 ID 或链接。";
+}
 function autoPeerField(name,label,id="",title=""){
- return '<div class="automation-peer"><label>'+esc(label)+'<select data-auto-peer="'+name+'" aria-label="选择'+esc(label)+'"><option value="">可读取会话后选择</option></select></label>'+field("ID / 用户名 / 消息链接",name,id,"text","支持会话 ID 或 Telegram 链接")+(title?'<span class="hint">当前：'+esc(title)+'</span>':"")+'</div>'
+ return '<div class="automation-peer"><label>'+esc(label)+'<select data-auto-peer="'+name+'" aria-label="选择'+esc(label)+'"><option value="">请选择会话</option></select></label>'+field("ID / 用户名 / 消息链接",name,id,"text","支持会话 ID 或 Telegram 链接")+(title?'<span class="hint">当前：'+esc(title)+'</span>':"")+'</div>'
 }
 function autoEditor(kind,x,onSaved){
  const forward=kind==="forward",title=forward?"转发规则":"定时任务",v=x||{};
- const body=field(forward?"规则名称":"任务名称","name",v.name||"")+'<div class="toolbar automation-dialog-toolbar"><button type="button" data-auto-dialogs>读取会话</button><span class="hint" data-auto-dialog-status>手动读取；也可直接填写 ID、用户名或链接</span></div><div class="'+(forward?"two":"")+'">'+(forward?autoPeerField("source","来源",v.source||"",v.source_title||""):"")+autoPeerField("target","目标",v.target||"",v.target_title||"")+'</div>'+
+ const body=field(forward?"规则名称":"任务名称","name",v.name||"")+'<div class="toolbar automation-dialog-toolbar"><button type="button" data-auto-dialogs>刷新会话</button><span class="hint" data-auto-dialog-status>正在读取缓存…</span></div><div class="'+(forward?"two":"")+'">'+(forward?autoPeerField("source","来源",v.source||"",v.source_title||""):"")+autoPeerField("target","目标",v.target||"",v.target_title||"")+'</div>'+
  (forward?'<div class="two">'+field("包含正则（空=全部）","include",v.include||"")+field("排除正则","exclude",v.exclude||"")+'</div>'+field("命令前缀（可选）","prefix",v.prefix||"","text","留空正常转发")+'<details class="automation-test"><summary>测试匹配（不发送）</summary><label>模拟消息<textarea data-auto-test rows="3" placeholder="输入消息正文"></textarea></label><div class="toolbar"><button type="button" data-auto-preview>测试匹配</button><span data-auto-result class="hint" role="status"></span></div></details>':
  '<div class="two">'+field("每日时间快捷填充","daily",/^(\d{1,2}) (\d{1,2}) \* \* \*$/.test(v.cron||"")?autoCron(v.cron).slice(3):"","time")+field("Cron 五段时间","cron",v.cron||"0 9 * * *")+'</div><label>实际发送的消息<textarea name="message" rows="4" placeholder="例如 /checkin">'+esc(v.message||"")+'</textarea></label><div class="toolbar"><button type="button" data-auto-preview>预览执行时间</button><span class="hint">仅计算时间，不发送消息</span></div><div data-auto-result class="hint automation-next-times" role="status"></div>')+
  '<div class="toolbar">'+checkbox("启用此"+(forward?"规则":"任务"),"enabled",Boolean(v.enabled))+'<span class="hint">总开关打开时，启用后将自动执行。</span></div>';
@@ -298,18 +302,43 @@ function autoEditor(kind,x,onSaved){
  });
  d.classList.add("automation-editor");
  const form=d.querySelector("form"),loadBtn=d.querySelector("[data-auto-dialogs]"),result=d.querySelector("[data-auto-result]");
- loadBtn.onclick=async()=>{loadBtn.disabled=true;const status=d.querySelector("[data-auto-dialog-status]");status.textContent="正在读取会话…";try{const list=await api("/dialogs");if(!d.open)return;for(const el of d.querySelectorAll("[data-auto-peer]")){const current=form.elements[el.dataset.autoPeer].value;el.replaceChildren(new Option("请选择会话", ""));for(const r of list)el.add(new Option(r.title,r.chat));el.value=list.some(r=>r.chat===current)?current:""}status.textContent="已读取 "+list.length+" 个会话"}catch(e){status.textContent=e.message}finally{loadBtn.disabled=false}};
- for(const el of d.querySelectorAll("[data-auto-peer]"))el.onchange=()=>{if(el.value)form.elements[el.dataset.autoPeer].value=el.value};
+ let dialogSeq=0;
+ const status=d.querySelector("[data-auto-dialog-status]");
+ function applyDialogs(data){
+   const list=data.items||[];
+   for(const el of d.querySelectorAll("[data-auto-peer]")){const current=form.elements[el.dataset.autoPeer].value;el.replaceChildren(new Option("请选择会话",""));for(const r of list)el.add(new Option(r.title||r.chat,r.chat));el.value=list.some(r=>r.chat===current)?current:""}
+   status.textContent=dialogCacheSummary(data);
+ }
+ async function loadDialogs(refresh=false){
+   const seq=++dialogSeq;
+   if(refresh){loadBtn.disabled=true;status.textContent="正在刷新会话…"}
+   try{const data=refresh?await api("/dialogs/refresh",{}):await api("/dialogs");if(d.open&&seq===dialogSeq)applyDialogs(data)}
+   catch(e){if(d.open&&seq===dialogSeq)status.textContent=e.message+"；可手动填写 ID 或链接。"}
+   finally{if(refresh&&d.open&&seq===dialogSeq)loadBtn.disabled=false}
+ }
+ loadBtn.onclick=()=>loadDialogs(true);
+ for(const el of d.querySelectorAll("[data-auto-peer]")){el.onchange=()=>{if(el.value)form.elements[el.dataset.autoPeer].value=el.value};form.elements[el.dataset.autoPeer].addEventListener("input",()=>{if(form.elements[el.dataset.autoPeer].value!==el.value)el.value=""})}
+ loadDialogs();
  if(!forward)form.elements.daily.onchange=()=>{if(form.elements.daily.value){const [h,m]=form.elements.daily.value.split(":").map(Number);form.elements.cron.value=m+" "+h+" * * *"}};
  const previewBtn=d.querySelector("[data-auto-preview]");previewBtn.onclick=async()=>{previewBtn.disabled=true;result.textContent="正在检查…";try{if(forward){const r=await api("/rules/test",{include:form.elements.include.value,exclude:form.elements.exclude.value,text:d.querySelector("[data-auto-test]").value});result.textContent=r.matches?"匹配成功":"不匹配"}else{const r=await api("/schedules/preview",{cron:form.elements.cron.value});result.replaceChildren();const heading=document.createElement("div");heading.textContent="时区："+r.timezone;result.append(heading);for(const t of r.times){const line=document.createElement("div");line.textContent=dt(t);result.append(line)}}}catch(e){result.textContent=e.message}finally{previewBtn.disabled=false}}
 }
 async function automationManagement(n,kind){
  const forward=kind==="forward",prefix=forward?"fwd":"sched",endpoint=forward?"/rules":"/schedules",title=forward?"转发规则":"定时任务",setting=forward?"forward_enabled":"schedule_enabled";
- let size=Math.max(1,Math.min(200,Math.trunc(Number(stateGet(prefix+"-page-size",20)))||20)),current=1,pages=1,rows=[],summary=null,seq=0,busy=false,q="",state="",signature="";
+ let size=Math.max(1,Math.min(200,Math.trunc(Number(stateGet(prefix+"-page-size",20)))||20)),current=1,pages=1,rows=[],summary=null,seq=0,busy=false,q="",state="",signature="",batchMode=false,batchBusy=false;const selected=new Set();
  const $a=id=>$("#"+prefix+"-"+id);
  put(n,card(forward?"自动转发":"定时任务",'<div class="automation-overview"><div><div class="row"><strong>总开关</strong><label class="switch automation-master-switch"><input id="'+prefix+'-master" type="checkbox" disabled><span id="'+prefix+'-master-state"></span></label><button class="text-button" data-go="logs" data-go-tab="'+(forward?"forward":"schedule")+'">查看执行日志 '+icon("arrow")+'</button></div><p class="hint">'+(forward?"只转发已启用规则匹配的新消息，不触发自己的发出消息。":"按配置的时间发送指定消息；执行结果不明时不会盲目重发。")+'</p></div><div class="automation-metrics" id="'+prefix+'-metrics"></div></div>')+
- card(title,'<div class="automation-toolbar"><input id="'+prefix+'-q" aria-label="搜索'+title+'" placeholder="搜索名称、会话、关键词"><select id="'+prefix+'-filter" aria-label="筛选状态"><option value="">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option></select><button id="'+prefix+'-search" type="button">搜索</button><button id="'+prefix+'-reset" type="button">重置</button><span class="spacer"></span><button class="primary" id="'+prefix+'-new" type="button">新建'+(forward?"规则":"任务")+'</button></div><div id="'+prefix+'-result" class="hint" aria-live="polite"></div><div id="'+prefix+'-table"></div>'+listPager(prefix,size))+listScrollTools(prefix));
+ card(title,'<div class="automation-toolbar"><input id="'+prefix+'-q" aria-label="搜索'+title+'" placeholder="搜索名称、会话、关键词"><select id="'+prefix+'-filter" aria-label="筛选状态"><option value="">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option></select><button id="'+prefix+'-search" type="button">搜索</button><button id="'+prefix+'-reset" type="button">重置</button><span class="spacer"></span><button id="'+prefix+'-batch-toggle" class="icon-action batch-mode-toggle" type="button" title="批量选择" aria-label="进入批量选择" aria-pressed="false">'+batchIcon()+'</button><button class="primary" id="'+prefix+'-new" type="button">新建'+(forward?"规则":"任务")+'</button></div><div id="'+prefix+'-batch-bar" class="toolbar batch-mode-bar hidden"><label class="batch-select-all"><input id="'+prefix+'-select-all" type="checkbox"><span>全选本页</span></label><span id="'+prefix+'-selected" class="muted">已选 0 项</span><button id="'+prefix+'-unselect" type="button">取消选择</button><div id="'+prefix+'-batch-actions" class="toolbar source-batch-actions hidden"><select id="'+prefix+'-batch-action" aria-label="批量操作"><option value="enable">批量启用</option><option value="pause">批量暂停</option><option value="delete">批量删除</option></select><button id="'+prefix+'-batch-run" type="button">批量执行</button></div><button id="'+prefix+'-batch-exit" type="button">退出</button></div><div id="'+prefix+'-batch-result" class="hint" role="status"></div><div id="'+prefix+'-result" class="hint" aria-live="polite"></div><div id="'+prefix+'-table"></div>'+listPager(prefix,size))+listScrollTools(prefix));
  bindListScroll(prefix);
+ function syncBatch(){
+   const valid=new Set(rows.map(x=>x.id));if(!batchMode)selected.clear();for(const id of [...selected])if(!valid.has(id))selected.delete(id);
+   $a("batch-bar").classList.toggle("hidden",!batchMode);$a("batch-actions").classList.toggle("hidden",!batchMode||!selected.size);
+   $a("selected").textContent="已选 "+selected.size+" 项";
+   const all=$a("select-all");all.checked=rows.length>0&&selected.size===rows.length;all.indeterminate=selected.size>0&&!all.checked;all.disabled=batchBusy||!rows.length;
+   $a("unselect").disabled=batchBusy||!selected.size;$a("batch-run").disabled=batchBusy||!selected.size;$a("batch-action").disabled=batchBusy;$a("batch-exit").disabled=batchBusy;
+   const toggle=$a("batch-toggle");toggle.classList.toggle("active",batchMode);toggle.setAttribute("aria-pressed",String(batchMode));toggle.title=batchMode?"退出批量选择":"批量选择";toggle.disabled=batchBusy;
+   for(const box of document.querySelectorAll("[data-auto-select]")){box.checked=selected.has(box.dataset.autoSelect);box.disabled=batchBusy}
+ }
+ function setBatch(enabled){if(batchBusy)return;batchMode=enabled;selected.clear();draw()}
  function draw(){
    if(!summary)return;const stats=summary.stats;
    $a("master-state").innerHTML='<span class="badge '+(summary.master?"ok":"")+'">'+(summary.master?"已开启":"已关闭")+'</span>';
@@ -317,14 +346,20 @@ async function automationManagement(n,kind){
    $a("metrics").innerHTML=[["全部",stats.total],["已启用",stats.enabled],["已暂停",stats.total-stats.enabled]].map(([k,v])=>'<div><span class="muted">'+k+'</span><strong>'+v+'</strong></div>').join("");
    $a("result").textContent="共 "+summary.total+" 条"+title+" · 当前页 "+rows.length+" 条"+(!forward?" · "+summary.timezone:"");
    $a("page").textContent="第 "+current+" / "+pages+" 页";$a("prev").disabled=current<=1;$a("next").disabled=current>=pages;$a("jump").max=pages;if(document.activeElement!==$a("jump"))$a("jump").value=current;
-   const heads=forward?["名称","来源","目标","匹配 / 动作","状态","最近执行","操作"]:["名称 / 目标","执行计划","发送内容","下次计划","状态","最近执行","操作"];
+   const heads=forward?["名称","来源","目标","匹配 / 转发方式","状态","最近执行","操作"]:["名称 / 目标","执行计划","发送内容","下次计划","状态","最近执行","操作"];
    const cell=(label,content,cls="")=>'<td data-label="'+label+'" class="wrap '+cls+'">'+content+'</td>';
-   $a("table").innerHTML=rows.length?'<div class="table-wrap automation-table"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join("")+'</tr></thead><tbody>'+rows.map(x=>{
-    const ops='<div class="row automation-actions"><button type="button" data-auto-edit="'+esc(x.id)+'">编辑</button><button type="button" data-auto-toggle="'+esc(x.id)+'">'+(x.enabled?"暂停":"启用")+'</button><button type="button" class="danger" data-auto-delete="'+esc(x.id)+'">删除</button></div>';
+   $a("table").innerHTML=rows.length?'<div class="table-wrap automation-table '+(forward?"automation-forward-table":"automation-schedule-table")+'"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join("")+'</tr></thead><tbody>'+rows.map(x=>{
+    const problem=x.cron_error||["failed","uncertain"].includes(x.last?.status);
+    const ops='<div class="row automation-actions"><button type="button" data-auto-edit="'+esc(x.id)+'">编辑</button><button type="button" data-auto-toggle="'+esc(x.id)+'">'+(x.enabled?"暂停":"启用")+'</button>'+(problem?'<button type="button" data-auto-validate="'+esc(x.id)+'">检查配置</button>':"")+'<button type="button" class="danger" data-auto-delete="'+esc(x.id)+'">删除</button></div>';
     const text=s=>'<div class="automation-snippet" title="'+esc(s)+'">'+esc(s)+'</div>';
-    return '<tr>'+ (forward?cell("名称",'<strong>'+esc(x.name)+'</strong>')+cell("来源",autoPeer(x.source,x.source_title))+cell("目标",autoPeer(x.target,x.target_title))+cell("匹配 / 动作",text("包含："+(x.include||"全部"))+(x.exclude?text("排除："+x.exclude):"")+text(x.prefix?"前缀："+x.prefix:"正常转发")):cell("名称 / 目标",'<strong>'+esc(x.name)+'</strong><br>'+autoPeer(x.target,x.target_title))+cell("执行计划",esc(autoCron(x.cron))+(autoCron(x.cron)!==x.cron?'<br><span class="hint">'+esc(x.cron)+'</span>':""))+cell("发送内容",text(x.message))+cell("下次计划",esc(dt(x.next))+(x.cron_error?'<div class="error">'+esc(x.cron_error)+'</div>':"")))+cell("状态",autoStatus(x))+cell("最近执行",autoLast(x))+cell("操作",ops)+'</tr>'
+    const name=content=>'<div class="automation-name">'+(batchMode?'<input type="checkbox" class="square-check" data-auto-select="'+esc(x.id)+'" aria-label="选择 '+esc(x.name)+'">':"")+'<div>'+content+'</div></div>';
+    return '<tr>'+ (forward?cell("名称",name('<strong>'+esc(x.name)+'</strong>'))+cell("来源",autoPeer(x.source,x.source_title))+cell("目标",autoPeer(x.target,x.target_title))+cell("匹配 / 转发方式",text("包含："+(x.include||"全部"))+(x.exclude?text("排除："+x.exclude):"")+text(x.prefix?"方式：添加前缀":"方式：转发原消息")):cell("名称 / 目标",name('<strong>'+esc(x.name)+'</strong><br>'+autoPeer(x.target,x.target_title)))+cell("执行计划",esc(autoCron(x.cron))+(autoCron(x.cron)!==x.cron?'<br><span class="hint">'+esc(x.cron)+'</span>':""))+cell("发送内容",text(x.message))+cell("下次计划",esc(dt(x.next))+(x.cron_error?'<div class="error">'+esc(x.cron_error)+'</div>':"")))+cell("状态",autoStatus(x))+cell("最近执行",autoLast(x))+cell("操作",ops)+'</tr>'
    }).join("")+'</tbody></table></div>':empty("暂无"+title);
+   document.querySelectorAll("[data-auto-select]").forEach(el=>el.onchange=()=>{if(!batchMode||batchBusy)return;if(el.checked)selected.add(el.dataset.autoSelect);else selected.delete(el.dataset.autoSelect);syncBatch()});
+   syncBatch();
    bindButtons("[data-auto-edit]",d=>autoEditor(kind,rows.find(x=>x.id===d.autoEdit),()=>load(true)));
+   bindButtons("[data-auto-validate]",d=>archiveModal("检查配置",'<p>重新检查会话权限与任务配置，不会发送消息或改变启停状态。</p>',"开始检查",async()=>{const r=await api(endpoint+"/"+encodeURIComponent(d.autoValidate)+"/validate",{});toast(r.message||"配置检查通过，未发送消息")}));
+
    bindButtons("[data-auto-toggle]",async d=>{const x=rows.find(r=>r.id===d.autoToggle);if(!x)return;const change=async()=>{await api(endpoint+"/"+x.id+"/toggle",{enabled:!x.enabled});await load(true)};if(!x.enabled&&summary.master){archiveModal("启用"+(forward?"规则":"任务"),'<p>启用「'+esc(x.name)+'」后，将按配置自动执行。</p>',"确认启用",change)}else await change()});
    bindButtons("[data-auto-delete]",d=>{const x=rows.find(r=>r.id===d.autoDelete);if(x)archiveModal("删除"+(forward?"规则":"任务"),'<p>确认删除「'+esc(x.name)+'」？此配置将停止后续执行，历史运行记录会保留。</p>',"确认删除",async()=>{await api(endpoint+"/"+x.id+"/delete",{});toast("已删除");await load(true)},true)})
  }
@@ -334,31 +369,62 @@ async function automationManagement(n,kind){
  }
  $a("master").onchange=()=>{if(!summary)return;const enabled=$a("master").checked;$a("master").checked=summary.master;const change=async()=>{await api("/settings",{[setting]:enabled});toast(enabled?"已开启":"已暂停");await load(true)};if(enabled)archiveModal("开启"+(forward?"自动转发":"定时任务"),'<p>开启后，已启用的'+title+'将按照配置自动执行。暂停的项目不受影响。</p>',"确认开启",change);else archiveModal("暂停全部",'<p>暂停总开关后不再自动执行，已有配置和运行记录均保留。</p>',"确认暂停",change)};
  $a("new").onclick=()=>autoEditor(kind,null,()=>load(true));
- function jump(value){current=Math.max(1,Math.min(pages,Math.trunc(Number(value))||1));load(true).then(()=>{if(n===refreshVersion)$a("result").scrollIntoView({block:"start",behavior:listScrollBehavior()})}).catch(e=>toast(e.message))}
+ $a("batch-toggle").onclick=()=>setBatch(!batchMode);$a("batch-exit").onclick=()=>setBatch(false);
+ $a("unselect").onclick=()=>{selected.clear();syncBatch()};
+ $a("select-all").onchange=e=>{if(!batchMode||batchBusy)return;selected.clear();if(e.target.checked)rows.forEach(x=>selected.add(x.id));syncBatch()};
+ $a("batch-run").onclick=()=>{
+   if(!selected.size||batchBusy)return;
+   const ids=[...selected],action=$a("batch-action").value,labels={enable:"批量启用",pause:"批量暂停",delete:"批量删除"},notes={enable:"仅启用选中的项目，总开关打开时才会自动执行，不会立刻主动发送测试消息。",pause:"停止选中任务后续执行，已经发送或正在发送的消息不可撤回。",delete:"删除选中的配置，正在执行的任务会跳过；历史日志和防重复发送记录保留。"};
+   archiveModal(labels[action],'<p>确认处理 '+ids.length+' 条'+title+'？</p><div class="info-strip">'+notes[action]+'</div>',"确认"+labels[action].slice(2),async()=>{
+     batchBusy=true;syncBatch();try{
+      const result=await api(endpoint+"/batch",{action,ids});
+      for(const item of result.items)if(item.ok)selected.delete(item.id);
+      const text="成功 "+result.success+" 项 · 跳过 "+result.skipped+" 项 · 失败 "+result.failed+" 项";
+      const issues=result.items.filter(x=>!x.ok).map(x=>(rows.find(r=>r.id===x.id)?.name||x.id)+"："+x.message);
+      $a("batch-result").textContent=text+(issues.length?"；"+issues.join("；"):"");toast(text);await load(true).catch(e=>toast("操作已完成，列表更新失败："+e.message))
+     }finally{batchBusy=false;syncBatch()}
+   },action==="delete")
+ };
+
+ function jump(value){if(batchBusy)return;selected.clear();current=Math.max(1,Math.min(pages,Math.trunc(Number(value))||1));load(true).then(()=>{if(n===refreshVersion)$a("result").scrollIntoView({block:"start",behavior:listScrollBehavior()})}).catch(e=>toast(e.message))}
  $a("prev").onclick=()=>jump(current-1);$a("next").onclick=()=>jump(current+1);$a("jump-form").onsubmit=e=>{e.preventDefault();jump($a("jump").value)};
  function changeSize(){const el=$a("size");if(!el.checkValidity())return;const value=Number(el.value);if(value===size)return;size=value;stateSet(prefix+"-page-size",size);jump(1)}
  $a("size").onchange=changeSize;$a("size-form").onsubmit=e=>{e.preventDefault();changeSize()};
- function search(){q=$a("q").value.trim();state=$a("filter").value;current=1;load(true).catch(e=>toast(e.message))}
+ function search(){if(batchBusy)return;selected.clear();q=$a("q").value.trim();state=$a("filter").value;current=1;load(true).catch(e=>toast(e.message))}
  $a("search").onclick=search;$a("filter").onchange=search;$a("q").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();search()}};
  $a("reset").onclick=()=>{$a("q").value="";$a("filter").value="";search()};
- await load(true);if(n!==refreshVersion)return;timer=setInterval(()=>{if(document.visibilityState==="visible"&&!document.querySelector("dialog[open]"))load().catch(()=>{})},5000)
+ await load(true);if(n!==refreshVersion)return;timer=setInterval(()=>{if(document.visibilityState==="visible"&&!batchBusy&&!document.querySelector("dialog[open]"))load().catch(()=>{})},5000)
 }
 async function forward(n){return automationManagement(n,"forward")}
 async function schedule(n){return automationManagement(n,"schedule")}
-function logRows(r){return r.length?r.map(x=>'<div class="log"><span class="muted">'+esc(dt(x.date))+'</span><span class="badge">'+esc(x.kind)+'</span><span>'+esc(x.detail)+'</span></div>').join(""):empty("暂无运行记录")}
+function logRows(r){return r.length?r.map(x=>'<div class="log"><span class="muted">'+esc(dt(x.date))+'</span><span class="badge">'+esc(logKind(x.kind))+'</span><span>'+logStatus(x.level||"info")+' '+esc(x.detail)+'</span></div>').join(""):empty("暂无重要事件")}
 async function logs(n){return renderLogs(n)}
-async function settings(n){let c=await api("/settings");const archiveInfo=await api("/archive/info");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话独立保存在 /data；当前聊天归档目录 <strong>'+esc(archiveInfo.directory)+'</strong> 由 Docker Compose 挂载。待写入日志文件：'+esc(archiveInfo.pending_files)+'</div><form id="system-form">'+field("执行时区","timezone",c.timezone)+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("自动化执行日志保留天数（0=永久）","automation_log_retention_days",c.automation_log_retention_days??30,"number")+'<button class="primary">保存设置</button></form>')+card("存储维护",'<p class="muted">系统日志最多保留 5000 条。自动化执行日志按设定保留天数自动清理，防止重复转发和定时发送的内部记录会保留。</p><div id="maintenance-stats" class="maintenance-stats"><span class="hint">正在检查当前账号…</span></div><div class="toolbar"><button id="maintenance-logs" type="button">清理过期日志</button><button id="maintenance-temp" type="button">清理孤立临时文件</button></div><p class="hint">手动维护只作用于当前账号；不会清除聊天归档、账号会话、完成的文件或已有下载任务的临时文件。</p>')+card("配置备份与迁移",'<p>导出不含登录凭据的配置，任务默认禁用，迁移后需要确认。</p><button id="config-export">导出配置 JSON</button><div class="divider"></div><p class="hint">兼容旧版定时签到 YAML、tg-message JSON 和本项目的配置。所有导入项默认停用，凭据不会导入。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("管理员账号",'<p class="muted">在右上角个人信息中修改头像、用户名及管理员密码。</p><button data-profile="1" class="primary">打开个人信息</button>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
- bindForm("#system-form",async d=>{d.archive_default_retention=Number(d.archive_default_retention);d.max_file_mib=Number(d.max_file_mib);d.automation_log_retention_days=Number(d.automation_log_retention_days);c=await api("/settings",d);toast("设置已保存");await loadMaintenance().catch(()=>{})});
- let maintenance=null;
- async function loadMaintenance(){const v=await api("/maintenance");if(n!==refreshVersion)return;maintenance=v;$("#maintenance-stats").innerHTML=[["可见日志",v.visible_logs+" 条"],["可清理孤立文件",v.temp_files+" 个"],["可释放空间",fmt(v.temp_bytes)]].map(([k,x])=>'<div><span class="muted">'+esc(k)+'</span><strong>'+esc(x)+'</strong></div>').join("");$("#maintenance-logs").disabled=!c.automation_log_retention_days||!v.visible_logs;$("#maintenance-temp").disabled=!v.temp_files}
- $("#maintenance-logs").onclick=()=>archiveModal("清理过期日志",'<p>清理当前账号早于 '+esc(c.automation_log_retention_days)+' 天的可见日志？</p><div class="info-strip">不会清除防重发记录、任务配置或聊天归档。</div>',"确认清理",async()=>{const r=await api("/maintenance",{action:"prune",days:c.automation_log_retention_days});toast("已清理 "+r.total+" 条过期日志");await loadMaintenance()},true);
- $("#maintenance-temp").onclick=()=>archiveModal("清理孤立临时文件",'<p>仅清理超过 24 小时、没有任何下载任务关联的临时文件，当前可清理 '+esc(maintenance?.temp_files||0)+' 个。</p><p class="hint">不会删除下载成品、正在下载或暂停任务的临时文件。</p>',"确认清理",async()=>{const r=await api("/maintenance",{action:"temp"});toast("已清理 "+r.temp_files+" 个文件 · 释放 "+fmt(r.temp_bytes));await loadMaintenance()},true);
- loadMaintenance().catch(e=>{if(n===refreshVersion)$("#maintenance-stats").textContent=e.message});
+async function settings(n){let c=await api("/settings");const archiveInfo=await api("/archive/info");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话独立保存在 /data；当前聊天归档目录 <strong>'+esc(archiveInfo.directory)+'</strong> 由 Docker Compose 挂载。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("系统日志保留天数（0=永久）","log_retention_days",c.log_retention_days??365,"number")+'<p class="hint">每天自动清理超过保留天数的应用日志（运行、转发、定时、下载等）。不会删除防重复发送记录、聊天归档和下载文件。Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出不含登录凭据的配置，任务默认禁用，迁移后需要确认。</p><button id="config-export">导出配置 JSON</button><div class="divider"></div><p class="hint">所有导入项默认停用，凭据不会导入。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p><div class="divider"></div><h3>加密备份与恢复</h3><p class="hint">包含当前工作空间的 Telegram 登录凭据及任务配置，不包含聊天归档、下载文件或 Web 管理员密码。备份文件需妥善保存，恢复到空工作空间。</p><div class="toolbar"><button id="credential-backup">导出加密备份</button><button id="credential-restore">恢复加密备份</button></div>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
+ bindForm("#system-form",async d=>{d.archive_default_retention=Number(d.archive_default_retention);d.max_file_mib=Number(d.max_file_mib);d.log_retention_days=Number(d.log_retention_days);c=await api("/settings",d);toast("设置已保存")});
  $("#config-export").onclick=()=>location.href=apiPath("/config/export");
  let importText="";
  $("#import-preview").onclick=async()=>{try{const f=$("#config-file").files[0];if(!f||f.size>120000)throw Error("请选择小于 120 KB 的配置文件");importText=await f.text();const r=await api("/config/import/preview",{content:importText});$("#import-result").textContent="待导入："+r.sources+" 个来源，"+r.rules+" 条转发，"+r.schedules+" 个定时任务，跳过 "+r.skipped+" 项。";$("#import-apply").disabled=false}catch(e){toast(e.message)}};
  $("#config-file").onchange=()=>{$("#import-apply").disabled=true;importText=""};
  $("#import-apply").onclick=async()=>{try{if(!importText)return;await api("/config/import/apply",{content:importText});$("#import-result").textContent="已导入，新增规则均处于关闭状态。";$("#import-apply").disabled=true;importText="";toast("导入完成")}catch(e){toast(e.message)}};
+
+ const passwordFields='<label class="field">管理员密码<input type="password" name="password" autocomplete="current-password" required></label><label class="field">备份密码（至少 12 个字符）<input type="password" name="backup_password" autocomplete="new-password" minlength="12" maxlength="256" required></label>';
+ $("#credential-backup").onclick=()=>{
+   if(!window.isSecureContext){toast("请通过 HTTPS 页面操作加密凭据备份");return}
+   archiveModal("导出加密备份",'<p>备份包含 Telegram 登录凭据，仅能使用你设置的备份密码解密。请不要分享文件或密码。</p>'+passwordFields+'<label class="field">确认备份密码<input type="password" name="repeat_password" autocomplete="new-password" minlength="12" maxlength="256" required></label>',"加密并下载",async d=>{
+     if(d.backup_password!==d.repeat_password)throw Error("两次备份密码不一致");
+     const r=await api("/config/backup/export",{password:d.password,backup_password:d.backup_password});
+     const url=URL.createObjectURL(new Blob([r.content],{type:"application/octet-stream"})),a=document.createElement("a");a.href=url;a.download="TG-Hub-"+new Date().toISOString().slice(0,10)+".tghub";a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
+     toast(r.personal_session?"加密备份已下载，含个人登录会话":"加密备份已下载，当前没有已绑定的个人会话");
+   });
+ };
+ $("#credential-restore").onclick=()=>{
+   if(!window.isSecureContext){toast("请通过 HTTPS 页面操作加密凭据恢复");return}
+   const d=archiveModal("恢复加密备份",'<p>请先新增并切换至空工作空间，恢复不会覆盖已有账号。所有导入项与 Telegram 连接默认关闭，请停止旧实例后再启用，避免两端同时登录。</p><label class="field">加密备份文件<input type="file" id="credential-restore-file" accept=".tghub" required></label>'+passwordFields,"确认恢复",async values=>{
+     const f=d.querySelector("#credential-restore-file").files[0];if(!f||f.size>190000)throw Error("请选择有效的 .tghub 备份文件");
+     const r=await api("/config/backup/restore",{password:values.password,backup_password:values.backup_password,content:await f.text()});
+     toast("恢复完成："+r.sources+" 个来源、"+r.rules+" 条转发、"+r.schedules+" 个定时任务"+(r.personal_session?"，包含个人登录会话":"")+"；连接及任务默认关闭");
+   });
+ };
 
 }
 let profileDraft=null,profileOpenSeq=0,avatarReadSeq=0;

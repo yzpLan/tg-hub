@@ -97,6 +97,26 @@ assert all_system["total"] == 65 and len(all_system["items"]) == 50 and all_syst
 tail = lm.event_page("system", page=999)
 assert tail["page"] == 2 and len(tail["items"]) == 15
 assert lm.event_page("system", status="error")["total"] == 1
+# New combined list sorts and paginates globally, not 50 rows per partition.
+unified = lm.unified_page()
+assert unified["total"] == 71 and len(unified["items"]) == 50 and unified["pages"] == 2, unified
+assert unified == lm.unified_page("all")
+assert unified["items"] == sorted(unified["items"], key=lambda r:(r["date"],r["id"]), reverse=True)
+assert lm.unified_page(page=2)["total"] == 71 and len(lm.unified_page(page=2)["items"]) == 21
+assert lm.unified_page("system")["total"] == 65
+assert lm.unified_page("account",status="error")["total"] == 1
+assert lm.unified_page("forward",status="warning")["total"] == 2
+assert lm.unified_page("forward",status="info")["total"] == 2
+assert lm.unified_page(status="warning")["total"] == 3
+assert lm.unified_page("forward",status="sent",task="forward1")["items"][0]["level"] == "info"
+assert lm.unified_page("forward",status="uncertain")["items"][0]["level"] == "warning"
+assert lm.unified_page("all",task="forward1")["total"] == 1
+assert lm.unified_page(start="2020-12-31",end="2020-12-31")["items"][0]["detail"] == "first"
+assert "account" in unified["modules"] and "download" in unified["modules"]
+for params in ({"kind":"bad query"}, {"kind":"system","task":"forward1"}, {"status":"bad"}, {"start":"2025-99-01"}):
+    try:lm.unified_page(**params)
+    except ValueError:pass
+    else:raise AssertionError("invalid unified filter accepted")
 for params in ({"tab": "bad"}, {"start":"2027-01-02", "end":"2027-01-01"}, {"start":"2027-99-99"}, {"status":"unknown"}):
     try:
         lm.event_page(**params)
@@ -115,16 +135,20 @@ lm.dispatch_snapshot("sched:inflight:2025-01-01", "schedule", task_id="inflight"
 event("forward", "old operational", at=old)
 before = db.rows("SELECT * FROM dispatch ORDER BY key")
 assert lm.maintenance(0, cleanup=False)["logs"]["total"] == 0
+# Default 365 days prunes all visible types, while retaining the last 45 days.
+default_prune = lm.maintenance(cleanup=False)
+assert default_prune["logs"] == {"system":3,"forward":0,"schedule":0,"total":3},default_prune
+assert lm.event_page("system",status="error")["total"] == 1
 old_last = automation_store.dispatch_meta("schedule", "old-only")
 result = lm.maintenance(30, cleanup=False)
-assert result["logs"]["forward"] == 2 and result["logs"]["schedule"] == 1, result
+assert result["logs"]["forward"] == 2 and result["logs"]["schedule"] == 1 and result["logs"]["system"] == 1, result
 assert db.rows("SELECT * FROM dispatch ORDER BY key") == before
 assert automation_store.dispatch_meta("schedule", "old-only") == old_last
 assert not db.reserve("sched:old-only:2025-01-01", "schedule")
 assert lm.event_page("schedule", status="sending")["total"] == 1
 assert not lm.event_page("schedule", task="old-only")["items"]
 assert not lm.event_page("forward", task="legacy", start="2001-01-01", end="2001-01-01")["items"]
-assert lm.event_page("system", status="error")["total"] == 1  # system not auto-pruned
+assert lm.event_page("system", status="error")["total"] == 0  # all visible types now auto-pruned
 db.finish("sched:inflight:2025-01-01", "sent")
 assert not lm.event_page("schedule", task="inflight")["items"]
 lm.maintenance(30, cleanup=False)
@@ -133,7 +157,14 @@ before = db.rows("SELECT * FROM dispatch ORDER BY key")
 assert lm.prune_logs("forward", 0)["forward"] == 4
 assert lm.event_page("forward")["total"] == 0 and lm.event_page("schedule")["total"] == 2
 assert db.rows("SELECT * FROM dispatch ORDER BY key") == before
-assert lm.prune_logs("system", 0)["system"] == 65 and lm.event_page("system")["total"] == 0
+assert lm.prune_logs("system", 0)["system"] == 61 and lm.event_page("system")["total"] == 0
+event("archive","module to clear",at=datetime.now(timezone.utc).isoformat())
+event("account","other module",at=datetime.now(timezone.utc).isoformat())
+module_prune = lm.prune_logs("archive",0)
+assert module_prune["archive"] == 1 and module_prune["total"] == 1
+assert lm.unified_page("archive")["total"] == 0 and lm.unified_page("account")["total"] == 1
+assert lm.prune_logs("system",0)["system"] == 1
+
 new_key = "fwd:legacy:-10011:99"
 assert db.reserve(new_key, "forward")
 lm.dispatch_snapshot(new_key, "forward", task_id="legacy", name="new")
@@ -199,4 +230,4 @@ assert otherlm.event_page("system")["total"]==1 and lm.event_page("system")["tot
 otherlm.prune_logs("all",0)
 assert lm.event_page("forward")["total"]==1
 assert not otherlm.event_page("system")["items"]
-print("PASS: log tabs, historical snapshots and fallback names, deduplicated execution events, timezone date filters, 50-row server pagination, non-destructive retention, permanent dispatch keys, safe orphan cleanup, workspace isolation")
+print("PASS: unified log stream, module/severity filters, 365-day retention, legacy log tabs, historical snapshots and fallback names, deduplicated execution events, timezone date filters, 50-row server pagination, non-destructive retention, permanent dispatch keys, safe orphan cleanup, workspace isolation")

@@ -74,12 +74,10 @@ async def run_http(engine,j):
         if db.write("UPDATE jobs SET status='finalizing',updated=? WHERE id=? AND status='running'",(db.utcnow(),jid))!=1:raise Interrupted()
         dest=await asyncio.to_thread(publish,part,folder,safe_name(info["name"]),sha)
         db.set_job(jid,status="complete",bytes=actual,total=actual,path=str(dest.relative_to(db.DOWNLOADS)),sha256=sha,error="")
-        db.log("download","网络文件已保存")
         await notify(engine,entry["owner"],"✅ 下载完成\n"+dest.name+"\n位置："+download_queue.display_path(str(dest.relative_to(db.DOWNLOADS))))
     except Interrupted:pass
     except asyncio.CancelledError:raise
     except Exception as ex:
         detail=str(ex) if isinstance(ex,(LinkTaskError,link_download.LinkDownloadError)) else "下载失败："+type(ex).__name__
         if current(jid)["status"] in ("running","finalizing"):db.set_job(jid,status="failed",error=detail)
-        db.log("download","网络文件下载失败","warning")
         if entry:await notify(engine,entry["owner"],"下载失败："+detail)

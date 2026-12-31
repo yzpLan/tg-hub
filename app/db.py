@@ -2,6 +2,7 @@ import hashlib, hmac, json, os, re, secrets, sqlite3, stat, time, sys
 from pathlib import Path, PurePosixPath
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 WORKSPACE_ID=getattr(sys.modules[__package__],"WORKSPACE_ID","main")
 DATA=Path(os.getenv("TG_HUB_DATA","/data"))
@@ -10,7 +11,7 @@ if WORKSPACE_ID!="main":
     DATA=DATA/"accounts"/WORKSPACE_ID
     DOWNLOADS=DOWNLOADS/".pending"/WORKSPACE_ID
 DB=DATA/"hub.sqlite3"
-DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096,"automation_log_retention_days":30}
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":365}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
 @contextmanager
 def conn():
@@ -45,6 +46,7 @@ def init(storage=True):
         CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY,name TEXT NOT NULL,target TEXT NOT NULL,message TEXT NOT NULL,cron TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY,kind TEXT NOT NULL,created TEXT NOT NULL,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT NOT NULL,level TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS dialog_cache(slot INTEGER PRIMARY KEY CHECK(slot=1),owner TEXT NOT NULL,updated TEXT NOT NULL,payload TEXT NOT NULL);
         """)
         # Add display titles without changing existing IDs, switches or rules.
         for table,fields in (("rules",("source_title","target_title")),("schedules",("target_title",))):
@@ -58,6 +60,14 @@ def init(storage=True):
             init_registry(c)
         c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status IN ('running','finalizing')")
         c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
+        if not c.execute("SELECT 1 FROM settings WHERE key='log_retention_days'").fetchone():
+            old_retention=c.execute("SELECT value FROM settings WHERE key='automation_log_retention_days'").fetchone()
+            try:legacy=json.loads(old_retention[0]) if old_retention else 30
+            except (TypeError,ValueError):legacy=30
+            # The old 30-day setting was for automation only; the new unified
+            # default is 365 days. Preserve any deliberately non-default setting.
+            days=legacy if type(legacy) is int and 0<=legacy<=3650 and legacy!=30 else 365
+            c.execute("INSERT INTO settings VALUES('log_retention_days',?)",(json.dumps(days),))
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
         c.execute("INSERT OR IGNORE INTO settings VALUES('admin_avatar',?)",(json.dumps(""),))
         if not c.execute("SELECT 1 FROM settings WHERE key='password_hash'").fetchone():
@@ -94,6 +104,12 @@ def settings():
         global_cfg=shared.settings()
         for k in (*GLOBAL_KEYS,"admin_username","admin_avatar","password_is_default"):
             result[k]=global_cfg[k]
+    # Compose TZ is authoritative when supplied; the stored zone is a
+    # backwards-compatible fallback for older standalone installations.
+    env_tz=os.getenv("TZ","").strip()
+    if env_tz:
+        try:ZoneInfo(env_tz);result["timezone"]=env_tz
+        except (ValueError,KeyError):pass
     return result
 def save_settings(data):
     if WORKSPACE_ID!="main":
@@ -145,14 +161,25 @@ def rows(sql,args=()):
     with conn() as c:return [dict(x) for x in c.execute(sql,args)]
 def write(sql,args=()):
     with conn() as c:return c.execute(sql,args).rowcount
+def safe_log_detail(value,limit=1200):
+    # Controlled diagnostic context only. Redact credential-like strings and
+    # signed URL parameters even if a future caller accidentally includes them.
+    text=re.sub(r"[\x00-\x1f\x7f]+"," ",str(value or ""))
+    text=re.sub(r"(?i)\b\d{5,}:[A-Za-z0-9_-]{20,}\b","[已隐藏凭据]",text)
+    text=re.sub(r"(?i)\b(api[_ -]?hash|bot[_ -]?token|password|access[_ -]?token|token|secret)\s*[:=]\s*[^\s,;]+",r"\1=[已隐藏]",text)
+    text=re.sub(r"(?i)((?:https?|socks[45])://)[^/\s@]+@",r"\1[已隐藏]@",text)
+    text=re.sub(r"(?i)(https?://[^\s?#]+)[?#][^\s]+",r"\1?[参数已隐藏]",text)
+    return text[:limit]
+
 def log(kind,detail,level="info"):
-    # Only controlled status strings. No message contents, tokens or exception repr.
+    # Keep visible application logs by date via daily maintenance, not an
+    # arbitrary short row cap. Avoid per-message/progress log spam in callers.
+    if level not in ("info","warning","error"):level="info"
     with conn() as c:
-        c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(utcnow(),level,kind,detail[:400]))
-        c.execute("DELETE FROM events WHERE id < (SELECT COALESCE(MAX(id),0)-5000 FROM events)")
+        c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(utcnow(),level,str(kind)[:60],safe_log_detail(detail)))
 def reserve(key,kind):
     return write("INSERT OR IGNORE INTO dispatch VALUES(?,?,?,'sending','')",(key,kind,utcnow()))==1
-def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,error[:100],key))
+def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,safe_log_detail(error,600),key))
 def saved_file_state(job):
     """Check the current saved file without mutating historical job status.
     Never follow symlinks or mistake an inaccessible workspace for deletion.
