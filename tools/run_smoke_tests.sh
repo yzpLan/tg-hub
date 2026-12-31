@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+image="${1:-tg-hub:0.1.0-beta.1}"
+for t in auth_smoke multi_smoke archive_smoke name_sync_smoke dialog_cache_smoke local_cleanup_activity_smoke automation_actual_test_smoke credential_backup_smoke archive_diagnostics_smoke automation_batch_smoke ui_contract_smoke archive_lists_smoke log_maintenance_smoke log_live_smoke automation_smoke download_queue_smoke unified_download_smoke link_download_smoke download_logs_smoke smoke; do
+  echo "=== $t"
+  set --
+  case "$t" in credential_backup_smoke|smoke|local_cleanup_activity_smoke) set -- -e TG_HUB_ADMIN_PASSWORD=qa-test-admin;; esac
+  docker run --rm --network none "$@" -e PYTHONPATH=/opt/tg-hub -e TG_HUB_DATA=/tmp/data -e TG_HUB_ARCHIVES=/tmp/archives -e TG_HUB_DOWNLOADS=/tmp/downloads -v "$PWD/tests:/opt/tg-hub/tests:ro" "$image" python "tests/$t.py"
+done

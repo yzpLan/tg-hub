@@ -1,0 +1,102 @@
+name: Test and build TG Hub images
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tg-hub-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Validate release files
+        run: python3 tools/check_release.py
+      - name: Build on native architecture
+        run: |
+          version="$(python3 tools/check_release.py)"
+          docker build --pull --build-arg "VERSION=$version" --build-arg "REVISION=$GITHUB_SHA" -t "tg-hub-ci:$version" .
+          test "$(docker image inspect --format '{{.Architecture}}' "tg-hub-ci:$version")" = "${{ matrix.arch }}"
+      - name: Run offline regression and fresh-install Compose smoke test
+        run: |
+          version="$(python3 tools/check_release.py)"
+          sh tools/run_smoke_tests.sh "tg-hub-ci:$version"
+          sh tools/compose_smoke.sh "tg-hub-ci:$version"
+      - name: Review Python dependency advisories
+        run: |
+          version="$(python3 tools/check_release.py)"
+          docker run --rm -v "$PWD/tools/audit_dependencies.py:/tmp/audit_dependencies.py:ro" "tg-hub-ci:$version" python /tmp/audit_dependencies.py
+      - name: Stage tested architecture image
+        if: github.ref_type == 'tag' || (github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version="$(python3 tools/check_release.py)"
+          repo="ghcr.io/${{ github.repository }}"
+          repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
+          tag="$repo:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "tg-hub-ci:$version" "$tag"
+          docker push "$tag"
+  publish:
+    needs: test
+    if: github.ref_type == 'tag' || (github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Publish multi-architecture manifest after both tests
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(python3 tools/check_release.py)"
+          repo="ghcr.io/${{ github.repository }}"
+          repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
+          base="$repo:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            # Never overwrite the version-specific release tag.
+            if docker buildx imagetools inspect "$repo:$version" >/dev/null 2>&1; then
+              echo "Release version already exists; bump the version instead of replacing it."
+              exit 1
+            fi
+            docker buildx imagetools create -t "$repo:$version" "$base-amd64" "$base-arm64"
+            case "$version" in
+              *-alpha.*) ;;
+              *-beta.*|*-rc.*) docker buildx imagetools create -t "$repo:beta" "$repo:$version";;
+              *) docker buildx imagetools create -t "$repo:latest" "$repo:$version";;
+            esac
+            docker buildx imagetools inspect "$repo:$version"
+          else
+            # Only while the source repository is private: preview for owner acceptance.
+            docker buildx imagetools create -t "$repo:$version-preview" "$base-amd64" "$base-arm64"
+            docker buildx imagetools inspect "$repo:$version-preview"
+          fi

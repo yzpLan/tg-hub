@@ -1,6 +1,6 @@
 services:
   tg-hub:
-    image: tg-hub:0.1.0-alpha.35
+    image: tg-hub:0.1.0-beta.1
     build: .
     container_name: tg-hub
     user: "${PUID:-1000}:${PGID:-1001}"
@@ -14,6 +14,7 @@ services:
       TG_HUB_ARCHIVES: /archives
       TG_HUB_SECURE_COOKIE: "${TG_HUB_SECURE_COOKIE:-0}"
       TG_HUB_PUBLIC_ORIGINS: "${TG_HUB_PUBLIC_ORIGINS:-}"
+      TG_HUB_SOURCE_URL: "${TG_HUB_SOURCE_URL:-}"
     ports:
       - "${TG_HUB_BIND:-127.0.0.1}:${TG_HUB_PORT:-8786}:8786"
     volumes:

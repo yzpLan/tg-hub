@@ -47,7 +47,9 @@ try:
         data=request("/static/"+name,raw=True)
         image=Image.open(io.BytesIO(data))
         assert image.size==(size,size) and image.mode=="RGB"
-    assert b'apple-touch-icon' in request("/",raw=True)
+    page=request("/",raw=True)
+    assert b'apple-touch-icon' in page and b'AGPL-3.0' in page and b'https://github.com/yzpLan/tg-hub' in page
+    assert b'__TG_HUB_SOURCE_URL__' not in page
     csrf=request("/api/login",{"username":"root","password":"admin"})["csrf"]
     assert len(request("/api/workspaces"))==1
     request("/api/workspaces",{"label":"QA二"},status=403)

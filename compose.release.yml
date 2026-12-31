@@ -1,0 +1,26 @@
+services:
+  tg-hub:
+    image: ${TG_HUB_IMAGE:-ghcr.io/yzplan/tg-hub:0.1.0-beta.1}
+    user: "${PUID:-1000}:${PGID:-1001}"
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      TG_HUB_ADMIN_USERNAME: "${TG_HUB_ADMIN_USERNAME:-root}"
+      TG_HUB_ADMIN_PASSWORD: "${TG_HUB_ADMIN_PASSWORD:-}"
+      TG_HUB_DATA: /data
+      TG_HUB_DOWNLOADS: /downloads
+      TG_HUB_DOWNLOAD_DISPLAY_ROOT: "${TG_HUB_DOWNLOAD_DIR:-./downloads}"
+      TG_HUB_ARCHIVES: /archives
+      TG_HUB_SECURE_COOKIE: "${TG_HUB_SECURE_COOKIE:-0}"
+      TG_HUB_PUBLIC_ORIGINS: "${TG_HUB_PUBLIC_ORIGINS:-}"
+      TG_HUB_SOURCE_URL: "${TG_HUB_SOURCE_URL:-}"
+    ports:
+      - "${TG_HUB_BIND:-127.0.0.1}:${TG_HUB_PORT:-8786}:8786"
+    volumes:
+      - "${TG_HUB_DATA_DIR:-./data}:/data"
+      - "${TG_HUB_DOWNLOAD_DIR:-./downloads}:/downloads"
+      - "${TG_HUB_ARCHIVE_DIR:-./archives}:/archives"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

@@ -1003,4 +1003,13 @@ app.mount("/static",StaticFiles(directory=Path(__file__).resolve().parent.parent
 @app.get("/")
 async def index():
     template=(Path(__file__).resolve().parent.parent/"static"/"index.html").read_text(encoding="utf-8")
-    return HTMLResponse(template.replace("__TG_HUB_VERSION__",VERSION))
+    revision=os.getenv("TG_HUB_SOURCE_REVISION","")
+    source="https://github.com/yzpLan/tg-hub"+("/tree/"+revision if re.fullmatch(r"[0-9a-f]{40}",revision) else "")
+    # Modified deployments can explicitly set the corresponding source URL.
+    override=os.getenv("TG_HUB_SOURCE_URL","").strip()
+    if override:
+        try:
+            u=urlsplit(override)
+            if u.scheme=="https" and u.hostname and not u.username and not u.password:source=override
+        except ValueError:pass
+    return HTMLResponse(template.replace("__TG_HUB_VERSION__",VERSION).replace("__TG_HUB_SOURCE_URL__",html.escape(source,quote=True)))

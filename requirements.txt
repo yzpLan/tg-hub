@@ -1,9 +1,11 @@
 Telethon==1.46.0
-fastapi==0.115.14
+fastapi==0.170.8
+starlette==1.11.2
 uvicorn==0.34.3
 qrcode[pil]==8.2
+pillow==13.0.0
 croniter==6.0.0
 PyYAML==6.0.2
 python-socks[asyncio]==2.7.1
 regex==2024.11.6
-cryptography==46.0.5
+cryptography==51.0.1
