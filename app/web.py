@@ -12,12 +12,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
 from . import db, archive_store, download_queue, automation_store, archive_lists, log_maintenance
+from .automation_test import AutomationTest
 from app import db as shared_db
 from app import workspaces as registry
 from .version import VERSION
 from .engine import Engine, UserError, KINDS, peer_ref, source_ref, parse_link, regex_match
 
-engine=Engine(); attempts={}; history_active={}; inspect_cache={}
+engine=Engine(); automation_test=AutomationTest(engine); attempts={}; history_active={}; inspect_cache={}
 COOKIE_SECURE=os.getenv("TG_HUB_SECURE_COOKIE","0")=="1"
 def origin_key(value):
     try:
@@ -84,6 +85,8 @@ async def security(request,call_next):
     return response
 @app.exception_handler(RequestValidationError)
 async def validation_error(request,e):
+    if request.url.path.startswith("/api/automation/test/"):
+        return JSONResponse({"detail":"测试请求无效，请检查任务配置"},status_code=422)
     if request.url.path.startswith(("/api/config/backup/","/api/config/credentials/","/api/settings/clear-")):
         return JSONResponse({"detail":"备份请求内容无效，请检查密码和文件"},status_code=422)
     return await request_validation_exception_handler(request,e)
@@ -656,6 +659,36 @@ async def job_action(jid:str,body:JobAction,csrf=Depends(auth)):
         raise UserError("任务当前无法执行此操作")
     if before:db.log("download",download_queue.job_log_label(before[0])+" · "+action_label+" · "+download_queue.STATUS_LABELS.get(before[0]["status"],"未知")+" → "+download_queue.STATUS_LABELS.get(target,"未知")+" · 已保存 "+download_queue.file_size(before[0]["bytes"]))
     return {"ok":True}
+class AutomationTestPrepare(BaseModel):
+    kind:str=Field(min_length=1,max_length=20)
+    name:str=Field(min_length=1,max_length=100)
+    target:str=Field(min_length=1,max_length=512)
+    source:str=Field(default="",max_length=512)
+    include:str=Field(default="",max_length=200)
+    exclude:str=Field(default="",max_length=200)
+    prefix:str=Field(default="",max_length=300)
+    message_ref:str=Field(default="",max_length=512)
+    message:str=Field(default="",max_length=4096)
+    cron:str=Field(default="",max_length=128)
+class AutomationTestSend(BaseModel):
+    token:str=Field(min_length=48,max_length=48,pattern=r"^[0-9a-f]{48}$")
+    confirm:bool=False
+@app.post("/api/automation/test/prepare")
+async def automation_test_prepare(body:AutomationTestPrepare,csrf=Depends(auth)):
+    try:return await automation_test.prepare(body.model_dump(),csrf)
+    except UserError as e:
+        from .engine import diagnostic_label
+        kind=body.kind if body.kind in ("forward","schedule") else "system"
+        db.log(kind,"手动测试预览未完成 · "+diagnostic_label(body.name,100)+"："+diagnostic_label(str(e),160),"warning")
+        raise
+    except Exception as e:
+        from .engine import diagnostic_reason,diagnostic_type
+        kind=body.kind if body.kind in ("forward","schedule") else "system"
+        db.log(kind,"手动测试预览未完成："+diagnostic_reason(e)+"（"+diagnostic_type(e)+"）","warning")
+        raise UserError("测试未发送："+diagnostic_reason(e)) from None
+@app.post("/api/automation/test/send")
+async def automation_test_send(body:AutomationTestSend,csrf=Depends(auth)):
+    return await automation_test.send(body.token,csrf,body.confirm)
 class Rule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);source:str;target:str;include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);prefix:str=Field(default="",max_length=300);enabled:bool=False
 @app.get("/api/rules")

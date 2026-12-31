@@ -298,6 +298,7 @@ function autoEditor(kind,x,onSaved){
  const body=field(forward?"规则名称":"任务名称","name",v.name||"")+'<div class="toolbar automation-dialog-toolbar"><button type="button" data-auto-dialogs>刷新会话</button><span class="hint" data-auto-dialog-status>正在读取缓存…</span></div><div class="'+(forward?"two":"")+'">'+(forward?autoPeerField("source","来源",v.source||"",v.source_title||""):"")+autoPeerField("target","目标",v.target||"",v.target_title||"")+'</div>'+
  (forward?'<div class="two">'+field("包含正则（空=全部）","include",v.include||"")+field("排除正则","exclude",v.exclude||"")+'</div>'+field("命令前缀（可选）","prefix",v.prefix||"","text","留空正常转发")+'<details class="automation-test"><summary>测试匹配（不发送）</summary><label>模拟消息<textarea data-auto-test rows="3" placeholder="输入消息正文"></textarea></label><div class="toolbar"><button type="button" data-auto-preview>测试匹配</button><span data-auto-result class="hint" role="status"></span></div></details>':
  '<div class="two">'+field("每日时间快捷填充","daily",/^(\d{1,2}) (\d{1,2}) \* \* \*$/.test(v.cron||"")?autoCron(v.cron).slice(3):"","time")+field("Cron 五段时间","cron",v.cron||"0 9 * * *")+'</div><label>实际发送的消息<textarea name="message" rows="4" placeholder="例如 /checkin">'+esc(v.message||"")+'</textarea></label><div class="toolbar"><button type="button" data-auto-preview>预览执行时间</button><span class="hint">仅计算时间，不发送消息</span></div><div data-auto-result class="hint automation-next-times" role="status"></div>')+
+ '<div class="toolbar automation-live-toolbar">'+(forward?'<input data-auto-test-ref type="text" maxlength="512" aria-label="指定测试消息链接或编号" placeholder="指定来源消息链接 / ID（可选）">':"")+'<button type="button" data-auto-live-test>实际测试</button><span class="hint">实际发送一次，确认后执行</span></div><p data-auto-live-result class="hint" role="status"></p>'+
  '<div class="toolbar">'+checkbox("启用此"+(forward?"规则":"任务"),"enabled",Boolean(v.enabled))+'<span class="hint">总开关打开时，启用后将自动执行。</span></div>';
  const d=archiveModal((x?"编辑":"新建")+title,body,"保存"+(forward?"规则":"任务"),async data=>{
    if(!data.name.trim()||!data.target.trim()||(forward&&!data.source.trim()))throw Error("请填写名称和会话");
@@ -325,6 +326,34 @@ function autoEditor(kind,x,onSaved){
  loadDialogs();
  if(!forward)form.elements.daily.onchange=()=>{if(form.elements.daily.value){const [h,m]=form.elements.daily.value.split(":").map(Number);form.elements.cron.value=m+" "+h+" * * *"}};
  const previewBtn=d.querySelector("[data-auto-preview]");previewBtn.onclick=async()=>{previewBtn.disabled=true;result.textContent="正在检查…";try{if(forward){const r=await api("/rules/test",{include:form.elements.include.value,exclude:form.elements.exclude.value,text:d.querySelector("[data-auto-test]").value});result.textContent=r.matches?"匹配成功":"不匹配"}else{const r=await api("/schedules/preview",{cron:form.elements.cron.value});result.replaceChildren();const heading=document.createElement("div");heading.textContent="接下来执行时间";result.append(heading);for(const t of r.times){const line=document.createElement("div");line.textContent=dt(t);result.append(line)}}}catch(e){result.textContent=e.message}finally{previewBtn.disabled=false}}
+ const liveBtn=d.querySelector("[data-auto-live-test]"),liveResult=d.querySelector("[data-auto-live-result]");
+ liveBtn.onclick=async()=>{
+   if(liveBtn.disabled)return;
+   liveBtn.disabled=true;liveResult.classList.remove("error");liveResult.textContent="正在读取测试配置…";
+   try{
+     const data=formData(form);
+     if(!data.name.trim()||!data.target.trim()||(forward&&!data.source.trim()))throw Error("请先填写名称和会话");
+     const values={kind,name:data.name,target:data.target,source:data.source||"",include:data.include||"",exclude:data.exclude||"",prefix:data.prefix||"",message:data.message||"",cron:data.cron||"",message_ref:d.querySelector("[data-auto-test-ref]")?.value.trim()||""};
+     const r=await api("/automation/test/prepare",values);
+     if(!d.open)return;
+     const source=r.source?'<div class="hint">来源：'+esc(r.source.title)+'（'+esc(r.source.id)+'） · 消息 #'+esc(r.source_message_id)+'</div>':"";
+     const attachments=r.attachments?.length?'<div class="hint">'+r.attachments.map(x=>esc(x)).join("<br>")+'</div>':"";
+     const content='<p>将通过当前 Telegram 个人账号实际'+(forward?"转发或发送":"发送")+'一次，目标如下：</p><div class="info-strip"><strong>'+esc(r.target.title)+'</strong>（'+esc(r.target.id)+'）</div>'+source+'<div class="hint">'+esc(r.mode)+'</div><pre class="automation-test-message">'+esc(r.text)+'</pre>'+attachments+'<p class="hint">不会保存当前表单或改变任务开关、执行时间。正常任务仍按计划运行，请确认这是一条可以真实发送的消息。</p>';
+     liveResult.textContent="预览已准备，尚未发送";
+     archiveModal(forward?"确认实际转发测试":"确认实际发送测试",content,forward?"确认测试转发":"确认测试发送",async()=>{
+       liveResult.textContent="正在实际发送…";
+       try{
+         const outcome=await api("/automation/test/send",{token:r.token,confirm:true});
+         if(!d.open)return;
+         liveResult.classList.toggle("error",!outcome.ok);
+         liveResult.textContent=outcome.message+(outcome.message_id?" · 目标消息 #"+outcome.message_id:"");
+         toast(outcome.ok?"实际测试成功":outcome.message)
+       }catch(e){if(d.open){liveResult.classList.add("error");liveResult.textContent=e.message;toast(e.message)}}
+     })
+   }catch(e){if(d.open){liveResult.classList.add("error");liveResult.textContent=e.message;toast(e.message)}}
+   finally{if(d.open)liveBtn.disabled=false}
+ };
+
 }
 async function automationManagement(n,kind){
  const forward=kind==="forward",prefix=forward?"fwd":"sched",endpoint=forward?"/rules":"/schedules",title=forward?"转发规则":"定时任务",setting=forward?"forward_enabled":"schedule_enabled";
