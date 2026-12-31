@@ -1,0 +1,83 @@
+"""Simulated hour, exact projection ticks, isolated scratch data only.
+Set PROJECTION_SECONDS=2 for v1.0.2, 150 for candidate; CHECKPOINT_MINUTES=3 for candidate.
+"""
+import asyncio,datetime,os,time,json
+from pathlib import Path
+from types import SimpleNamespace as NS
+from app import db,archive_store as a,engine as m
+assert str(db.DATA).startswith("/bench/") and not db.DB.exists()
+db.init()
+base=datetime.datetime.now(datetime.timezone.utc).replace(hour=5,minute=0,second=0,microsecond=0)
+generation=(base-datetime.timedelta(hours=1)).isoformat()
+chats=[str(-1007000000000-i) for i in range(14)]
+with db.conn() as c:
+    c.executemany("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",[(x,"QA source "+str(i),generation) for i,x in enumerate(chats)])
+def io():
+    return {words[0]:int(next(x.split("=")[1] for x in words[1:] if x.startswith("wbytes="))) for words in (line.split() for line in Path("/sys/fs/cgroup/io.stat").read_text().splitlines()) if words}
+class Fake:
+    def __init__(self):self.messages={}
+    async def get_entity(self,ref):return NS(noforwards=False,left=False,kicked=False,username="qa",ref=str(ref))
+    async def iter_messages(self,entity,**kw):
+        for msg in self.messages.get(entity.ref,[]):
+            if msg.id>kw.get("min_id",0):yield msg
+interval=int(os.getenv("PROJECTION_SECONDS","2"))
+cp_every=int(os.getenv("CHECKPOINT_MINUTES","1"))
+counts={ch:0 for ch in chats};flushes=0
+def clock_at(second):
+    stamp=base+datetime.timedelta(seconds=second)
+    db.utcnow=lambda:stamp.isoformat()
+    return stamp
+async def workload():
+    global flushes
+    e=m.Engine();e.user=Fake();e.user_status="已连接"
+    next_tick=0;pending=[]
+    def project_through(at):
+        nonlocal next_tick
+        global flushes
+        while next_tick<=at:
+            clock_at(next_tick)
+            flushes+=a.flush(100)
+            next_tick+=interval
+    for minute in range(60):
+        e.user.messages={}
+        offset=minute*60
+        for i,second in enumerate((2,6,9,18,32,45,54)):
+            at=offset+second
+            project_through(at)
+            stamp=clock_at(at)
+            index=(minute*3+i*5)%12 if i>=3 else (minute+i)%4
+            chat=chats[index];counts[chat]+=1
+            msg=NS(id=counts[chat],date=stamp,raw_text="synthetic message "+("x"*(90+(minute+i)%70)),sender_id=100,noforwards=False,out=False)
+            e.user.messages.setdefault(chat,[]).append(msg)
+            await e.on_user(NS(message=msg,chat_id=int(chat),chat=NS(noforwards=False)))
+            if i==2 and minute%2==0:
+                edited=NS(**vars(msg));edited.raw_text+=" edited"
+                await e.on_edit(NS(message=edited,chat_id=int(chat),chat=NS(noforwards=False),id=edited.id))
+                e.user.messages[chat][-1]=edited
+            live=sum(r["live_count"] for r in a.source_rows())
+            if os.getenv("VERIFY_REALTIME"):assert live==sum(counts.values()),(live,counts)
+        project_through(offset+59)
+        clock_at(offset+59)
+        for src in db.rows("SELECT * FROM sources ORDER BY chat"):
+            result=await e._catchup_source(src,pending_checks=pending) if hasattr(e,"_commit_archive_checks") else await e._catchup_source(src)
+            assert result["ok"],result
+        if hasattr(e,"_commit_archive_checks") and (minute%cp_every==0 or minute==59):e._commit_archive_checks(pending)
+    project_through(3600)
+    clock_at(3600)
+    flushes+=a.flush(100)
+    assert db.rows("SELECT count(*) n FROM archive_records")[0]["n"]==420
+    assert db.rows("SELECT count(*) n FROM archive_dirty")[0]["n"]==0
+    assert sum(r["live_count"] for r in a.source_rows())==420
+    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]==450
+    assert all(r["last_id"]==counts[r["chat"]] for r in db.rows("SELECT * FROM sources"))
+    for r in db.rows("SELECT * FROM archive_file_stats"):
+        folder=db.rows("SELECT folder FROM archive_folders WHERE chat=?",(r["chat"],))[0]["folder"]
+        path=a.file_path(r,folder)
+        messages=db.rows("SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=? ORDER BY date,mid",(r["scope"],r["batch"],r["chat"],r["day"]))
+        expected="".join(a.log_text(x,a.zone(),False) for x in messages).encode("utf-8")
+        assert path.read_bytes()==expected
+with db.runtime_wal():
+    t=time.monotonic();before=io();asyncio.run(workload())
+time.sleep(2)
+after=io()
+print(json.dumps({"records":420,"events":450,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))

@@ -621,13 +621,19 @@ class Engine:
         async for m in cli.iter_messages(ent,limit=1):return m.id
         return 0
     async def archive_projection_loop(self):
-        next_clean=0;next_file_check=0
+        next_clean=0;next_file_check=0;next_projection=0
         while True:
             try:
                 if time.monotonic()>=next_clean:
                     await asyncio.to_thread(archive_store.clean_retention)
                     next_clean=time.monotonic()+1800
-                await asyncio.to_thread(archive_store.flush,100)
+                if time.monotonic()>=next_projection:
+                    # SQLite FULL commits already hold durable, searchable
+                    # records and logs. Coalesce derived TXT snapshots only;
+                    # the persistent dirty queue safely replays after an
+                    # abrupt exit. Manual/history tasks can still flush now.
+                    done=await asyncio.to_thread(archive_store.flush,100)
+                    next_projection=time.monotonic()+(2 if done>=100 else 150)
                 if time.monotonic()>=next_file_check:
                     next_file_check=time.monotonic()+30
                     await asyncio.to_thread(archive_store.refresh_file_presence)
@@ -670,7 +676,12 @@ class Engine:
             db.log("archive",f"{source_log_label(current)} · 补齐异常：{detail} · 自动重试约 {max(1,int(due-now))} 秒后","warning")
             self.archive_failures[chat]["last_log"]=now
         return self._archive_result("error",detail,retry_after=max(1,int(due-now)))
-    async def _catchup_source(self,src,manual=False):
+    def _commit_archive_checks(self,pending):
+        if not pending:return
+        with db.conn() as c:
+            c.executemany("UPDATE sources SET last_id=MAX(last_id,?),last_checked_at=MAX(last_checked_at,?) WHERE chat=? AND enabled=1 AND archive_started_at=? AND last_error=''",pending)
+        pending.clear()
+    async def _catchup_source(self,src,manual=False,pending_checks=None):
         """One source check; caller owns archive_catchup_lock."""
         chat=src["chat"];generation=src["archive_started_at"]
         current=self._current_archive_source(src)
@@ -692,7 +703,13 @@ class Engine:
             validated_at=time.monotonic()
             current=self._current_archive_source(src)
             if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试")
-            checkpoint=int(current["last_id"] or 0);tz=archive_store.zone()
+            checkpoint=int(current["last_id"] or 0)
+            if pending_checks is not None and not manual and not current["last_error"]:
+                # A completed healthy scan already committed all accepted
+                # messages. Its in-memory high-water mark avoids requesting
+                # those messages again while replayable metadata is batched.
+                checkpoint=max(checkpoint,max((r[0] for r in pending_checks if r[2]==chat and r[3]==generation),default=0))
+            highwater=checkpoint;tz=archive_store.zone()
             async for msg in cli.iter_messages(ent,min_id=checkpoint,reverse=True,limit=1000):
                 current=self._current_archive_source(src)
                 if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
@@ -708,10 +725,10 @@ class Engine:
                     if saved is True:added+=1
                     elif saved is False:existing+=1
                     else:skipped+=1
-                # A successful individual write advances only the checkpoint,
-                # not last_error. Clear the error only after the whole check.
-                if not db.write("UPDATE sources SET last_id=MAX(last_id,?) WHERE chat=? AND enabled=1 AND archive_started_at=?",(msg.id,chat,generation)):
-                    return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
+                # Each accepted message was already committed with FULL sync.
+                # A lagging checkpoint is safe: interrupted scans replay and
+                # deduplicate. Publish the high-water mark only after the scan.
+                highwater=max(highwater,int(msg.id))
             current=self._current_archive_source(src)
             observed=self.archive_failures.get(chat,{})
             if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
@@ -726,14 +743,19 @@ class Engine:
                 age=(datetime.fromisoformat(checked_at)-datetime.fromisoformat(current["last_checked_at"])).total_seconds()
                 due=age<0 or age>=300
             except (ValueError,TypeError):due=True
-            if manual or recovering or current["last_error"] or scanned or due:
-                if not db.write("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(checked_at,chat,generation)):
-                    return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
+            detail=f"来源已恢复，扫描 {scanned} 条，新增 {added} 条" if recovering else f"来源检查正常，扫描 {scanned} 条，新增 {added} 条"
+            if pending_checks is not None and not (manual or recovering or current["last_error"] or added) and (scanned or due):
+                # Replayable healthy-source metadata only. Do not defer
+                # errors, manual checks, new catch-up data or related logs.
+                pending_checks.append((highwater,checked_at,chat,generation))
+            elif manual or recovering or current["last_error"] or scanned or due:
+                with db.conn() as c:
+                    if not c.execute("UPDATE sources SET last_id=MAX(last_id,?),last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(highwater,checked_at,chat,generation)).rowcount:
+                        return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
+                    if manual or recovering or added:
+                        db.log("archive",f"{source_log_label(current)} · {detail} · 已存在 {existing} · 跳过 {skipped}"+(" · 本轮达到1000条上限，后续继续补齐" if scanned>=1000 else ""),connection=c)
             self.archive_checked[chat]=(generation,checked_at)
             self.archive_retry.pop(chat,None);self.archive_failures.pop(chat,None)
-            detail=f"来源已恢复，扫描 {scanned} 条，新增 {added} 条" if recovering else f"来源检查正常，扫描 {scanned} 条，新增 {added} 条"
-            if manual or recovering or added:
-                db.log("archive",f"{source_log_label(current)} · {detail} · 已存在 {existing} · 跳过 {skipped}"+(" · 本轮达到1000条上限，后续继续补齐" if scanned>=1000 else ""))
             return self._archive_result("recovered",detail,scanned=scanned,added=added)
         except asyncio.CancelledError:raise
         except Exception as ex:
@@ -756,6 +778,7 @@ class Engine:
             self.archive_manual_at[src["chat"]]={"generation":src["archive_started_at"],"at":now}
             return await self._catchup_source(src,manual=True)
     async def archive_catchup_loop(self):
+        pending_checks=[];next_commit=0
         while True:
             interval=30
             try:
@@ -770,8 +793,11 @@ class Engine:
                         if time.monotonic()<self.archive_flood_until:break
                         # Auto and manual checks share one serialization lock.
                         async with self.archive_catchup_lock:
-                            results.append(await self._catchup_source(src))
+                            results.append(await self._catchup_source(src,pending_checks=pending_checks))
                     now=time.monotonic()
+                    if now>=next_commit or len(pending_checks)>=100:
+                        self._commit_archive_checks(pending_checks)
+                        next_commit=now+180
                     if active and now>=self.archive_summary_at:
                         self.archive_summary_at=now+300
                         normal=sum(r["status"]=="recovered" for r in results)
@@ -784,9 +810,19 @@ class Engine:
                         if other:detail+=f" · 未完成检查 {other} 个"
                         detail+=f" · 本轮扫描 {scanned} 条 · 补齐新增 {added} 条"
                         db.log("archive",detail,"warning" if abnormal else "info")
-            except asyncio.CancelledError:raise
+                elif pending_checks:
+                    self._commit_archive_checks(pending_checks)
+            except asyncio.CancelledError:
+                try:self._commit_archive_checks(pending_checks)
+                except Exception:pass # committed messages survive; replay old checkpoint
+                raise
             except Exception as ex:db.log("archive","实时补齐循环异常："+diagnostic_reason(ex)+"（"+diagnostic_type(ex)+"）","warning")
-            await asyncio.sleep(interval)
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                try:self._commit_archive_checks(pending_checks)
+                except Exception:pass # committed messages survive; replay old checkpoint
+                raise
     async def on_user(self,event):
         if self.user_status!="已连接":return
         started_at=time.monotonic();cfg=db.settings();msg=event.message;chat=str(event.chat_id)

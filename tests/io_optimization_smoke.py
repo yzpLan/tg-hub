@@ -46,3 +46,115 @@ with tempfile.TemporaryDirectory(prefix="projection-smoke-") as tmp:
         assert path.read_bytes()==saved
         assert not list(Path(tmp).glob(".archive-*"))
 print("PASS: persistent idle WAL, FULL durability, crash replay, unchanged projection/CoW fallback, atomic failed write")
+
+# Candidate regression: authoritative counts and logs appear before TXT projection,
+# in-flight changes cannot be lost when a batch commits older file snapshots,
+# and a process crash after the message commit replays the durable dirty row.
+import asyncio
+import threading
+from datetime import datetime,timedelta,timezone
+from types import SimpleNamespace as NS
+from app import engine as m
+store=archive_store
+chat="-100700001001"
+gen=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+stamp=datetime.now(timezone.utc)
+db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat,"Synthetic QA source",gen))
+def source(ref=chat):
+    return next(r for r in store.source_rows() if r["chat"]==ref)
+def add(mid,text):
+    return store.put("live","",chat,"Synthetic QA source",mid,stamp+timedelta(seconds=mid),"QA",text,"texts",require_enabled=True,generation=gen,ingest_method="event")
+entered=threading.Event();release=threading.Event();errors=[]
+original=store.write_projection
+def stalled(*args,**kwargs):
+    entered.set()
+    assert release.wait(5),"projection test timed out"
+    return original(*args,**kwargs)
+def run_projection():
+    try:assert store.flush()==1
+    except BaseException as ex:errors.append(ex)
+with db.runtime_wal():
+    assert add(1,"first")
+    assert source()["live_count"]==1 and source()["live_files"]==0
+    assert store.pending()==1
+    with patch.object(store,"write_projection",stalled):
+        worker=threading.Thread(target=run_projection)
+        worker.start()
+        try:
+            assert entered.wait(5)
+            assert add(2,"second")
+            assert source()["live_count"]==2
+        finally:
+            release.set();worker.join(5)
+        assert not worker.is_alive() and not errors,errors
+    assert store.pending()==1, "new dirty generation was lost"
+    assert source()["live_count"]==2 and source()["live_files"]==1
+    assert store.flush()==1 and store.pending()==0
+    row=db.rows("SELECT * FROM archive_file_stats WHERE chat=?",(chat,))[0]
+    folder=db.rows("SELECT folder FROM archive_folders WHERE chat=?",(chat,))[0]["folder"]
+    path=store.file_path(row,folder)
+    assert "first" in path.read_text() and "second" in path.read_text()
+    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]==2
+code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat)+",'Synthetic QA source',3,datetime.now(timezone.utc),'QA','crash pending','texts',require_enabled=True,generation="+repr(gen)+",ingest_method='event')\n os._exit(0)\n"
+subprocess.run([sys.executable,"-c",code],check=True)
+assert source()["live_count"]==3 and store.pending()==1
+assert store.flush()==1 and "crash pending" in path.read_text()
+
+# Healthy-source checkpoints may lag on disk, but all accepted messages have
+# committed and in-memory progress avoids fetching them again. Restart only
+# replays an already-stored message; stale generation cannot advance a reset.
+chat2="-100700001002"
+db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat2,"Synthetic QA checkpoint",gen))
+class Fake:
+    def __init__(self):
+        self.entity=NS(noforwards=False,left=False,kicked=False,username="qa")
+        self.messages=[];self.min_ids=[]
+    async def get_entity(self,ref):return self.entity
+    async def iter_messages(self,entity,**kwargs):
+        self.min_ids.append(kwargs.get("min_id",0))
+        for msg in self.messages:
+            if msg.id>kwargs.get("min_id",0):yield msg
+def checkpoint_row():
+    return db.rows("SELECT * FROM sources WHERE chat=?",(chat2,))[0]
+async def checkpoint_qa():
+    e=m.Engine();e.user=Fake();e.user_status="已连接"
+    msg=NS(id=1,date=datetime.now(timezone.utc),raw_text="checkpoint durable",sender_id=100,noforwards=False,out=False)
+    await e.on_user(NS(message=msg,chat_id=int(chat2),chat=NS(noforwards=False)))
+    e.user.messages=[msg];pending=[]
+    result=await e._catchup_source(checkpoint_row(),pending_checks=pending)
+    assert result["ok"] and result["scanned"]==1 and result["added"]==0
+    assert store.has_live(chat2,1) and checkpoint_row()["last_id"]==0
+    assert pending and pending[-1][0]==1
+    result=await e._catchup_source(checkpoint_row(),pending_checks=pending)
+    assert result["ok"] and result["scanned"]==0 and e.user.min_ids[-1]==1
+    # New Engine simulates loss of in-memory checkpoint before its batch.
+    restarted=m.Engine();restarted.user=Fake();restarted.user_status="已连接";restarted.user.messages=[msg]
+    result=await restarted._catchup_source(checkpoint_row())
+    assert result["ok"] and result["scanned"]==1 and result["added"]==0
+    assert checkpoint_row()["last_id"]==1
+    # Manual retry can finish after a deferred healthy scan; committing
+    # that older metadata must not regress the manual retry's time/progress.
+    newer=(datetime.now(timezone.utc)+timedelta(minutes=1)).isoformat()
+    with patch.object(db,"utcnow",lambda:newer):
+        assert (await e.retry_archive_source(chat2))["ok"]
+    e._commit_archive_checks(pending)
+    assert not pending and checkpoint_row()["last_checked_at"]==newer
+    assert checkpoint_row()["last_id"]==1
+
+    # Actual clear-all changes the source generation. A stale pending update
+    # cannot move the cleared source checkpoint or recreate old messages.
+    pending=[(10,newer,chat2,gen)]
+    cleared=store.clear_all_messages()
+    assert cleared["messages"]>=1 and checkpoint_row()["archive_started_at"]!=gen
+    e._commit_archive_checks(pending)
+    assert checkpoint_row()["last_id"]==1 and not store.has_live(chat2,1)
+    # Disable/re-enable then reset progress: the old generation is ignored.
+    old_gen=checkpoint_row()["archive_started_at"]
+    pending=[(10,newer,chat2,old_gen)]
+    db.write("UPDATE sources SET enabled=0 WHERE chat=?",(chat2,))
+    different=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
+    db.write("UPDATE sources SET enabled=1,archive_started_at=?,last_id=0,last_checked_at='' WHERE chat=?",(different,chat2))
+    e._commit_archive_checks(pending)
+    assert checkpoint_row()["last_id"]==0 and checkpoint_row()["last_checked_at"]==""
+asyncio.run(checkpoint_qa())
+print("PASS: realtime counts before TXT, concurrent dirty generation, crash pending replay and generation-scoped checkpoint batching")

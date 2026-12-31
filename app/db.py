@@ -207,12 +207,15 @@ def safe_log_detail(value,limit=1200):
     text=re.sub(r"(?i)(https?://[^\s?#]+)[?#][^\s]+",r"\1?[参数已隐藏]",text)
     return text[:limit]
 
-def log(kind,detail,level="info"):
+def log(kind,detail,level="info",*,connection=None):
     # Keep visible application logs by date via daily maintenance, not an
     # arbitrary short row cap. Avoid per-message/progress log spam in callers.
     if level not in ("info","warning","error"):level="info"
-    with conn() as c:
-        c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(utcnow(),level,str(kind)[:60],safe_log_detail(detail)))
+    values=(utcnow(),level,str(kind)[:60],safe_log_detail(detail))
+    sql="INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)"
+    if connection is not None:connection.execute(sql,values)
+    else:
+        with conn() as c:c.execute(sql,values)
 def reserve(key,kind):
     return write("INSERT OR IGNORE INTO dispatch VALUES(?,?,?,'sending','')",(key,kind,utcnow()))==1
 def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,safe_log_detail(error,600),key))
