@@ -95,7 +95,7 @@ def recent_activity():
 def clear_recent_activity():
     # Physically remove only the independent dashboard summary records.
     # The audit event belongs exclusively to the retained runtime log.
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         count=c.execute("SELECT COUNT(*) FROM recent_activity").fetchone()[0]
         c.execute("DELETE FROM recent_activity")
@@ -262,7 +262,7 @@ def event_page(tab="system", start="", end="", status="", task="", page=1, page_
         where.append("kind=?")
         args.append(module)
     clause = " WHERE " + " AND ".join(where) if where else ""
-    with db.conn() as c:
+    with db.conn(visible=True) as c:
         c.execute("BEGIN")
         if tab == "system":
             sql, base_args = _system_sql(), ()
@@ -289,11 +289,17 @@ def _validate_kind(kind, allow_empty=True):
 
 
 def live_cursor():
-    """Read a workspace snapshot boundary; never delete or update log records."""
-    with db.conn() as c:
-        c.execute("BEGIN")
-        seq = {r["name"]: r["seq"] for r in c.execute(
-            "SELECT name,seq FROM sqlite_sequence WHERE name IN ('events','dispatch_log_activity')")}
+    """A clear-screen cursor is stable across pending commits and restarts."""
+    with db.BUFFER_LOCK:
+        # Clearing is an explicit user action. Make its log-ID boundary
+        # durable before returning, while keeping every retained log.
+        db.flush_pending(durable=True)
+        with db.conn() as c:
+            c.execute("BEGIN IMMEDIATE" if db.buffer_active else "BEGIN")
+            if db.buffer_active:
+                c.execute("UPDATE sqlite_sequence SET seq=seq+1 WHERE name='events'")
+            seq={r["name"]:r["seq"] for r in c.execute(
+                "SELECT name,seq FROM sqlite_sequence WHERE name IN ('events','dispatch_log_activity')")}
     return {"event":int(seq.get("events",0)), "dispatch":int(seq.get("dispatch_log_activity",0))}
 
 
@@ -340,7 +346,7 @@ def unified_page(kind="", start="", end="", status="", task="", page=1, page_siz
     if task:
         where.append("task_id=?");args.append(task)
     clause = " WHERE " + " AND ".join(where) if where else ""
-    with db.conn() as c:
+    with db.conn(visible=True) as c:
         c.execute("BEGIN")
         # Include only the necessary partitions when filtered, with one
         # transaction and global database ordering/pagination for mixed logs.
@@ -388,7 +394,7 @@ def _prune(tabs, days):
     _validate_days(days)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     counts = {tab: 0 for tab in TABS}
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         for tab in tabs:
             cond, args = _event_condition(tab)
@@ -429,7 +435,7 @@ def prune_logs(tab="all", days=365):
     """
     scope = _validate_kind(tab)
     if scope and scope not in TABS:
-        with db.conn() as c:
+        with db.conn(barrier=True) as c:
             if not c.execute("SELECT 1 FROM events WHERE kind=? LIMIT 1",(scope,)).fetchone():
                 # A stale empty module filter is harmless.
                 return {"system":0,"forward":0,"schedule":0,scope:0,"total":0}
@@ -536,7 +542,7 @@ def maintenance(max_age_days=365, *, cleanup=True, busy=None):
 
 
 def maintenance_summary():
-    with db.conn() as c:
+    with db.conn(visible=True) as c:
         counts = {}
         for tab in TABS:
             cond, args = _event_condition(tab)

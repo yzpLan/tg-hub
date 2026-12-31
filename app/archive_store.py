@@ -1,9 +1,9 @@
 """Durable, independently managed live and manual-history archives.
 
-SQLite is the authoritative searchable index. A transactionally maintained dirty
-queue projects each source/day to a local text file. A crash during projection
-leaves a pending job; retry rewrites the same file atomically, never appends
-duplicates. Use the management UI to remove local data.
+SQLite plus the bounded volatile intake queue form the searchable index.
+A transactionally maintained dirty queue projects each source/day to TXT.
+A crash during projection leaves a pending job; retry atomically reconstructs
+a damaged file rather than appending duplicates. Use the management UI to remove local data.
 """
 import hashlib,json,os,re,tempfile,threading,time
 from datetime import date,datetime,timedelta,timezone
@@ -137,16 +137,51 @@ def local_reply(c,scope,batch,chat,mid):
     return None
 
 def find_reply(scope,batch,chat,mid):
-    with db.conn() as c:return local_reply(c,scope,batch,chat,mid)
+    with db.conn(visible=True) as c:return local_reply(c,scope,batch,chat,mid)
 
-def live_event_log(c,chat,title,mid,kind,action,lag=None,processing=None):
+def live_event_log(c,chat,title,mid,kind,action,lag=None,processing=None,buffered=False):
     # Record metadata only, never message body, reply text or sender details.
     from .engine import diagnostic_label
     label={"texts":"文字","photos":"图片","videos":"视频","audios":"音频","files":"文件"}.get(kind,"消息")
     detail=f"来源「{diagnostic_label(title)}」({diagnostic_label(chat,50)}) · {action} · 消息 #{int(mid)} · {label}"
     if lag is not None:detail+=f" · 推送延迟 {lag} ms"
     if processing is not None:detail+=f" · 本地处理 {processing} ms"
-    c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(db.utcnow(),"info","archive",db.safe_log_detail(detail)))
+    values=(db.utcnow(),"info","archive",db.safe_log_detail(detail))
+    if buffered:db.queued_event(c,values)
+    else:c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",values)
+
+def commit_buffer(c,records):
+    """Publish accepted new rows and their original receipt diagnostics together."""
+    latest={}
+    for values,received,lag,processing in records:
+        scope,batch,chat,mid,title,_,day=values[:7]
+        folder(c,chat,title)
+        c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
+        dirty(c,scope,batch,chat,day)
+        latest[chat]=(received,"event",lag,processing,chat)
+    c.executemany("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=?,last_ingest_processing_ms=? WHERE chat=?",latest.values())
+
+def stage_live(values,stamp,require_enabled,generation,started_at):
+    """Validate synchronously at receipt. Existing rows use the durable edit path."""
+    scope,batch,chat,mid,title,_,day=values[:7]
+    key=values[:4]
+    with db.BUFFER_LOCK:
+        if len(db.pending_records)+len(db.pending_events)>=db.BATCH_MAX-1:db.flush_pending()
+        with db.conn() as c:
+            if require_enabled:
+                row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
+                if not row or not row["enabled"] or (generation is not None and row["archive_started_at"]!=generation):return None
+                if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]).replace(microsecond=0):return None
+            if c.execute("SELECT 1 FROM archive_suppressed WHERE chat=? AND mid=?",(chat,mid)).fetchone():return False
+            if key in db.pending_records or c.execute("SELECT 1 FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",key).fetchone():
+                return NotImplemented
+            received=datetime.now(timezone.utc)
+            lag=max(0,int((received-stamp).total_seconds()*1000))
+            processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
+            live_event_log(c,chat,title,mid,values[9],"实时归档成功",lag,processing,buffered=True)
+            db.pending_records[key]=(values,received.isoformat(),lag,processing)
+        db.flush_due()
+        return True
 
 def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text="",reply_state="",started_at=None,*,replayable=False):
     chat=str(chat)
@@ -156,9 +191,12 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
     day=day_for(stamp)
     if reply_sender or reply_text:reply_state="resolved"
     values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state)
+    if db.buffer_active and replayable and scope=="live" and ingest_method=="event":
+        result=stage_live(values,stamp,require_enabled,generation,started_at)
+        if result is not NotImplemented:return result
     # New live intake only. Edits, manual history, maintenance and deletion
     # remain FULL and no missed-message backfill is performed automatically.
-    with db.conn(replayable=replayable and scope=="live" and ingest_method=="event") as c:
+    with db.conn(replayable=replayable and scope=="live" and ingest_method=="event",barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         if require_enabled:
             row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
@@ -208,7 +246,7 @@ def pending_replies(limit=12):
       JOIN sources s ON s.chat=r.chat AND s.enabled=1
       WHERE r.scope='live' AND r.batch='' AND r.reply_state='pending' AND r.reply_retry_at<=?
       AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=r.scope AND h.batch=r.batch AND h.chat=r.chat AND h.mid=r.mid)
-      ORDER BY r.reply_retry_at,r.date LIMIT ?""",(db.utcnow(),limit))
+      ORDER BY r.reply_retry_at,r.date LIMIT ?""",(db.utcnow(),limit),visible=False)
 
 def finish_reply(job,state,sender="",body="",delay=0):
     """Only enrich the still-existing exact record; never create or resurrect it."""
@@ -249,13 +287,13 @@ def clear_live(chat,start="",end=""):
     args=[chat]
     if start:where+=" AND day>=?";args.append(start)
     if end:where+=" AND day<=?";args.append(end)
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         return purge_live(c,where,args)
 
 def clear_all_messages():
     """Reset this workspace's local archive; future messages still collect."""
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         if c.execute("SELECT 1 FROM archive_tasks WHERE status='running' LIMIT 1").fetchone():
             raise ValueError("历史同步正在运行，请等待完成后再清空")
@@ -267,7 +305,7 @@ def clear_all_messages():
         return {"live":live,"history":history,"tasks":tasks,"messages":live+history}
 
 def delete_live_message(chat,mid):
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         src=c.execute("SELECT enabled,title FROM sources WHERE chat=?",(str(chat),)).fetchone()
         if src and src["enabled"]:
             count=delete_where(c,"scope='live' AND chat=? AND mid=?",(str(chat),mid))
@@ -277,7 +315,7 @@ def delete_live_message(chat,mid):
 
 def clean_retention():
     today=datetime.now(zone()).date()
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         count=0
         for row in c.execute("SELECT chat,retention_days FROM sources WHERE retention_days>0").fetchall():
             cutoff=(today-timedelta(days=row["retention_days"]-1)).isoformat()
@@ -286,7 +324,7 @@ def clean_retention():
     return count
 
 def remove_source(chat,erase=False):
-    with db.conn() as c:
+    with db.conn(barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM sources WHERE chat=?",(chat,)).fetchone():return None
         if erase and c.execute("SELECT 1 FROM archive_tasks WHERE chat=? AND status='running'",(chat,)).fetchone():return "busy"
@@ -302,7 +340,8 @@ def source_rows():
     # Clean days use the small file index. Dirty days read authoritative
     # records immediately; delaying TXT projection never delays the UI count.
     # File counts still describe actual projected files, not pending files.
-    return db.rows("""WITH visible_days AS (
+    with db.BUFFER_LOCK:
+        rows=db.rows("""WITH visible_days AS (
           SELECT f.chat,f.count n,f.last_date last_capture FROM archive_file_stats f
           WHERE f.scope='live' AND f.present=1 AND NOT EXISTS (
             SELECT 1 FROM archive_dirty d WHERE d.scope=f.scope AND d.batch=f.batch AND d.chat=f.chat AND d.day=f.day)
@@ -318,6 +357,12 @@ def source_rows():
           SELECT chat,SUM(CASE WHEN present=1 THEN 1 ELSE 0 END) files,SUM(CASE WHEN present=0 THEN 1 ELSE 0 END) missing
           FROM archive_file_stats WHERE scope='live' GROUP BY chat
         ) f ON s.chat=f.chat LEFT JOIN visible v ON s.chat=v.chat ORDER BY s.title""")
+        latest={x[0][2]:x[1:] for x in db.pending_records.values()}
+        for row in rows:
+            if row["chat"] in latest:
+                received,lag,processing=latest[row["chat"]]
+                row.update(last_ingested_at=received,last_ingest_method="event",last_ingest_lag_ms=lag,last_ingest_processing_ms=processing)
+        return rows
 
 def available_sources():
     return db.rows("""SELECT chat,COALESCE(MAX(current_title),MAX(title)) AS title FROM (
@@ -436,6 +481,9 @@ def hide_projection(c,row,last_mid):
 
 PROJECTION_COMPARE_LIMIT=8*1024*1024
 PROJECTION_CLONE_MIN=64*1024
+# Process-local identity cache: after restart the first changed file is rebuilt.
+# This also prevents a partial append retry from using an incomplete prefix.
+_APPEND_STATES={}
 
 def _file_identity(st):
     return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
@@ -449,17 +497,53 @@ def _projection_payload(messages,tz):
         out.extend(chunk)
     return bytes(out)
 
-def write_projection(path,messages,tz,allow_clone=True):
+def _remember_projection(path,count):
+    try:
+        _APPEND_STATES[path]=(_file_identity(path.stat(follow_symlinks=False)),count)
+        if len(_APPEND_STATES)>512:_APPEND_STATES.pop(next(iter(_APPEND_STATES)))
+    except OSError:
+        _APPEND_STATES.pop(path,None)
+
+
+def _append_projection(path,before,old,payload):
+    """Append only a verified suffix to the exact file observed before opening.
+
+    The caller has durably committed the dirty row before opening this file.
+    A partial write or failed fsync is intentionally left dirty; a subsequent
+    projection has no cached identity and atomically rewrites the full file.
+    """
+    flags=os.O_RDWR|os.O_APPEND|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)
+    with os.fdopen(os.open(path,flags),"r+b",buffering=0) as fp:
+        if _file_identity(os.fstat(fp.fileno()))!=_file_identity(before):
+            raise OSError("archive changed before append")
+        if _file_identity(path.stat(follow_symlinks=False))!=_file_identity(before):
+            raise OSError("archive path changed before append")
+        tail=memoryview(payload)[len(old):]
+        while tail:
+            n=fp.write(tail)
+            if not n:raise OSError("incomplete archive append")
+            tail=tail[n:]
+        os.fsync(fp.fileno())
+        written=os.fstat(fp.fileno())
+        fp.seek(0)
+        content=fp.read(len(payload)+1)
+        if (content!=payload or _file_identity(os.fstat(fp.fileno()))!=_file_identity(written)
+                or _file_identity(path.stat(follow_symlinks=False))!=_file_identity(written)):
+            raise OSError("archive changed during append")
+
+
+def write_projection(path,messages,tz,allow_clone=True,append_count=None):
     """Write exactly the desired snapshot with an atomic replace and fsync.
 
-    A verified identical projection needs no file write. When a live source
-    only adds a suffix to a sufficiently large existing file, try a CoW clone
-    to a private temporary file; verify the cloned prefix before appending.
-    Unsupported filesystems, edits/deletions, or unexpected contents use the
-    previous complete streaming rewrite. The original is never appended to.
+    A verified identical projection needs no file write. A live-only,
+    complete suffix can append directly after a durable dirty checkpoint,
+    but only to an exact previous projection from this process. All edits,
+    deletes, out-of-order arrivals, external changes and interrupted appends
+    fall back to the atomic replacement path.
     """
     import stat
     src=None;temp=None;payload=None;prefix=None;mode="rewrite"
+    cached=_APPEND_STATES.pop(path,None)
     try:
         path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         if allow_clone:
@@ -474,11 +558,25 @@ def write_projection(path,messages,tz,allow_clone=True):
                         payload=_projection_payload(messages,tz)
                         if payload is not None:
                             if payload==old and _file_identity(path.stat(follow_symlinks=False))==_file_identity(before):
+                                _remember_projection(path,len(messages))
                                 return "unchanged"
-                            if len(old)>=PROJECTION_CLONE_MIN and payload.startswith(old) and len(payload)>len(old):
+                            if (append_count is not None and 0<append_count<len(messages)
+                                    and cached==(_file_identity(before),append_count)
+                                    and payload.startswith(old)
+                                    and _projection_payload(messages[:append_count],tz)==old):
+                                # Do not catch an append failure as an ordinary
+                                # read error: retain the durable dirty row and
+                                # retry with the cache entry invalidated.
+                                prefix=(before,old)
+                            elif len(old)>=PROJECTION_CLONE_MIN and payload.startswith(old) and len(payload)>len(old):
                                 prefix=old
             except OSError:
                 pass
+        if isinstance(prefix,tuple):
+            before,old=prefix
+            _append_projection(path,before,old,payload)
+            _remember_projection(path,len(messages))
+            return "append"
         with tempfile.NamedTemporaryFile(mode="w+b",dir=path.parent,prefix=".archive-",delete=False) as fp:
             temp=Path(fp.name)
             if src is not None and prefix is not None:
@@ -502,6 +600,7 @@ def write_projection(path,messages,tz,allow_clone=True):
                 else:fp.write(payload)
             fp.flush();os.fsync(fp.fileno())
         os.replace(temp,path);temp=None
+        _remember_projection(path,len(messages))
         return mode
     finally:
         if src is not None:src.close()
@@ -510,7 +609,8 @@ def write_projection(path,messages,tz,allow_clone=True):
             except OSError:pass
 
 def flush(limit=100,batch=None):
-    """Atomically rewrite a source/day; generation checks preserve concurrent changes."""
+    """Project a source/day; generation checks preserve concurrent changes."""
+    if batch is None:db.flush_pending()
     if not LOCK.acquire(blocking=False):return 0
     completed=[]
     try:
@@ -518,7 +618,20 @@ def flush(limit=100,batch=None):
         tz=zone()
         where=" WHERE batch=?" if batch is not None else ""
         select_args=(batch,limit) if batch is not None else (limit,)
-        items=db.rows("SELECT * FROM archive_dirty"+where+" ORDER BY scope,batch,chat,day LIMIT ?",select_args)
+        select_sql="SELECT * FROM archive_dirty"+where+" ORDER BY scope,batch,chat,day LIMIT ?"
+        items=db.rows(select_sql,select_args,visible=False)
+        # A direct append must never start with an unprotected SQLite intent.
+        # Advance selected live revisions in one FULL transaction before any
+        # in-place file change, ensuring previously NORMAL WAL writes survive
+        # a power failure. Completed metadata is still committed together.
+        append_ready=bool(_APPEND_STATES and any(r["scope"]=="live" for r in items))
+        if append_ready:
+            with db.conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                items=[dict(r) for r in c.execute(select_sql,select_args)]
+                c.executemany("UPDATE archive_dirty SET revision=revision+1 WHERE scope=? AND batch=? AND chat=? AND day=?",[(r["scope"],r["batch"],r["chat"],r["day"]) for r in items if r["scope"]=="live"])
+                for r in items:
+                    if r["scope"]=="live":r["revision"]+=1
         for row in items:
             args=(row["scope"],row["batch"],row["chat"],row["day"])
             try:
@@ -536,8 +649,10 @@ def flush(limit=100,batch=None):
                         AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) ORDER BY date,mid""",args)]
                 unchanged=False
                 if messages:
-                    unchanged=write_projection(path,messages,tz,allow_clone=row["scope"]=="live")=="unchanged"
+                    append_count=old["count"] if append_ready and previous_present and row["scope"]=="live" else None
+                    unchanged=write_projection(path,messages,tz,allow_clone=row["scope"]=="live",append_count=append_count)=="unchanged"
                 else:
+                    _APPEND_STATES.pop(path,None)
                     path.unlink(missing_ok=True)
                     parent=path.parent;stop=ROOT.resolve()/row["scope"]
                     while parent!=stop and parent.is_relative_to(stop):
@@ -589,7 +704,7 @@ def _missing_rows(c,scope=None,batch=None,chat=None,day=None):
             yield r
 
 def check_files():
-    with LOCK,db.conn() as c:
+    with LOCK,db.conn(barrier=True) as c:
         if not writes_allowed(db.WORKSPACE_ID):raise ValueError("账号目录改名尚未完成")
         # Fail closed if the archive root or scope directory is unavailable.
         for base in (ROOT,ROOT/"live",ROOT/"history"):
@@ -599,7 +714,7 @@ def check_files():
 
 def reconcile_file(scope,batch,chat,day,count,action):
     if scope not in ("live","history") or action not in ("regenerate","delete"):raise ValueError("invalid reconciliation")
-    with LOCK,db.conn() as c:
+    with LOCK,db.conn(barrier=True) as c:
         if not writes_allowed(db.WORKSPACE_ID):raise ValueError("账号目录改名尚未完成")
         c.execute("BEGIN IMMEDIATE")
         for base in (ROOT,ROOT/"live",ROOT/"history"):

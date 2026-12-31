@@ -185,7 +185,7 @@ async def batch(kind,action,ids,engine):
         elif kind=="schedule" and db.settings()["timezone"]!=tz:
             for rid in updates:outcomes[rid]=_batch_result(rid,False,False,"系统时区已变化，请重试")
 
-    with db.conn() as conn:
+    with db.conn(barrier=True) as conn:
         conn.execute("BEGIN IMMEDIATE")
         for rid in ids:
             if rid in outcomes:continue

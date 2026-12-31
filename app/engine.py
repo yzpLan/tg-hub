@@ -250,8 +250,9 @@ class Engine:
         # UTC-second fence for the currently ready Telegram transport. Until
         # authorization/identity verification completes, nothing is archived.
         self.archive_live_since=None;self.archive_transport=None
+        self.archive_projection_lock=asyncio.Lock();self.archive_projection_last=None;self.archive_projection_retry_at=None
     async def start(self):
-        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
+        self.tasks=[asyncio.create_task(self.buffer_loop()),asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
     async def stop(self):
         self.archive_live_since=None;self.archive_transport=None
         for t in self.tasks:t.cancel()
@@ -260,6 +261,7 @@ class Engine:
         if self.qr_task:await asyncio.gather(self.qr_task,return_exceptions=True)
         for cli in (self.user,self.bot):
             if cli:await cli.disconnect()
+        db.flush_pending()
     def state(self):
         return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None,"folder_sync":registry.folder_status(registry.get(db.WORKSPACE_ID))}
     def client(self,name,cfg):
@@ -615,8 +617,8 @@ class Engine:
                 cached=archive_store.find_reply(scope,batch,chat,reply_id)
                 if cached:reply_sender,reply_text=cached
                 elif scope=="live":
-                    # Commit new messages immediately. Missing quotes have a
-                    # durable pending state processed by a separate worker.
+                    # Make the new message immediately visible. Missing quotes
+                    # are enriched after its buffered record reaches SQLite.
                     reply_state="pending"
                 elif hasattr(msg,"get_reply_message") and time.monotonic()>=self.reply_retry_at:
                     try:
@@ -672,21 +674,78 @@ class Engine:
                 except asyncio.TimeoutError:pass
             except asyncio.CancelledError:raise
             except Exception as ex:db.log("archive","引用补齐异常："+type(ex).__name__,"warning");await asyncio.sleep(2)
+    async def buffer_loop(self):
+        last_warning=0
+        while True:
+            try:await asyncio.to_thread(db.flush_due)
+            except asyncio.CancelledError:raise
+            except Exception:
+                # Do not discard queued records on a disk failure. Retry with
+                # backoff; intake applies a hard queue bound.
+                if time.monotonic()-last_warning>=60:
+                    import logging
+                    logging.getLogger(__name__).warning("Ordinary archive/log buffer flush failed; will retry")
+                    last_warning=time.monotonic()
+                await asyncio.sleep(5)
+            await asyncio.sleep(1)
+    @staticmethod
+    def archive_projection_minutes():
+        value=db.settings().get("archive_projection_minutes",ARCHIVE_PROJECTION_SECONDS//60)
+        return value if type(value) is int and 1<=value<=60 else ARCHIVE_PROJECTION_SECONDS//60
+
+    def archive_projection_busy(self):
+        return self.archive_projection_lock.locked() or archive_store.LOCK.locked()
+
+    def archive_projection_due(self,now):
+        if self.archive_projection_busy():return False
+        if self.archive_projection_last is None:return True
+        due=self.archive_projection_last+self.archive_projection_minutes()*60
+        if self.archive_projection_retry_at is not None:due=min(due,self.archive_projection_retry_at)
+        return now>=due
+
+    @staticmethod
+    def _flush_archive_now():
+        # Snapshot just the current workspace's pending keys. Any messages
+        # received during this operation remain eligible for the next flush.
+        # The buffered implementation drains its accepted records in flush().
+        keys=lambda:{(r["scope"],r["batch"],r["chat"],r["day"]) for r in db.rows("SELECT scope,batch,chat,day FROM archive_dirty")}
+        before=keys()
+        done=archive_store.flush(max(100,len(before)))
+        after=keys()
+        return {"files_written":done,"files_pending":len(after),"ok":not bool(before&after)}
+
+    async def flush_archive_now(self):
+        if self.archive_projection_busy():raise UserError("归档正在处理，请稍后重试")
+        async with self.archive_projection_lock:
+            try:result=await asyncio.to_thread(self._flush_archive_now)
+            except Exception:
+                # Avoid exposing raw filesystem paths or protected content.
+                result={"files_written":0,"files_pending":archive_store.pending(),"ok":False}
+            if result["ok"]:
+                self.archive_projection_last=time.monotonic();self.archive_projection_retry_at=None
+                db.log("archive",f"立即归档完成：已处理 {result['files_written']} 个文件，待处理 {result['files_pending']} 个；仅同步本地已收消息")
+            else:
+                try:db.log("archive",f"立即归档未完成：已处理 {result['files_written']} 个文件，待处理 {result['files_pending']} 个；请检查归档目录或稍后重试","warning")
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning("Manual archive projection failed")
+            return result
+
     async def archive_projection_loop(self):
-        next_clean=0;next_file_check=0;next_projection=0
+        next_clean=0;next_file_check=0
         while True:
             try:
                 if time.monotonic()>=next_clean:
                     await asyncio.to_thread(archive_store.clean_retention)
                     next_clean=time.monotonic()+1800
-                if time.monotonic()>=next_projection:
-                    # Searchable SQLite records and logs commit independently
-                    # of TXT. Routine WAL NORMAL transactions may roll back
-                    # after power loss; the surviving dirty queue replays.
-                    # Atomic file replacement and derived index commits retain
-                    # full synchronization. Manual/history tasks flush now.
-                    done=await asyncio.to_thread(archive_store.flush,100)
-                    next_projection=time.monotonic()+(2 if done>=100 else ARCHIVE_PROJECTION_SECONDS)
+                if self.archive_projection_due(time.monotonic()):
+                    # Recompute the deadline from the current global interval
+                    # on every tick so shortening or extending takes effect
+                    # without a restart. Explicit manual/history tasks flush now.
+                    async with self.archive_projection_lock:
+                        done=await asyncio.to_thread(archive_store.flush,100)
+                        self.archive_projection_last=time.monotonic()
+                        self.archive_projection_retry_at=self.archive_projection_last+2 if done>=100 else None
                 if time.monotonic()>=next_file_check:
                     next_file_check=time.monotonic()+30
                     await asyncio.to_thread(archive_store.refresh_file_presence)
@@ -772,7 +831,7 @@ class Engine:
                 # Checking a source never reads missed messages. Manual and
                 # error-recovery state/logs remain FULL; ordinary health is
                 # replayable/derived metadata.
-                with db.conn(replayable=not (manual or recovering or current["last_error"])) as c:
+                with db.conn(replayable=not (manual or recovering or current["last_error"]),barrier=manual or recovering) as c:
                     if not c.execute("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(checked_at,chat,generation)).rowcount:
                         return self._archive_result("busy","来源设置已变化，请刷新后重试")
                     if manual or recovering:db.log("archive",f"{source_log_label(current)} · {detail}",connection=c)

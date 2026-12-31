@@ -232,7 +232,7 @@ class Settings(BaseModel):
     allowed_ids:list[int]|None=None
     proxy:str|None=Field(default=None,max_length=512)
     user_enabled:bool|None=None;bot_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
-    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);max_file_mib:int|None=Field(default=None,ge=1,le=4096);automation_log_retention_days:int|None=Field(default=None,ge=0,le=3650);log_retention_days:int|None=Field(default=None,ge=0,le=3650)
+    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);archive_projection_minutes:int|None=Field(default=None,ge=1,le=60,strict=True);max_file_mib:int|None=Field(default=None,ge=1,le=4096);automation_log_retention_days:int|None=Field(default=None,ge=0,le=3650);log_retention_days:int|None=Field(default=None,ge=0,le=3650)
 @app.get("/api/settings")
 async def get_settings(csrf=Depends(auth)):return public_config()
 @app.post("/api/settings")
@@ -265,6 +265,7 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
     db.save_settings(data)
     for key,kind,label in (("forward_enabled","forward","自动转发总开关"),("schedule_enabled","schedule","定时任务总开关"),("user_enabled","account","个人账号开关"),("bot_enabled","account","机器人开关")):
         if key in data and old.get(key)!=data[key]:db.log(kind,label+"："+("已开启" if data[key] else "已关闭"))
+    if "archive_projection_minutes" in data and old.get("archive_projection_minutes")!=data["archive_projection_minutes"]:db.log("config",f"TXT 归档间隔设置：{data['archive_projection_minutes']} 分钟")
     if "log_retention_days" in data and old.get("log_retention_days")!=data["log_retention_days"]:db.log("config",f"应用日志保留设置：{data['log_retention_days']} 天（0=永久）")
     if any(k in data and old.get(k)!=data[k] for k in ("api_id","api_hash","bot_token","proxy","allowed_ids")):db.log("account","Telegram 账号或机器人连接配置已更新")
     return public_config()
@@ -315,7 +316,12 @@ async def archive_info(check:bool=False,csrf=Depends(auth)):
         except (OSError,ValueError):pass
     return archive_metadata()
 def archive_metadata():
-    return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"missing_files":archive_store.missing_count(),"connected":engine.user_status=="已连接"}
+    return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"projection_minutes":engine.archive_projection_minutes(),"projection_busy":engine.archive_projection_busy(),"missing_files":archive_store.missing_count(),"connected":engine.user_status=="已连接"}
+@app.post("/api/archive/flush-now")
+async def archive_flush_now(csrf=Depends(auth)):
+    # Deliberately independent of Telegram connection and history sync.
+    return await engine.flush_archive_now()
+
 class ClearLive(BaseModel):
     chat:str=Field(min_length=1,max_length=150)
     start:date|None=None
@@ -412,7 +418,7 @@ async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
     if body.enabled and not current[0]["enabled"]:
         resolved=await engine.resolve(chat)
         generation=db.utcnow()
-        with db.conn() as c:
+        with db.conn(barrier=True) as c:
             c.execute("BEGIN IMMEDIATE")
             if resolved["chat"]!=chat:
                 if c.execute("SELECT 1 FROM sources WHERE chat=?",(resolved["chat"],)).fetchone():raise UserError("该会话已存在，请直接启用已有来源")
@@ -496,7 +502,7 @@ def query_message_page(chat="",q="",start="",end="",limit=100,offset=0,scope="al
       MAX(CASE WHEN scope='live' THEN 1 ELSE 0 END) OVER(PARTITION BY chat,mid) AS has_live,
       MAX(CASE WHEN scope='history' THEN 1 ELSE 0 END) OVER(PARTITION BY chat,mid) AS has_history
       FROM filtered) """
-    with db.conn() as c:
+    with db.conn(visible=True) as c:
         c.execute("BEGIN")
         total=c.execute(cte+"SELECT count(*) FROM ranked WHERE rn=1",args).fetchone()[0]
         rows=[dict(x) for x in c.execute(cte+"SELECT * FROM ranked WHERE rn=1 ORDER BY date "+direction+",chat "+direction+",mid "+direction+" LIMIT ? OFFSET ?",(*args,limit,offset))]

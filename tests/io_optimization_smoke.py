@@ -234,14 +234,16 @@ db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_da
 with patch.object(db,"conn",traced_conn),db.runtime_wal():
     def msg(mid,method="event",replayable=True,scope="live",text="QA message"):
         return store.put(scope,"qa-history" if scope=="history" else "",chat3,"QA low write",mid,datetime.now(timezone.utc),"QA",text,"texts",require_enabled=scope=="live",generation=generation,ingest_method=method,replayable=replayable)
-    assert verify_modes(lambda:msg(1),normal=True)
-    assert store.has_live(chat3,1)
+    assert verify_modes(lambda:msg(1))
+    assert store.has_live(chat3,1) and db.pending_records
+    assert verify_modes(db.flush_pending,normal=True)==2
     assert verify_modes(lambda:msg(2,"catchup"))
     # History and edit paths cannot set NORMAL even if passed an unsafe flag.
     assert verify_modes(lambda:msg(3,"catchup",scope="history"))
     verify_modes(lambda:msg(1,"edit",text="QA edited"))
     verify_modes(lambda:msg(4,"catchup",replayable=False))
-    verify_modes(lambda:db.log("archive","QA routine",replayable=True),normal=True)
+    verify_modes(lambda:db.log("archive","QA routine",replayable=True))
+    assert verify_modes(db.flush_pending,normal=True)==1
     for level in ("warning","error"):
         verify_modes(lambda level=level:db.log("archive","QA important",level,replayable=True))
     for kind in ("config","auth","account","forward","schedule","download","maintenance","system"):
@@ -260,6 +262,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
     # A durable pending reply can be retried if its background enrichment
     # rolls back; it cannot create a new record.
     assert store.put("live","",chat3,"QA low write",5,datetime.now(timezone.utc),"QA","reply","texts",reply_id=999,reply_state="pending",require_enabled=True,generation=generation,ingest_method="event",replayable=True)
+    assert verify_modes(db.flush_pending,normal=True)==2
     pending=next(x for x in store.pending_replies() if x["chat"]==chat3)
     assert verify_modes(lambda:store.finish_reply(pending,"resolved","QA","resolved reply"),normal=True)
     assert verify_modes(lambda:store.clear_live(chat3))>=1
@@ -267,7 +270,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
 # Process-only abrupt termination leaves committed WAL transactions readable.
 # This is not a power-loss test; WAL NORMAL can lose unsynced transactions
 # when the operating system or storage loses power.
-code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat3)+",'QA low write',99,datetime.now(timezone.utc),'QA','NORMAL committed','texts',require_enabled=True,generation="+repr(generation)+",ingest_method='event',replayable=True)\n os._exit(0)\n"
+code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat3)+",'QA low write',99,datetime.now(timezone.utc),'QA','NORMAL committed','texts',require_enabled=True,generation="+repr(generation)+",ingest_method='event',replayable=True)\n db.flush_pending()\n os._exit(0)\n"
 subprocess.run([sys.executable,"-c",code],check=True)
 assert store.has_live(chat3,99)
 assert any("消息 #99" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE kind='archive'"))
@@ -284,7 +287,8 @@ async def mode_qa():
     def row():return db.rows("SELECT * FROM sources WHERE chat=?",(chat4,))[0]
     with patch.object(db,"conn",traced_conn),db.runtime_wal():
         modes.clear();await e.on_user(NS(message=mk(1),chat_id=int(chat4),chat=NS(noforwards=False)))
-        assert 1 in modes and store.has_live(chat4,1)
+        assert 1 not in modes and store.has_live(chat4,1)
+        assert verify_modes(db.flush_pending,normal=True)==2
         e.user.messages=[mk(1),mk(2)]
         pending=[];modes.clear();r=await e._check_archive_source(row(),pending_checks=pending)
         assert r["ok"] and r["added"]==0 and e.user.history_reads==0 and pending

@@ -1,4 +1,4 @@
-import hashlib, hmac, json, os, re, secrets, sqlite3, stat, time, sys
+import hashlib, hmac, json, os, re, secrets, sqlite3, stat, time, sys, threading
 from pathlib import Path, PurePosixPath
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -11,24 +11,95 @@ if WORKSPACE_ID!="main":
     DATA=DATA/"accounts"/WORKSPACE_ID
     DOWNLOADS=DOWNLOADS/".pending"/WORKSPACE_ID
 DB=DATA/"hub.sqlite3"
-DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":365}
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"archive_projection_minutes":5,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":365}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
+# Per-workspace worker state. No private records leave this process. All
+# visible reads and commit barriers share the same lock, so a WAL commit never
+# appears alongside its still-pending overlay. A bounded queue is deliberately
+# volatile; ordinary messages/logs may be lost on an abrupt process exit.
+BATCH_SECONDS=60
+BATCH_MAX=500
+BUFFER_LOCK=threading.RLock()
+buffer_active=False
+pending_records={}
+pending_events=[]
+pending_event_id=0
+pending_since=None
+
+def queued_event(c,values):
+    global pending_event_id,pending_since
+    if len(pending_records)+len(pending_events)>=BATCH_MAX:raise RuntimeError("Ordinary write buffer full")
+    if not pending_events:
+        row=c.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+        pending_event_id=max(pending_event_id,int(row[0]) if row else 0)
+    pending_event_id+=1
+    pending_events.append((pending_event_id,*values))
+    if pending_since is None:pending_since=time.monotonic()
+
+def flush_pending(*,durable=False):
+    global pending_since
+    with BUFFER_LOCK:
+        if not pending_records and not pending_events:return 0
+        from . import archive_store
+        with conn(replayable=not durable) as c:
+            c.execute("BEGIN IMMEDIATE")
+            archive_store.commit_buffer(c,pending_records.values())
+            c.executemany("INSERT INTO events(id,date,level,kind,detail) VALUES(?,?,?,?,?)",pending_events)
+        n=len(pending_records)+len(pending_events)
+        pending_records.clear();pending_events.clear();pending_since=None
+        return n
+
+def flush_due(*,now=None):
+    with BUFFER_LOCK:
+        if pending_since is not None and ((time.monotonic() if now is None else now)-pending_since>=BATCH_SECONDS
+                or len(pending_records)+len(pending_events)>=BATCH_MAX):
+            return flush_pending()
+    return 0
+
+def _visible(c):
+    # SQLite, rather than separate Python filtering/pagination, merges the small
+    # volatile snapshot with durable rows using connection-private TEMP views.
+    # TEMP never spills to disk. Pending records are only previously absent keys.
+    c.execute("PRAGMA temp_store=MEMORY")
+    if pending_records:
+        c.execute("CREATE TEMP TABLE buffered_records AS SELECT * FROM main.archive_records WHERE 0")
+        c.executemany("INSERT INTO buffered_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state,reply_attempts,reply_retry_at) VALUES("+",".join(["?"]*19)+")",[( *x[0],0,"") for x in pending_records.values()])
+        c.execute("CREATE TEMP VIEW archive_records AS SELECT * FROM main.archive_records UNION ALL SELECT * FROM buffered_records")
+        c.execute("""CREATE TEMP VIEW archive_dirty AS SELECT * FROM main.archive_dirty UNION ALL
+            SELECT DISTINCT r.scope,r.batch,r.chat,r.day,1 revision FROM buffered_records r
+            WHERE NOT EXISTS(SELECT 1 FROM main.archive_dirty d WHERE d.scope=r.scope AND d.batch=r.batch AND d.chat=r.chat AND d.day=r.day)""")
+    if pending_events:
+        c.execute("CREATE TEMP TABLE buffered_events AS SELECT * FROM main.events WHERE 0")
+        c.executemany("INSERT INTO buffered_events VALUES(?,?,?,?,?)",pending_events)
+        c.execute("CREATE TEMP VIEW events AS SELECT * FROM main.events UNION ALL SELECT * FROM buffered_events")
+        c.execute("""CREATE TEMP VIEW recent_activity AS SELECT * FROM main.recent_activity UNION ALL
+            SELECT * FROM buffered_events WHERE detail NOT LIKE '清空最近活动：%'
+            AND detail NOT LIKE '% · 实时归档成功 · 消息 #%'
+            AND (level IN ('warning','error') OR
+                (kind IN ('account','auth','config','maintenance','system','workspace') AND level='info') OR
+                (kind IN ('archive','download','forward','schedule') AND (detail LIKE '%完成%' OR detail LIKE '%成功%' OR detail LIKE '%已保存%' OR detail LIKE '%已删除%')))""")
+
 @contextmanager
-def conn(*,replayable=False):
-    # FULL remains the default for every caller. Only explicitly classified
-    # replayable routine archive transactions may use WAL NORMAL, never OFF.
-    c=sqlite3.connect(DB,timeout=10)
-    try:
-        c.row_factory=sqlite3.Row
-        c.execute("PRAGMA busy_timeout=10000")
-        c.execute("PRAGMA foreign_keys=ON")
-        normal=replayable and c.execute("PRAGMA journal_mode").fetchone()[0].lower()=="wal"
-        c.execute("PRAGMA synchronous="+("NORMAL" if normal else "FULL"))
-        yield c
-        c.commit()
-    except BaseException:
-        c.rollback();raise
-    finally:c.close()
+def conn(*,replayable=False,visible=False,barrier=False):
+    # Critical callers retain FULL. A barrier drains ordinary staged data first
+    # when a mutation needs to observe it (edit/delete/clear, log ID allocation).
+    with BUFFER_LOCK:
+        if barrier:flush_pending()
+        c=sqlite3.connect(DB,timeout=10)
+        try:
+            c.row_factory=sqlite3.Row
+            c.execute("PRAGMA busy_timeout=10000")
+            c.execute("PRAGMA foreign_keys=ON")
+            normal=replayable and c.execute("PRAGMA journal_mode").fetchone()[0].lower()=="wal"
+            c.execute("PRAGMA synchronous="+("NORMAL" if normal else "FULL"))
+            if visible:
+                _visible(c)
+                c.commit() # finish TEMP population before caller BEGIN
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback();raise
+        finally:c.close()
 
 @contextmanager
 def runtime_wal():
@@ -41,6 +112,7 @@ def runtime_wal():
     amplify small writes. The idle anchor never holds a read transaction.
     Automatic WAL checkpoints remain enabled and close performs final cleanup.
     """
+    global buffer_active
     c=sqlite3.connect(DB,timeout=10)
     try:
         c.execute("PRAGMA busy_timeout=10000")
@@ -48,9 +120,12 @@ def runtime_wal():
         if c.execute("PRAGMA journal_mode").fetchone()[0].lower()!="wal":
             raise RuntimeError("Workspace database is not in WAL mode")
         c.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        buffer_active=True
         yield
     finally:
-        c.close()
+        with BUFFER_LOCK:
+            try:flush_pending()
+            finally:buffer_active=False;c.close()
 
 def init(storage=True, lazy_unbound=False):
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -197,10 +272,11 @@ def session(token):
         return r["csrf"] if r else None
 def logout(token):
     with conn() as c:c.execute("DELETE FROM sessions WHERE token=?",(hashlib.sha256(token.encode()).hexdigest(),))
-def rows(sql,args=()):
-    with conn() as c:return [dict(x) for x in c.execute(sql,args)]
+def rows(sql,args=(),*,visible=True):
+    overlay=visible and any(name in sql.lower() for name in ("archive_records","archive_dirty","events","recent_activity"))
+    with conn(visible=overlay) as c:return [dict(x) for x in c.execute(sql,args)]
 def write(sql,args=()):
-    with conn() as c:return c.execute(sql,args).rowcount
+    with conn(barrier=any(name in sql.lower() for name in ("sources","archive_records","archive_hidden","archive_suppressed","events","recent_activity"))) as c:return c.execute(sql,args).rowcount
 def safe_log_detail(value,limit=1200):
     # Controlled diagnostic context only. Redact credential-like strings and
     # signed URL parameters even if a future caller accidentally includes them.
@@ -225,7 +301,13 @@ def log(kind,detail,level="info",*,connection=None,replayable=False):
             raise RuntimeError("Critical log requires FULL sync")
         connection.execute(sql,values)
     else:
-        with conn(replayable=replayable and eligible) as c:c.execute(sql,values)
+        with BUFFER_LOCK:
+            if buffer_active and replayable and eligible:
+                if len(pending_records)+len(pending_events)>=BATCH_MAX:flush_pending()
+                with conn() as c:queued_event(c,values)
+                flush_due()
+            else:
+                with conn(replayable=replayable and eligible,barrier=True) as c:c.execute(sql,values)
 def reserve(key,kind):
     return write("INSERT OR IGNORE INTO dispatch VALUES(?,?,?,'sending','')",(key,kind,utcnow()))==1
 def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,safe_log_detail(error,600),key))

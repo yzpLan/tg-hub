@@ -34,6 +34,8 @@ class Fake:
 interval=int(os.getenv("PROJECTION_SECONDS","2"))
 cp_every=int(os.getenv("CHECKPOINT_MINUTES","1"))
 counts={ch:0 for ch in chats};flushes=0
+batch_interval=int(os.getenv("BATCH_SECONDS",str(getattr(db,"BATCH_SECONDS",60))))
+next_batch=batch_interval
 def clock_at(second):
     stamp=base+datetime.timedelta(seconds=second)
     db.utcnow=lambda:stamp.isoformat()
@@ -46,7 +48,10 @@ async def workload():
     next_tick=0;pending=[]
     def project_through(at):
         nonlocal next_tick
-        global flushes
+        global flushes,next_batch
+        if hasattr(db,"flush_pending"):
+            while next_batch<=at:
+                clock_at(next_batch);db.flush_pending();next_batch+=batch_interval
         while next_tick<=at:
             clock_at(next_tick)
             flushes+=a.flush(100)
@@ -95,4 +100,4 @@ with db.runtime_wal():
     t=time.monotonic();before=io();asyncio.run(workload())
 time.sleep(2)
 after=io()
-print(json.dumps({"records":420,"events":450,"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
+print(json.dumps({"records":420,"events":450,"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
