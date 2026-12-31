@@ -233,7 +233,7 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0;self.dialog_cache_lock=asyncio.Lock()
-        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_flood_until=0;self.archive_catchup_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
+        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_flood_until=0;self.archive_catchup_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.archive_summary_at=0;self.connection_log_states={}
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
     async def stop(self):
@@ -278,6 +278,18 @@ class Engine:
         if not me or getattr(me,"bot",False) or self.user is not cli:raise UserError("个人账号验证失败")
         self.user_identity=self.bind_identity(me)
         return self.user_identity
+    def log_connection_transitions(self):
+        for kind,label,status in (("user","Telegram 个人账号",self.user_status),("bot","Telegram 机器人",self.bot_status)):
+            previous=self.connection_log_states.get(kind)
+            if previous==status:continue
+            self.connection_log_states[kind]=status
+            # Report meaningful start/reconnect/disconnect and failures, not
+            # every five-second validation, or an initially unconfigured bot.
+            if previous is None and status in ("未配置","已关闭"):continue
+            safe=diagnostic_label(status,180)
+            try:db.log("account",label+" · "+(diagnostic_label(previous,180)+" → " if previous else "")+safe,"warning" if ("异常" in status or "失败" in status) else "info")
+            except Exception:pass
+
     async def manage(self):
         while True:
             try:
@@ -334,6 +346,7 @@ class Engine:
             except asyncio.CancelledError:raise
             except Exception as e:
                 self.user_status="连接异常："+(str(e) if isinstance(e,UserError) else type(e).__name__)
+            self.log_connection_transitions()
             await asyncio.sleep(5)
     @staticmethod
     def identity(me):
@@ -739,11 +752,25 @@ class Engine:
                     for table in (self.archive_retry,self.archive_failures,self.archive_manual_at):
                         for chat in set(table)-ids:table.pop(chat,None)
                     interval=15 if len(active)<=5 else 60
+                    results=[]
                     for src in active:
                         if time.monotonic()<self.archive_flood_until:break
                         # Auto and manual checks share one serialization lock.
                         async with self.archive_catchup_lock:
-                            await self._catchup_source(src)
+                            results.append(await self._catchup_source(src))
+                    now=time.monotonic()
+                    if active and now>=self.archive_summary_at:
+                        self.archive_summary_at=now+300
+                        normal=sum(r["status"]=="recovered" for r in results)
+                        waiting=sum(r["status"]=="waiting" for r in results)
+                        abnormal=sum(r["status"]=="error" for r in results)
+                        other=len(active)-normal-waiting-abnormal
+                        scanned=sum(r.get("scanned",0) for r in results)
+                        added=sum(r.get("added",0) for r in results)
+                        detail=f"实时采集巡检 · 启用 {len(active)} 个来源 · 正常 {normal} 个 · 等待重试 {waiting} 个 · 本轮异常 {abnormal} 个"
+                        if other:detail+=f" · 未完成检查 {other} 个"
+                        detail+=f" · 本轮扫描 {scanned} 条 · 补齐新增 {added} 条"
+                        db.log("archive",detail,"warning" if abnormal else "info")
             except asyncio.CancelledError:raise
             except Exception as ex:db.log("archive","实时补齐循环异常："+diagnostic_reason(ex)+"（"+diagnostic_type(ex)+"）","warning")
             await asyncio.sleep(interval)
@@ -807,7 +834,7 @@ class Engine:
         chat=str(event.chat_id)
         src=db.rows("SELECT title,archive_started_at,last_error FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and not archive_source_blocked(src[0]) and not archive_access_reason(event.chat) and archive_store.has_live(chat,event.id) and not restricted(event.message,event.chat):
-            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],entity=event.chat)
+            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="edit",entity=event.chat)
     async def on_deleted(self,event):
         if self.user_status!="已连接":return
         if event.chat_id:

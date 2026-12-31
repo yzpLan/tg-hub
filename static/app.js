@@ -138,7 +138,7 @@ function mobileTableLabels(){
 }
 new MutationObserver(mobileTableLabels).observe($("#main"),{childList:true,subtree:true});
 async function home(n){
- const d=await api("/dashboard");if(n!==refreshVersion)return;statusPage(d.engine);
+ const d=await api("/dashboard");if(n!==refreshVersion||document.querySelector("#main dialog[open]"))return;statusPage(d.engine);
  const stats=[["采集来源",d.stats.sources,"个","layers","archive","blue","sources"],["归档消息",d.stats.messages,"条","archive","archive","violet","records"],["待处理下载",d.stats.queued,"项","downloads","downloads","orange","","pending"],["完成下载",d.stats.completed,"项","check","downloads","green","","complete"],["启用转发规则",d.stats.rules,"项","forward","forward","violet"],["启用定时任务",d.stats.schedules,"项","schedule","schedule","blue"]];
  const diskUsed=d.disk.total?Math.max(0,Math.min(100,Math.round((1-d.disk.free/d.disk.total)*100))):0;
  const metrics=stats.map(([l,v,u,i,target,tone,tab="",job=""])=>'<button class="dashboard-metric" data-go="'+target+'" data-go-tab="'+tab+'" data-job-status="'+job+'"><div class="metric-main"><div class="metric-label">'+l+'</div><strong>'+esc(v)+'<small>'+u+'</small></strong></div><span class="metric-icon '+tone+'">'+icon(i)+'</span></button>');
@@ -146,8 +146,10 @@ async function home(n){
  const accountsHtml='<div class="service-line"><span class="mini-icon violet">'+icon("accounts")+'</span><div><strong>Telegram 个人账号</strong><small>聊天归档 · 自动化任务</small></div><span class="spacer"></span>'+badge(d.engine.user)+'</div><div class="divider"></div><div class="service-line"><span class="mini-icon blue">'+icon("downloads")+'</span><div><strong>Telegram 机器人</strong><small>接收转发 · 分类下载</small></div><span class="spacer"></span>'+badge(d.engine.bot)+'</div><div class="card-footer"><button class="text-button" data-go="accounts">管理账号 '+icon("arrow")+'</button></div>';
  const files=d.stats.files_bytes===null?"暂不可用":fmt(d.stats.files_bytes??d.stats.bytes);
  const diskHtml='<div class="storage-head"><span class="mini-icon green">'+icon("storage")+'</span><div><span class="muted">磁盘可用空间</span><strong>'+fmt(d.disk.free)+'</strong></div><span class="spacer"></span><span class="badge">'+diskUsed+'% 已用</span></div><div class="progress storage-progress"><span id="disk-progress"></span></div><div class="storage-detail"><span>磁盘总容量 '+fmt(d.disk.total)+'</span><span>当前账号下载文件 '+files+'</span></div>';
- put(n,'<div class="hero dashboard-hero"><div><div class="hero-kicker"><span class="status-dot"></span> 本地服务运行中</div><h2>你的 Telegram 工作台</h2></div><div class="hero-art">'+icon("logo")+'</div></div><div class="section-heading"><h2>运行概况</h2></div><div class="dashboard-groups">'+groups+'</div><div class="two overview-panels dashboard-panels">'+card("账号连接",accountsHtml)+card("存储概况",diskHtml)+'</div>'+card("最近活动",'<p class="hint">运行日志中的最近重要事件，不是独立日志。</p>'+logRows(d.events)+'<div class="card-footer"><button class="text-button" data-go="logs" data-go-tab="all">查看全部日志 '+icon("arrow")+'</button></div>'));
- $("#disk-progress").style.width=diskUsed+"%";clearInterval(timer);timer=setInterval(()=>{if(page==="home")home(n).catch(()=>{})},15000)
+ put(n,'<div class="hero dashboard-hero"><div><div class="hero-kicker"><span class="status-dot"></span> 本地服务运行中</div><h2>你的 Telegram 工作台</h2></div><div class="hero-art">'+icon("logo")+'</div></div><div class="section-heading"><h2>运行概况</h2></div><div class="dashboard-groups">'+groups+'</div><div class="two overview-panels dashboard-panels">'+card("账号连接",accountsHtml)+card("存储概况",diskHtml)+'</div>'+card("最近活动",'<div id="recent-activity-items">'+logRows(d.events)+'</div><div class="card-footer"><button class="text-button" data-go="logs" data-go-tab="all">查看运行日志 '+icon("arrow")+'</button></div>','<button id="recent-activity-clear" '+(!d.events.length?'disabled':'')+'>清空</button>'));
+ $("#disk-progress").style.width=diskUsed+"%";
+ $("#recent-activity-clear").onclick=()=>archiveModal("清空最近活动",'<p>仅删除当前账号的最近活动记录，运行日志、历史日志及任务数据不会受影响。</p>',"确认清空",async()=>{const r=await api("/dashboard/activity/clear",{});if(n!==refreshVersion)return;$("#recent-activity-items").innerHTML=empty("暂无重要事件");$("#recent-activity-clear").disabled=true;toast("已清空 "+Number(r.cleared||0)+" 条最近活动")},true);
+ clearInterval(timer);timer=setInterval(()=>{if(page==="home"&&!document.querySelector("#main dialog[open]"))home(n).catch(()=>{})},15000)
 }
 async function accounts(n){
   let c=await api("/settings");const s=await api("/account/state");if(n!==refreshVersion)return;statusPage(s);
@@ -289,7 +291,7 @@ function dialogCacheSummary(data){
  return data.updated_at?"已缓存 "+(data.items||[]).length+" 个会话 · "+dt(data.updated_at):"尚未读取会话，点击刷新；也可手动填写 ID 或链接。";
 }
 function autoPeerField(name,label,id="",title=""){
- return '<div class="automation-peer"><label>'+esc(label)+'<select data-auto-peer="'+name+'" aria-label="选择'+esc(label)+'"><option value="">请选择会话</option></select></label>'+field("ID / 用户名 / 消息链接",name,id,"text","支持会话 ID 或 Telegram 链接")+(title?'<span class="hint">当前：'+esc(title)+'</span>':"")+'</div>'
+ return '<div class="automation-peer"><label>'+esc(label)+'<select data-searchable="true" data-auto-peer="'+name+'" aria-label="选择'+esc(label)+'"><option value="">请选择会话</option></select></label>'+field("ID / 用户名 / 消息链接",name,id,"text","支持会话 ID 或 Telegram 链接")+(title?'<span class="hint">当前：'+esc(title)+'</span>':"")+'</div>'
 }
 function autoEditor(kind,x,onSaved){
  const forward=kind==="forward",title=forward?"转发规则":"定时任务",v=x||{};
@@ -401,9 +403,25 @@ async function forward(n){return automationManagement(n,"forward")}
 async function schedule(n){return automationManagement(n,"schedule")}
 function logRows(r){return r.length?r.map(x=>'<div class="log"><span class="muted">'+esc(dt(x.date))+'</span><span class="badge">'+esc(logKind(x.kind))+'</span><span>'+logStatus(x.level||"info")+' '+esc(x.detail)+'</span></div>').join(""):empty("暂无重要事件")}
 async function logs(n){return renderLogs(n)}
-async function settings(n){let c=await api("/settings");const archiveInfo=await api("/archive/info");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话独立保存在 /data；当前聊天归档目录 <strong>'+esc(archiveInfo.directory)+'</strong> 由 Docker Compose 挂载。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("系统日志保留天数（0=永久）","log_retention_days",c.log_retention_days??365,"number")+'<p class="hint">每天自动清理超过保留天数的应用日志（运行、转发、定时、下载等）。不会删除防重复发送记录、聊天归档和下载文件。Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出当前工作空间配置；含登录凭证的配置需妥善保存。</p><div class="toolbar"><button id="config-export">导出配置</button><button id="credential-backup">导出配置（包含登录凭证）</button></div><div class="divider"></div><p class="hint">自动识别普通配置、含登录凭证的配置及旧加密文件。所有导入项默认停用；含凭证的配置仅能导入空工作空间。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt,.tghub"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
+async function settings(n){let c=await api("/settings");const archiveInfo=await api("/archive/info");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话独立保存在 /data；当前聊天归档目录 <strong>'+esc(archiveInfo.directory)+'</strong> 由 Docker Compose 挂载。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention,"number")+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("系统日志保留天数（0=永久）","log_retention_days",c.log_retention_days??365,"number")+'<p class="hint">每天自动清理超过保留天数的应用日志（运行、转发、定时、下载等）。不会删除防重复发送记录、聊天归档和下载文件。Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出当前工作空间配置；含登录凭证的配置需妥善保存。</p><div class="toolbar"><button id="config-export">导出配置</button><button id="credential-backup">导出配置（包含登录凭证）</button></div><div class="divider"></div><p class="hint">自动识别普通配置、含登录凭证的配置及旧加密文件。所有导入项默认停用；含凭证的配置仅能导入空工作空间。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt,.tghub"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("数据清理",'<p class="hint">仅操作当前工作空间，清空前需要验证管理员密码。</p><div class="toolbar"><button id="clear-local-messages" class="danger">清空历史消息</button><button id="clear-local-logs" class="danger">清空本机日志</button></div>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 独立部署测试版</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p>'));
  bindForm("#system-form",async d=>{d.archive_default_retention=Number(d.archive_default_retention);d.max_file_mib=Number(d.max_file_mib);d.log_retention_days=Number(d.log_retention_days);c=await api("/settings",d);toast("设置已保存")});
  $("#config-export").onclick=()=>location.href=apiPath("/config/export");
+ async function confirmLocalClear(messages){
+   const button=$(messages?"#clear-local-messages":"#clear-local-logs");button.disabled=true;
+   try{
+     const count=await api("/settings/clear-summary");if(n!==refreshVersion)return;
+     const description=messages?"将清空当前工作空间全部本地聊天记录（"+count.messages+" 条，包括实时和历史同步）及 "+count.history_tasks+" 个历史同步任务。采集来源、下载文件、Telegram 消息及账号配置不受影响，之后继续采集新消息。":"将清空当前工作空间保留的运行日志（约 "+count.logs+" 条），不影响最近活动、任务防重复发送记录或正在执行的任务。保留本次操作日志。";
+     archiveModal(messages?"清空历史消息":"清空本机日志",'<p class="danger">'+esc(description)+' 此操作不可恢复。</p><label class="field">管理员密码<input type="password" name="password" autocomplete="current-password" required></label>',"确认清空",async d=>{
+       const r=await api(messages?"/settings/clear-messages":"/settings/clear-logs",{password:d.password,confirm:true});
+       if(n!==refreshVersion)return;
+       toast(messages?"已清空 "+r.messages+" 条本地聊天记录"+(r.files_pending?"，剩余文件后台清理":""):"已清空 "+r.total+" 条历史日志");
+       if(!messages)stateSet("log-live-cursor",null);
+     },true);
+   }catch(e){if(n===refreshVersion)toast(e.message)}
+   finally{if(n===refreshVersion)button.disabled=false}
+ }
+ $("#clear-local-messages").onclick=()=>confirmLocalClear(true);
+ $("#clear-local-logs").onclick=()=>confirmLocalClear(false);
  let importText="",importKind="",importSeq=0,importBusy=false;
  function invalidateImport(){importSeq++;importText="";importKind="";$("#import-apply").disabled=true;$("#import-result").textContent=""}
  $("#config-file").onchange=invalidateImport;

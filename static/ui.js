@@ -8,7 +8,7 @@ function squareCheckbox(label,name,checked=false){return '<label class="square-c
 function isSelectMenuOpen(){return !!unifiedOpen}
 function closeUnifiedSelect(restore=false){
  if(!unifiedOpen)return;const c=unifiedOpen;unifiedOpen=null;
- c.trigger.setAttribute("aria-expanded","false");c.menu?.remove();c.menu=null;c.signature="";
+ c.trigger.setAttribute("aria-expanded","false");c.menu?.remove();c.menu=null;c.list=null;c.search=null;c.query="";c.signature="";
  if(restore&&c.trigger.isConnected&&!c.trigger.disabled)c.trigger.focus({preventScroll:true})
 }
 function unifiedAvatar(option){const a=document.createElement("span");a.className="ui-option-avatar";a.textContent=option.dataset.avatar;return a}
@@ -33,28 +33,51 @@ function unifiedChoice(c,index){
  closeUnifiedSelect(true);syncUnifiedSelect(c);
  if(changed){c.select.dispatchEvent(new Event("input",{bubbles:true}));c.select.dispatchEvent(new Event("change",{bubbles:true}))}
 }
+function unifiedSearchText(value){return String(value||"").normalize("NFKC").toLocaleLowerCase().trim()}
 function buildUnifiedOptions(c,focus=false){
- if(!c.menu)return;const options=[...c.select.options],sig=JSON.stringify(options.map(o=>[o.value,o.text,o.disabled,!!o.parentElement?.disabled,o.dataset.avatar||""]));
- if(c.signature===sig&&!focus)return;c.signature=sig;c.menu.replaceChildren();
+ if(!c.menu)return;const options=[...c.select.options],query=unifiedSearchText(c.query),sig=JSON.stringify([query,options.map(o=>[o.value,o.text,o.disabled,!!o.parentElement?.disabled,o.dataset.avatar||"",o.dataset.search||""])]);
+ if(c.signature===sig&&!focus)return;c.signature=sig;const list=c.list||c.menu;list.replaceChildren();
+ const terms=query.split(/\s+/).filter(Boolean);let matches=0;
  options.forEach((o,i)=>{
+  const hay=unifiedSearchText([o.textContent,o.value,o.dataset.search].filter(Boolean).join(" "));
+  if(terms.length&&!terms.every(t=>hay.includes(t)))return;
+  matches++;
   const b=document.createElement("button");b.type="button";b.className="ui-select-option";b.setAttribute("role","option");b.setAttribute("aria-selected",String(i===c.select.selectedIndex));b.disabled=o.disabled||!!o.parentElement?.disabled;b.tabIndex=-1;b.dataset.index=String(i);
   if(o.dataset.avatar)b.append(unifiedAvatar(o));
   const text=document.createElement("span");text.className="ui-option-text";text.textContent=o.textContent;b.append(text);
   const mark=document.createElement("span");mark.className="ui-option-mark";mark.setAttribute("aria-hidden","true");mark.textContent="✓";b.append(mark);
-  b.onclick=e=>{e.preventDefault();e.stopPropagation();unifiedChoice(c,i)};c.menu.append(b)
+  b.onclick=e=>{e.preventDefault();e.stopPropagation();unifiedChoice(c,i)};list.append(b)
  });
- if(!options.length){const no=document.createElement("div");no.className="ui-select-empty";no.textContent="没有可选项";c.menu.append(no)}
- unifiedPosition(c);if(focus){const target=c.menu.querySelector('[aria-selected="true"]:not(:disabled)')||c.menu.querySelector("button:not(:disabled)");target?.focus({preventScroll:true});target?.scrollIntoView({block:"nearest"})}
+ if(!matches){const no=document.createElement("div");no.className="ui-select-empty";no.textContent=query?"没有匹配的会话":"没有可选项";list.append(no)}
+ unifiedPosition(c);if(focus){
+  if(c.search){c.search.focus({preventScroll:true});list.scrollTop=0}
+  else{const target=c.menu.querySelector('[aria-selected="true"]:not(:disabled)')||c.menu.querySelector("button:not(:disabled)");target?.focus({preventScroll:true});target?.scrollIntoView({block:"nearest"})}
+ }
 }
 function openUnifiedSelect(c){
  if(c.trigger.disabled)return;if(unifiedOpen===c){closeUnifiedSelect(true);return}closeUnifiedSelect(false);
  unifiedOpen=c;c.trigger.setAttribute("aria-expanded","true");const menu=document.createElement("div");c.menu=menu;
  menu.id=c.id+"-menu";menu.className="ui-select-popover";menu.setAttribute("role","listbox");menu.setAttribute("aria-label",unifiedLabel(c.select));
+ c.query="";c.list=null;c.search=null;
+ if(c.select.dataset.searchable==="true"){
+  menu.classList.add("ui-searchable");menu.setAttribute("role","group");
+  const searchWrap=document.createElement("div");searchWrap.className="ui-select-search-wrap";
+  const input=document.createElement("input");input.type="search";input.className="ui-select-search";input.placeholder="搜索会话名称或 ID";input.setAttribute("aria-label","搜索会话名称或 ID");input.autocomplete="off";input.autocapitalize="off";input.spellcheck=false;searchWrap.append(input);menu.append(searchWrap);c.search=input;
+  const list=document.createElement("div");list.className="ui-select-options";list.setAttribute("role","listbox");list.setAttribute("aria-label",unifiedLabel(c.select));menu.append(list);c.list=list;
+  input.addEventListener("input",()=>{c.query=input.value;buildUnifiedOptions(c);list.scrollTop=0});
+ }
  (c.select.closest("dialog[open]")||document.body).append(menu);
  menu.addEventListener("keydown",e=>{
   const enabled=[...menu.querySelectorAll("button:not(:disabled)")],i=enabled.indexOf(document.activeElement);
   if(e.key==="Escape"){e.preventDefault();e.stopImmediatePropagation();closeUnifiedSelect(true);return}
   if(e.key==="Tab"){closeUnifiedSelect(true);return}
+  if(e.target===c.search){
+   if(e.isComposing||e.keyCode===229)return;
+   if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();e.stopPropagation();const target=e.key==="ArrowDown"?enabled[0]:enabled[enabled.length-1];target?.focus({preventScroll:true});target?.scrollIntoView({block:"nearest"})}
+   else if(e.key==="Enter"){e.preventDefault();e.stopPropagation();if(c.query.trim()&&enabled.length)unifiedChoice(c,Number(enabled[0].dataset.index))}
+   return;
+  }
+  if(c.search&&e.key==="ArrowUp"&&i===0){e.preventDefault();e.stopPropagation();c.search.focus({preventScroll:true});return}
   let next=-1;
   if(e.key==="ArrowDown")next=Math.min(enabled.length-1,i+1);
   else if(e.key==="ArrowUp")next=Math.max(0,i-1);

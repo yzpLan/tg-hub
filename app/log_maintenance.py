@@ -30,6 +30,7 @@ _DUPLICATE = """NOT ((kind='forward' AND (detail='转发任务完成' OR detail 
 
 
 def init(conn):
+    first_activity = not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recent_activity'").fetchone()
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS dispatch_log_meta(
             key TEXT PRIMARY KEY REFERENCES dispatch(key) ON DELETE CASCADE,
@@ -64,7 +65,44 @@ def init(conn):
         CREATE INDEX IF NOT EXISTS dispatch_log_kind_date ON dispatch(kind,created);
         CREATE INDEX IF NOT EXISTS dispatch_log_task ON dispatch_log_meta(kind,task_id);
         CREATE INDEX IF NOT EXISTS events_kind_date ON events(kind,date);
+        CREATE TABLE IF NOT EXISTS recent_activity(
+            id INTEGER PRIMARY KEY,date TEXT NOT NULL,level TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS recent_activity_insert AFTER INSERT ON events
+        WHEN NEW.detail NOT LIKE '清空最近活动：%' AND NEW.detail NOT LIKE '% · 实时归档成功 · 消息 #%'
+            AND (NEW.level IN ('warning','error') OR
+                (NEW.kind IN ('account','auth','config','maintenance','system','workspace') AND NEW.level='info') OR
+                (NEW.kind IN ('archive','download','forward','schedule') AND
+                (NEW.detail LIKE '%完成%' OR NEW.detail LIKE '%成功%' OR NEW.detail LIKE '%已保存%' OR NEW.detail LIKE '%已删除%')))
+        BEGIN
+            INSERT INTO recent_activity(id,date,level,kind,detail) VALUES(NEW.id,NEW.date,NEW.level,NEW.kind,NEW.detail);
+            DELETE FROM recent_activity WHERE id NOT IN (SELECT id FROM recent_activity ORDER BY id DESC LIMIT 10);
+        END;
     """)
+    if first_activity:
+        conn.execute("""INSERT OR IGNORE INTO recent_activity(id,date,level,kind,detail)
+            SELECT id,date,level,kind,detail FROM events WHERE detail NOT LIKE '清空最近活动：%'
+            AND detail NOT LIKE '% · 实时归档成功 · 消息 #%'
+            AND (level IN ('warning','error') OR (kind IN ('account','auth','config','maintenance','system','workspace') AND level='info')
+            OR (kind IN ('archive','download','forward','schedule') AND (detail LIKE '%完成%' OR detail LIKE '%成功%' OR detail LIKE '%已保存%' OR detail LIKE '%已删除%')))
+            ORDER BY id DESC LIMIT 10""")
+
+
+def recent_activity():
+    return db.rows("SELECT * FROM recent_activity ORDER BY id DESC LIMIT 10")
+
+
+def clear_recent_activity():
+    # Physically remove only the independent dashboard summary records.
+    # The audit event belongs exclusively to the retained runtime log.
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        count=c.execute("SELECT COUNT(*) FROM recent_activity").fetchone()[0]
+        c.execute("DELETE FROM recent_activity")
+        if count:c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",
+            (db.utcnow(),"info","system",f"清空最近活动：{count} 条，运行日志保留"))
+    return count
+
 
 
 def _clean(value, limit=200):

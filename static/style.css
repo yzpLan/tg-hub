@@ -306,3 +306,10 @@ label.square-check:not(.check):not(.switch),label.batch-select-all:not(.check):n
 @media(max-width:820px){.source-name>input,.automation-name>input{width:20px;height:20px;min-width:20px}.log-toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.log-toolbar-title,.log-toolbar .log-level-toolbar{grid-column:1/-1}.log-toolbar>.ui-select{width:100%;min-width:0;max-width:none}.log-toolbar .spacer{display:none}.log-toolbar button:not([data-log-level]){width:100%}.log-toolbar-title{margin:0!important}.automation-toolbar .batch-mode-toggle{width:100%;min-width:0}.source-error-actions{gap:8px}.source-error-actions button.text-button{min-height:34px!important}.automation-name{align-items:center}}
 
 .log-module{margin:2px 0 0;line-height:1.4}@media(max-width:820px){.log-toolbar:has(#log-prune.hidden) #log-view-all{grid-column:1/-1}}
+
+/* Searchable conversation selectors: keep the search field in view while scrolling the cached options. */
+.ui-select-popover.ui-searchable{overflow:hidden;gap:4px}
+.ui-select-search-wrap{flex:none;padding:3px;border-bottom:1px solid var(--line)}
+.ui-select-search-wrap>.ui-select-search{width:100%;min-width:0;min-height:36px;margin:0;padding:7px 10px;border-radius:7px;background:var(--input);border:1px solid var(--line)}
+.ui-select-options{display:flex;flex-direction:column;gap:2px;overflow-y:auto;min-height:0;overscroll-behavior:contain}
+@media(max-width:820px){.ui-select-search-wrap>.ui-select-search{font-size:16px;min-height:42px}}

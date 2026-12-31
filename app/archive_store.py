@@ -132,6 +132,15 @@ def local_reply(c,scope,batch,chat,mid):
 def find_reply(scope,batch,chat,mid):
     with db.conn() as c:return local_reply(c,scope,batch,chat,mid)
 
+def live_event_log(c,chat,title,mid,kind,action,lag=None,processing=None):
+    # Record metadata only, never message body, reply text or sender details.
+    from .engine import diagnostic_label
+    label={"texts":"文字","photos":"图片","videos":"视频","audios":"音频","files":"文件"}.get(kind,"消息")
+    detail=f"来源「{diagnostic_label(title)}」({diagnostic_label(chat,50)}) · {action} · 消息 #{int(mid)} · {label}"
+    if lag is not None:detail+=f" · 推送延迟 {lag} ms"
+    if processing is not None:detail+=f" · 本地处理 {processing} ms"
+    c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(db.utcnow(),"info","archive",db.safe_log_detail(detail)))
+
 def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text="",reply_state="",started_at=None):
     chat=str(chat)
     if scope=="live":batch=""
@@ -164,6 +173,7 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
                 c.execute("UPDATE archive_records SET title=?,date=?,day=?,sender=?,body=?,kind=?,filename=?,size=?,reply_id=?,link=?,reply_sender=?,reply_text=?,reply_state=? WHERE scope=? AND batch=? AND chat=? AND mid=?",(*values[4:],*values[:4]))
                 if reply_id!=existing["reply_id"]:c.execute("UPDATE archive_records SET reply_attempts=0,reply_retry_at='' WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4])
                 dirty(c,scope,batch,chat,existing["day"]);dirty(c,scope,batch,chat,day)
+                if scope=="live" and ingest_method=="edit":live_event_log(c,chat,title,mid,kind,"消息编辑已同步")
             return bool(hidden)
         c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
         if scope=="live" and ingest_method in ("event","catchup"):
@@ -171,6 +181,7 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
             lag=max(0,int((received-stamp).total_seconds()*1000))
             processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
             c.execute("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=?,last_ingest_processing_ms=? WHERE chat=?",(received.isoformat(),ingest_method,lag,processing,chat))
+            if ingest_method=="event":live_event_log(c,chat,title,mid,kind,"实时归档成功",lag,processing)
         dirty(c,scope,batch,chat,day)
         return True
 
@@ -222,10 +233,26 @@ def clear_live(chat,start="",end=""):
         c.execute("BEGIN IMMEDIATE")
         return purge_live(c,where,args)
 
+def clear_all_messages():
+    """Reset this workspace's local archive; future messages still collect."""
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM archive_tasks WHERE status='running' LIMIT 1").fetchone():
+            raise ValueError("历史同步正在运行，请等待完成后再清空")
+        live=purge_live(c,"scope='live'",())
+        history=delete_where(c,"scope='history'",())
+        tasks=c.execute("DELETE FROM archive_tasks").rowcount
+        # Old in-flight callbacks must not repopulate a cleared archive.
+        c.execute("UPDATE sources SET archive_started_at=? WHERE enabled=1",(db.utcnow(),))
+        return {"live":live,"history":history,"tasks":tasks,"messages":live+history}
+
 def delete_live_message(chat,mid):
     with db.conn() as c:
-        src=c.execute("SELECT enabled FROM sources WHERE chat=?",(str(chat),)).fetchone()
-        if src and src["enabled"]:return delete_where(c,"scope='live' AND chat=? AND mid=?",(str(chat),mid))
+        src=c.execute("SELECT enabled,title FROM sources WHERE chat=?",(str(chat),)).fetchone()
+        if src and src["enabled"]:
+            count=delete_where(c,"scope='live' AND chat=? AND mid=?",(str(chat),mid))
+            if count:live_event_log(c,str(chat),src["title"],mid,"","消息删除已同步")
+            return count
     return 0
 
 def clean_retention():

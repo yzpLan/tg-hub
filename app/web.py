@@ -84,7 +84,7 @@ async def security(request,call_next):
     return response
 @app.exception_handler(RequestValidationError)
 async def validation_error(request,e):
-    if request.url.path.startswith(("/api/config/backup/","/api/config/credentials/")):
+    if request.url.path.startswith(("/api/config/backup/","/api/config/credentials/","/api/settings/clear-")):
         return JSONResponse({"detail":"备份请求内容无效，请检查密码和文件"},status_code=422)
     return await request_validation_exception_handler(request,e)
 @app.exception_handler(UserError)
@@ -216,10 +216,10 @@ async def dashboard(csrf=Depends(auth)):
     try:disk=shutil.disk_usage(root)
     except OSError:disk=shutil.disk_usage(registry.base_paths()[1])
     return {"stats":stats,"engine":engine.state(),"config":public_config(),"disk":{"free":disk.free,"total":disk.total},
-            "events":db.rows("""SELECT * FROM events WHERE level IN ('warning','error') OR
-              (kind IN ('account','auth','config','maintenance','system') AND level='info') OR
-              (kind IN ('archive','download','forward','schedule') AND (detail LIKE '%完成%' OR detail LIKE '%成功%' OR detail LIKE '%已保存%' OR detail LIKE '%已删除%'))
-              ORDER BY id DESC LIMIT 10""")}
+            "events":log_maintenance.recent_activity()}
+@app.post("/api/dashboard/activity/clear")
+async def clear_dashboard_activity(csrf=Depends(auth)):
+    return {"cleared":log_maintenance.clear_recent_activity()}
 class Settings(BaseModel):
     api_id:int|None=None
     api_hash:str|None=Field(default=None,max_length=64)
@@ -829,6 +829,44 @@ async def import_apply(body:ConfigImport,csrf=Depends(auth)):
     from .migration import apply
     return apply(body.content)
 
+class LocalClear(BaseModel):
+    password:str=Field(min_length=1,max_length=4096)
+    confirm:bool=False
+
+@app.get("/api/settings/clear-summary")
+async def clear_summary(csrf=Depends(auth)):
+    return {"messages":db.rows("SELECT COUNT(*) n FROM archive_records")[0]["n"],
+            "history_tasks":db.rows("SELECT COUNT(*) n FROM archive_tasks")[0]["n"],
+            "logs":log_maintenance.unified_page(page_size=1)["total"]}
+
+@app.post("/api/settings/clear-messages")
+async def clear_local_messages(body:LocalClear,request:Request,csrf=Depends(auth)):
+    if not body.confirm:raise UserError("请确认清空当前工作空间聊天归档")
+    async with backup_lock:
+        creds=await verify_backup_admin(body,request,maintenance=True)
+        if not registry.writes_allowed(db.WORKSPACE_ID):raise UserError("工作空间目录正在同步，请稍后操作")
+        async with engine.archive_catchup_lock:
+            recheck_backup_admin(creds,request)
+            if history_active:raise UserError("历史同步正在运行，请等待完成后再清空")
+            try:result=archive_store.clear_all_messages()
+            except ValueError as e:raise UserError(str(e))
+            # Clear transient backoff state from the previous source generation.
+            engine.archive_retry.clear();engine.archive_failures.clear();engine.archive_manual_at.clear()
+        await asyncio.to_thread(archive_store.flush,500)
+        result["files_pending"]=archive_store.pending()
+        db.log("archive",f"清空本地历史消息 · 实时归档 {result['live']} 条 · 历史同步 {result['history']} 条 · 历史任务 {result['tasks']} 个")
+        return result
+
+@app.post("/api/settings/clear-logs")
+async def clear_local_logs(body:LocalClear,request:Request,csrf=Depends(auth)):
+    if not body.confirm:raise UserError("请确认清空当前工作空间的历史日志")
+    async with backup_lock:
+        creds=await verify_backup_admin(body,request,maintenance=True)
+        recheck_backup_admin(creds,request)
+        result=await asyncio.to_thread(log_maintenance.prune_logs,"all",0)
+        db.log("maintenance",f"清空本机运行日志：{result['total']} 条，保留任务防重记录")
+        return result
+
 class CredentialConfigExport(BaseModel):
     confirm:bool=False
     password:str=Field(min_length=1,max_length=4096)
@@ -879,10 +917,10 @@ class CredentialBackupRestore(CredentialBackupExport):
     content:str=Field(min_length=1,max_length=190000)
 backup_attempts={}
 backup_lock=asyncio.Lock()
-async def verify_backup_admin(body,request):
+async def verify_backup_admin(body,request,*,maintenance=False):
     # Passwords may only travel over HTTPS (or loopback during local setup).
     if not secure_login_cookie(request) and request.url.hostname not in ("127.0.0.1","localhost","::1"):
-        raise HTTPException(400,"加密凭据备份请通过 HTTPS 页面操作")
+        raise HTTPException(400,"请输入管理员密码前请通过 HTTPS 页面操作" if maintenance else "凭据配置请通过 HTTPS 页面操作")
     addr=request.client.host;now=time.monotonic()
     for k in list(backup_attempts):
         backup_attempts[k]=[t for t in backup_attempts[k] if now-t<300]
@@ -891,7 +929,7 @@ async def verify_backup_admin(body,request):
     if len(recent)>=5:raise HTTPException(429,"操作过于频繁，请五分钟后重试")
     backup_attempts[addr]=recent+[now]
     creds=shared_db.admin_credentials()
-    if creds["password_is_default"]:raise HTTPException(400,"请先在个人信息中修改默认管理员密码")
+    if not maintenance and creds["password_is_default"]:raise HTTPException(400,"请先在个人信息中修改默认管理员密码")
     if not await asyncio.to_thread(shared_db.verify_password,body.password,creds["password_hash"]):
         raise HTTPException(403,"管理员密码错误")
     if creds!=shared_db.admin_credentials() or not shared_db.session(request.cookies.get("tghub_session","")):
