@@ -65,15 +65,20 @@ jobs:
           tag="$repo:stage-$GITHUB_RUN_ID-$ARCH"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag "tg-hub-ci:$version" "$tag"
-          # GHCR may transiently reject a blob after uploading layers.
-          # Retry the same immutable run/architecture staging tag; staging
-          # tags stay usable when only a failed job is rerun.
-          for attempt in 1 2 3; do
+          # GHCR may transiently reject Docker's concurrent blob uploads.
+          # First retry the native push, then use an independent OCI copy
+          # client on the exact tested local image. Never rebuild to publish.
+          for attempt in 1 2; do
             if docker push "$tag"; then exit 0; fi
-            if [[ "$attempt" == 3 ]]; then exit 1; fi
-            echo "Registry push failed; retrying ($attempt/3)"
+            echo "Registry push failed; retrying ($attempt/2)"
             sleep $((attempt*10))
           done
+          echo "Native image push failed; try Skopeo copy of the same tested image"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo copy --retry-times 3 --dest-authfile "$HOME/.docker/config.json" \
+            "docker-daemon:tg-hub-ci:$version" "docker://$tag"
+          skopeo inspect --authfile "$HOME/.docker/config.json" "docker://$tag" >/dev/null
   publish:
     needs: test
     if: github.ref_type == 'tag' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
