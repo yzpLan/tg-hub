@@ -1,4 +1,4 @@
-import asyncio, base64, hashlib, io, json, os, re, secrets, shutil, time
+import asyncio, base64, hashlib, io, json, os, re, secrets, shutil, time, threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -7,13 +7,15 @@ import qrcode
 import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors
-from . import db, archive_store
+from . import db, archive_store, link_download, link_tasks
 from .version import VERSION
 from app import workspaces as registry
 
-KINDS={"files","photos","videos","audios","texts"}
-LABELS={"files":"文件","photos":"图片","videos":"视频","audios":"音频","texts":"文字"}
-MASK={k:1<<i for i,k in enumerate(["files","photos","videos","audios","texts"])}
+KINDS={"files","photos","videos","audios"}
+LEGACY_KINDS=KINDS|{"texts"}
+LABELS={"files":"文件","photos":"图片","videos":"视频","audios":"音频"}
+ICONS={"files":"📦","photos":"🖼","videos":"🎬","audios":"🎵"}
+MASK={k:1<<i for i,k in enumerate(["files","photos","videos","audios"])}
 class UserError(Exception):pass
 class Paused(Exception):pass
 
@@ -41,7 +43,8 @@ def parse_link(url):
     if u.scheme!="https" or u.netloc.lower()!="t.me" or u.query not in ("","single") or u.fragment:raise UserError("请填写准确的 Telegram 消息链接")
     p=u.path.strip("/").split("/")
     if len(p)==2:peer=peer_ref(p[0]);s=p[1]
-    elif len(p)==3 and p[0]=="c" and p[1].isdigit():peer=int("-100"+p[1]);s=p[2]
+    elif len(p) in (3,4) and p[0]=="c" and all(x.isdigit() for x in p[1:]):peer=int("-100"+p[1]);s=p[-1]
+    elif len(p)==3 and p[0]!="c" and p[1].isdigit():peer=peer_ref(p[0]);s=p[-1]
     else:raise UserError("不支持的消息链接格式")
     if not s.isdigit() or not 0<int(s)<=2147483647:raise UserError("消息编号无效")
     return peer,int(s)
@@ -64,6 +67,16 @@ def kinds(msg):
     elif getattr(msg,"audio",None) or getattr(msg,"voice",None):out.append("audios")
     elif getattr(msg,"document",None):out.append("files")
     return out
+
+def download_kinds(msg):
+    if isinstance(getattr(msg,"media",None),types.MessageMediaWebPage) or getattr(msg,"sticker",None):return []
+    return [k for k in kinds(msg) if k in KINDS]
+
+def size_label(n):
+    if not n:return "大小未知"
+    for unit in ("B","KB","MB","GB","TB"):
+        if n<1024 or unit=="TB":return f"{n:.1f} {unit}" if unit!="B" else f"{int(n)} B"
+        n/=1024
 
 def meta(msg,kind):
     f=getattr(msg,"file",None)
@@ -307,7 +320,18 @@ class Engine:
         msg=await cli.get_messages(ent,ids=mid)
         if not msg or restricted(msg,ent):raise UserError("消息不可访问或限制保存")
         # Exact message only, not adjacent unrelated messages.
-        return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in kinds(msg)]}
+        return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in download_kinds(msg)]}
+    async def inspect_download(self,url):
+        url=url.strip()
+        if url.startswith("https://t.me/"):return await self.inspect(url)
+        try:return await link_tasks.preview(url)
+        except (link_download.LinkDownloadError,link_tasks.LinkTaskError) as e:raise UserError(str(e))
+    async def queue_preview(self,v,chosen,owner=0):
+        if not chosen or not chosen<=KINDS:raise UserError("请选择下载类别")
+        items=[x for x in v["items"] if x["kind"] in chosen]
+        if not items:raise UserError("没有可下载的附件")
+        if v.get("external"):return [db.enqueue_link(v["external"],owner)]
+        return [db.enqueue("user",v["peer"],v["mid"],x["kind"],x["name"],x["size"]) for x in items]
     async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method="",entity=None,started_at=None):
         if started_at is None:started_at=time.monotonic()
         if restricted(msg,entity):return None
@@ -518,13 +542,19 @@ class Engine:
     async def on_bot(self,event):
         if not self.allowed(event) or event.grouped_id:return
         if event.raw_text=="/start":
-            await event.reply("TG Hub 已连接。转发消息、发送文件或发送消息链接后，选择需要保存的类型。");return
-        if event.raw_text.startswith("https://t.me/") and not event.media:
+            await event.reply("TG Hub 已连接。发送文件、图片、视频、音频，或粘贴下载链接。确认后保存到 NAS。");return
+        if restricted(event.message):return
+        if not download_kinds(event.message):
+            links=link_tasks.extract_links(event.raw_text or "")
+            links=list(dict.fromkeys(links+[x.url for x in (getattr(event.message,"entities",None) or []) if isinstance(x,types.MessageEntityTextUrl) and isinstance(x.url,str)]))
+            if not links:return
+            if len(links)>1:
+                await event.reply("请一次发送一个下载链接。",parse_mode=None);return
             try:
-                v=await self.inspect(event.raw_text.strip())
-                items=[(v["peer"],v["mid"],x["kind"],x["name"],x["size"]) for x in v["items"]]
-                await self.make_batch(event.sender_id,items,"user")
-            except Exception as e:await event.reply("无法读取链接："+(str(e) if isinstance(e,UserError) else type(e).__name__))
+                v=await self.inspect_download(links[0])
+                items=[(v.get("peer",""),v.get("mid",0),x["kind"],x["name"],x["size"]) for x in v["items"]]
+                await self.make_batch(event.sender_id,items,"user",external=v if v.get("external") else None)
+            except Exception as e:await event.reply("无法读取链接："+(str(e) if isinstance(e,UserError) else type(e).__name__),parse_mode=None,link_preview=False)
             return
         await self.bot_batch(event.sender_id,[event.message])
     async def on_album(self,event):
@@ -533,27 +563,33 @@ class Engine:
         items=[]
         for m in msgs:
             if restricted(m):continue
-            self.cache[(str(owner),m.id)]=m
-            for k in kinds(m):
+            categories=download_kinds(m)
+            if categories:self.cache[(str(owner),m.id)]=m
+            for k in categories:
                 name,size=meta(m,k);items.append((str(owner),m.id,k,name,size))
         await self.make_batch(owner,items,"bot")
-    async def make_batch(self,owner,items,account):
-        if not items:
-            await self.bot.send_message(owner,"未检测到可保存的内容。");return
+    async def make_batch(self,owner,items,account,external=None):
+        items=[i for i in items if i[2] in KINDS]
+        if not items:return
         now=time.time()
         for key,b in list(self.batches.items()):
             if now-b["time"]>3600:self.batches.pop(key,None)
         if len(self.cache)>1000:self.cache.clear()
-        bid=secrets.token_hex(8);self.batches[bid]={"owner":owner,"items":items,"account":account,"mask":0,"time":now}
+        bid=secrets.token_hex(8);self.batches[bid]={"owner":owner,"items":items,"account":account,"mask":MASK[items[0][2]] if len(items)==1 else 0,"time":now,"external":external}
         text,buttons=self.batch_ui(bid)
-        await self.bot.send_message(owner,text,buttons=buttons)
+        await self.bot.send_message(owner,text,buttons=buttons,parse_mode=None,link_preview=False)
     def batch_ui(self,bid):
-        b=self.batches[bid];counts={k:sum(x[2]==k for x in b["items"]) for k in KINDS}
-        text="检测到以下内容，请选择保存类型：\n"+"\n".join(f"{LABELS[k]}：{counts[k]}" for k in MASK if counts[k])
-        buttons=[]
-        for k,v in MASK.items():
-            if counts[k]:buttons.append([Button.inline(("✅ " if b["mask"]&v else "⬜ ")+f"{LABELS[k]} ({counts[k]})",f"{bid}:{k}")])
-        buttons += [[Button.inline("全选",f"{bid}:all"),Button.inline("开始下载",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
+        b=self.batches[bid];items=[x for x in b["items"] if x[2] in KINDS]
+        if len(items)==1:
+            _,_,k,name,size=items[0]
+            text=f"{ICONS[k]} {LABELS[k]}下载\n{name}\n{size_label(size)}"
+            return text,[[Button.inline("下载到 NAS",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
+        counts={k:sum(x[2]==k for x in items) for k in KINDS}
+        selected=sum(counts[k] for k in MASK if b["mask"]&MASK[k])
+        text=f"📥 选择下载内容\n共 {len(items)} 项 · 已选 {selected} 项"
+        choices=[Button.inline(("✅ " if b["mask"]&v else "○ ")+f"{ICONS[k]} {LABELS[k]} ({counts[k]})",f"{bid}:{k}") for k,v in MASK.items() if counts[k]]
+        buttons=[choices[i:i+2] for i in range(0,len(choices),2)]
+        buttons += [[Button.inline("全选",f"{bid}:all"),Button.inline("下载到 NAS",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
         return text,buttons
     async def on_callback(self,event):
         if not self.allowed(event):return
@@ -563,14 +599,17 @@ class Engine:
         if not b or b["owner"]!=event.sender_id or time.time()-b["time"]>3600:await event.answer("选择已过期，请重新发送",alert=True);return
         if action=="cancel":self.batches.pop(bid);await event.edit("已取消。");return
         if action=="go":
-            selected=[i for i in b["items"] if b["mask"]&MASK[i[2]]]
+            selected=[i for i in b["items"] if i[2] in MASK and b["mask"]&MASK[i[2]]]
             if not selected:await event.answer("请先选择类型",alert=True);return
-            for p,mid,k,name,size in selected:db.enqueue(b["account"],p,mid,k,name,size)
-            self.batches.pop(bid);await event.edit(f"已加入下载队列：{len(selected)} 项。");return
-        if action=="all":b["mask"]=sum(MASK.values())
+            if b.get("external"):await self.queue_preview(b["external"],{i[2] for i in selected},owner=event.sender_id)
+            else:
+                for p,mid,k,name,size in selected:db.enqueue(b["account"],p,mid,k,name,size)
+            self.batches.pop(bid);await event.edit(f"✅ 已加入下载队列（{len(selected)} 项）",parse_mode=None);return
+        if len(b["items"])==1:return
+        if action=="all":b["mask"]=sum(MASK[k] for k in {i[2] for i in b["items"]})
         elif action in MASK:b["mask"]^=MASK[action]
         else:return
-        text,buttons=self.batch_ui(bid);await event.edit(text,buttons=buttons);await event.answer()
+        text,buttons=self.batch_ui(bid);await event.edit(text,buttons=buttons,parse_mode=None);await event.answer()
     async def download_loop(self):
         while True:
             try:
@@ -579,11 +618,13 @@ class Engine:
                 jobs=db.rows("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 20")
                 for j in jobs:
                     cli=self.user if j["account"]=="user" and self.user_status=="已连接" else self.bot if j["account"]=="bot" and self.bot_status=="已连接" else None
-                    if cli is None:continue
+                    if cli is None and j["account"]!="link":continue
                     if db.write("UPDATE jobs SET status='running',attempts=attempts+1,updated=? WHERE id=? AND status='queued'",(db.utcnow(),j["id"]))!=1:continue
                     self.busy=j["id"]
-                    await self.run_job(j,cli)
-                    self.busy=None
+                    try:
+                        if j["account"]=="link":await link_tasks.run_http(self,j)
+                        else:await self.run_job(j,cli)
+                    finally:self.busy=None
                     break
             except asyncio.CancelledError:raise
             except Exception as e:db.log("download","队列异常："+type(e).__name__,"warning")
@@ -591,11 +632,11 @@ class Engine:
     async def run_job(self,j,cli):
         jid=j["id"];kind=j["kind"];part=None
         try:
-            if kind not in KINDS:raise UserError("未知下载类型")
+            if kind not in LEGACY_KINDS:raise UserError("未知下载类型")
             ent=await cli.get_entity(peer_ref(j["peer"]))
             msg=self.cache.get((j["peer"],j["mid"])) if j["account"]=="bot" else None
             if not msg:msg=await cli.get_messages(ent,ids=j["mid"])
-            if not msg or msg.id!=j["mid"] or restricted(msg,ent) or kind not in kinds(msg):raise UserError("消息或附件不可保存，请重新提交")
+            if not msg or msg.id!=j["mid"] or restricted(msg,ent) or kind not in (kinds(msg) if kind=="texts" else download_kinds(msg)):raise UserError("消息或附件不可保存，请重新提交")
             name,total=meta(msg,kind);folder=db.DOWNLOADS/kind
             if folder.resolve()!=folder or not folder.is_dir():raise UserError("目标目录无效")
             part=folder/(".tg-"+jid+".part")

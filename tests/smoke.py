@@ -7,7 +7,9 @@ from datetime import datetime
 from app.engine import parse_link,safe_name,regex_match,UserError,publish,digest,Engine
 assert parse_link("https://t.me/SenPlayerApp/677960")==("SenPlayerApp",677960)
 assert parse_link("https://t.me/c/12345/67")==(-10012345,67)
-for url in ("https://evil.example/foo/1","https://t.me/foo/1/2","https://t.me/foo/0"):
+assert parse_link("https://t.me/c/12345/99/67")==(-10012345,67)
+assert parse_link("https://t.me/SenPlayerApp/99/67")==("SenPlayerApp",67)
+for url in ("https://evil.example/foo/1","https://t.me/foo/x/2","https://t.me/foo/0"):
     try:parse_link(url)
     except UserError:pass
     else:raise AssertionError(url)
@@ -51,8 +53,10 @@ p=db.DOWNLOADS/"files"/".test.part";p.write_bytes(b"hello")
 dest=publish(p,p.parent,"test.apk",digest(p));assert dest.read_bytes()==b"hello"
 p.write_bytes(b"hello");assert publish(p,p.parent,"test.apk",digest(p))==dest
 a=db.enqueue("user","-100123",1,"files");b=db.enqueue("user","-100123",1,"files");assert a["id"]==b["id"]
-e=Engine();e.batches["test"]={"items":[("123",1,"files","a.apk",5),("123",2,"photos","a.jpg",6),("123",3,"texts","a.txt",1)],"mask":0}
-text,buttons=e.batch_ui("test");assert "文件：1" in text and "图片：1" in text and "文字：1" in text
+e=Engine();e.batches["test"]={"items":[("123",1,"files","a.apk",5),("123",2,"photos","a.jpg",6)],"mask":0}
+text,buttons=e.batch_ui("test");assert "共 2 项" in text and len(buttons)==2 and len(buttons[0])==2
+e.batches["one"]={"items":[("123",1,"files","a.apk",5)],"mask":1}
+text,buttons=e.batch_ui("one");assert "a.apk" in text and len(buttons)==1 and len(buttons[0])==2
 archive_store.put("live","","-100123","测试频道",1,datetime.fromisoformat("2026-12-30T04:00:00+00:00"),"测试","<script>safe</script>","texts")
 p=subprocess.Popen([sys.executable,"-m","uvicorn","app.web:app","--host","127.0.0.1","--port","8786","--no-access-log"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 base="http://127.0.0.1:8786"

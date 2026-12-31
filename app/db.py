@@ -40,6 +40,7 @@ def init(storage=True):
         CREATE TABLE IF NOT EXISTS messages(chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(chat,mid));
         CREATE INDEX IF NOT EXISTS message_date ON messages(date);
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,account TEXT NOT NULL,peer TEXT NOT NULL,mid INTEGER NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0,total INTEGER NOT NULL DEFAULT 0,path TEXT NOT NULL DEFAULT '',sha256 TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,UNIQUE(account,peer,mid,kind));
+        CREATE TABLE IF NOT EXISTS link_jobs(job_id TEXT PRIMARY KEY REFERENCES jobs(id), info TEXT NOT NULL, owner INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,name TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,include TEXT NOT NULL,exclude TEXT NOT NULL,prefix TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY,name TEXT NOT NULL,target TEXT NOT NULL,message TEXT NOT NULL,cron TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY,kind TEXT NOT NULL,created TEXT NOT NULL,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '');
@@ -48,7 +49,7 @@ def init(storage=True):
         if WORKSPACE_ID=="main":
             from app.workspaces import init_registry
             init_registry(c)
-        c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status='running'")
+        c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status IN ('running','finalizing')")
         c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
         c.execute("INSERT OR IGNORE INTO settings VALUES('admin_avatar',?)",(json.dumps(""),))
@@ -149,9 +150,30 @@ def enqueue(account,peer,mid,kind,name="",total=0):
     jid=secrets.token_hex(12); now=utcnow()
     with conn() as c:
         c.execute("INSERT OR IGNORE INTO jobs(id,account,peer,mid,kind,name,status,total,created,updated) VALUES(?,?,?,?,?,?,'queued',?,?,?)",(jid,account,str(peer),mid,kind,name,total,now,now))
+        c.execute("UPDATE jobs SET status='queued',error='',updated=? WHERE account=? AND peer=? AND mid=? AND kind=? AND status='cancelled'",(now,account,str(peer),mid,kind))
         return dict(c.execute("SELECT * FROM jobs WHERE account=? AND peer=? AND mid=? AND kind=?",(account,str(peer),mid,kind)).fetchone())
 def set_job(jid,**values):
     allowed={"status","bytes","total","name","path","sha256","error","attempts"}
     assert set(values)<=allowed
     values["updated"]=utcnow()
     write("UPDATE jobs SET "+",".join(k+"=?" for k in values)+" WHERE id=?",(*values.values(),jid))
+
+def enqueue_link(info,owner=0):
+    account="link"
+    peer=hashlib.sha256(info["url"].encode()).hexdigest()
+    jid=secrets.token_hex(12);now=utcnow()
+    with conn() as c:
+        c.execute("INSERT OR IGNORE INTO jobs(id,account,peer,mid,kind,name,status,total,created,updated) VALUES(?,?,?,0,?,?,'queued',?,?,?)",(jid,account,peer,info["kind"],info["name"],info["size"],now,now))
+        r=c.execute("SELECT * FROM jobs WHERE account=? AND peer=? AND mid=0 AND kind=?",(account,peer,info["kind"])).fetchone()
+        c.execute("INSERT OR IGNORE INTO link_jobs VALUES(?,?,?)",(r["id"],json.dumps(info,ensure_ascii=False),int(owner or 0)))
+        # Cancelled ordinary file downloads can be submitted again.
+        if r["status"]=="cancelled":
+            c.execute("UPDATE jobs SET status='queued',error='',updated=? WHERE id=?",(now,r["id"]))
+            c.execute("UPDATE link_jobs SET info=?,owner=? WHERE job_id=?",(json.dumps(info,ensure_ascii=False),int(owner or 0),r["id"]))
+        return dict(c.execute("SELECT * FROM jobs WHERE id=?",(r["id"],)).fetchone())
+def link_job(jid):
+    r=rows("SELECT * FROM link_jobs WHERE job_id=?",(jid,))
+    if not r:return None
+    return {"info":json.loads(r[0]["info"]),"owner":r[0]["owner"]}
+def link_metadata(jid,info):
+    write("UPDATE link_jobs SET info=? WHERE job_id=?",(json.dumps(info,ensure_ascii=False),jid))

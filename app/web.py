@@ -162,7 +162,7 @@ def public_config():
 async def dashboard(csrf=Depends(auth)):
     stats={k:db.rows(q)[0]["n"] for k,q in {
         "messages":"SELECT count(*) n FROM (SELECT DISTINCT chat,mid FROM archive_records WHERE NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid))","sources":"SELECT count(*) n FROM sources",
-        "queued":"SELECT count(*) n FROM jobs WHERE status IN ('queued','running','paused')",
+        "queued":"SELECT count(*) n FROM jobs WHERE status IN ('queued','running','finalizing','paused')",
         "completed":"SELECT count(*) n FROM jobs WHERE status='complete'","failed":"SELECT count(*) n FROM jobs WHERE status='failed'",
         "rules":"SELECT count(*) n FROM rules WHERE enabled=1","schedules":"SELECT count(*) n FROM schedules WHERE enabled=1",
         "bytes":"SELECT COALESCE(sum(bytes),0) n FROM jobs WHERE status='complete'"}.items()}
@@ -497,27 +497,28 @@ async def history_delete(jid:str,csrf=Depends(auth)):
     if n=="busy":raise UserError("正在同步的任务不能删除")
     await asyncio.to_thread(archive_store.flush,500,jid)
     return {"ok":True,"deleted_records":n,"files_pending":archive_store.pending(jid)}
-class Link(BaseModel):url:str=Field(max_length=512)
+class Link(BaseModel):url:str=Field(min_length=1,max_length=4096)
+@app.get("/api/download/engines")
+async def download_engines(csrf=Depends(auth)):
+    from . import link_tasks
+    return link_tasks.engine_state()
 @app.post("/api/download/inspect")
 async def inspect_link(body:Link,csrf=Depends(auth)):
-    v=await engine.inspect(body.url);key=secrets.token_hex(16)
+    v=await engine.inspect_download(body.url);key=secrets.token_hex(16)
     for k,x in list(inspect_cache.items()):
         if time.monotonic()-x["time"]>600:inspect_cache.pop(k,None)
     inspect_cache[key]={"time":time.monotonic(),"value":v}
-    return {"id":key,**v}
+    return {"id":key,**{k:x for k,x in v.items() if k!="external"}}
 class DownloadRequest(BaseModel):id:str; kinds:list[str]
 @app.post("/api/download/queue")
 async def queue(body:DownloadRequest,csrf=Depends(auth)):
     p=inspect_cache.get(body.id)
     if not p or time.monotonic()-p["time"]>600:raise UserError("预览已过期，请重新解析")
     v=p["value"];chosen=set(body.kinds)
-    if not chosen or not chosen<=KINDS:raise UserError("请选择下载类别")
-    jobs=[db.enqueue("user",v["peer"],v["mid"],x["kind"],x["name"],x["size"]) for x in v["items"] if x["kind"] in chosen]
-    if not jobs:raise UserError("不存在所选类别")
-    return {"jobs":jobs}
+    return {"jobs":await engine.queue_preview(v,chosen)}
 @app.get("/api/jobs")
 async def jobs(status:str="",csrf=Depends(auth)):
-    if status=="pending":return db.rows("SELECT * FROM jobs WHERE status IN ('queued','running','paused') ORDER BY created DESC LIMIT 500")
+    if status=="pending":return db.rows("SELECT * FROM jobs WHERE status IN ('queued','running','finalizing','paused') ORDER BY created DESC LIMIT 500")
     return db.rows("SELECT * FROM jobs"+(" WHERE status=?" if status else "")+" ORDER BY created DESC LIMIT 500",(status,) if status else ())
 class JobAction(BaseModel):action:str
 @app.post("/api/jobs/{jid}")
