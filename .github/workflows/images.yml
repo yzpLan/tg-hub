@@ -62,10 +62,18 @@ jobs:
           fi
           repo="ghcr.io/${{ github.repository }}"
           repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
-          tag="$repo:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          tag="$repo:stage-$GITHUB_RUN_ID-$ARCH"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag "tg-hub-ci:$version" "$tag"
-          docker push "$tag"
+          # GHCR may transiently reject a blob after uploading layers.
+          # Retry the same immutable run/architecture staging tag; staging
+          # tags stay usable when only a failed job is rerun.
+          for attempt in 1 2 3; do
+            if docker push "$tag"; then exit 0; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "Registry push failed; retrying ($attempt/3)"
+            sleep $((attempt*10))
+          done
   publish:
     needs: test
     if: github.ref_type == 'tag' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
@@ -93,7 +101,7 @@ jobs:
           fi
           repo="ghcr.io/${{ github.repository }}"
           repo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
-          base="$repo:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          base="$repo:stage-$GITHUB_RUN_ID"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           if [[ "$GITHUB_REF_TYPE" == tag || "$GITHUB_REF" == refs/heads/stable ]]; then
             # Never overwrite the version-specific release tag.
