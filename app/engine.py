@@ -990,7 +990,7 @@ class Engine:
             msg=self.cache.get((j["peer"],j["mid"])) if j["account"]=="bot" else None
             if not msg:msg=await cli.get_messages(ent,ids=j["mid"])
             if not msg or msg.id!=j["mid"] or restricted(msg,ent) or kind not in (kinds(msg) if kind=="texts" else download_kinds(msg)):raise UserError("消息或附件不可保存，请重新提交")
-            name,total=meta(msg,kind);folder=db.DOWNLOADS/kind
+            name,total=meta(msg,kind);folder=db.ensure_download_kind(kind)
             if folder.resolve()!=folder or not folder.is_dir():raise UserError("目标目录无效")
             part=folder/(".tg-"+jid+".part")
             if part.is_symlink():raise UserError("临时文件异常")

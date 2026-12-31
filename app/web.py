@@ -57,7 +57,7 @@ async def life(app):
     registry.recover_pending(db.WORKSPACE_ID)
     registry.upgrade_legacy_folder(db.WORKSPACE_ID)
     registry.move_storage(db.WORKSPACE_ID,db,archive_store)
-    db.init()
+    db.init(lazy_unbound=True)
     db.log("system",f"TG Hub {VERSION} 工作空间服务已启动")
     if os.getenv("TZ") and os.getenv("TZ").strip()!=db.settings()["timezone"]:
         db.log("system","Compose TZ 配置无效，已使用默认配置","warning")

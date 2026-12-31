@@ -38,9 +38,10 @@ def folder(c,chat,title):
 def dirty(c,scope,batch,chat,day):
     c.execute("INSERT INTO archive_dirty(scope,batch,chat,day,revision) VALUES(?,?,?,?,1) ON CONFLICT(scope,batch,chat,day) DO UPDATE SET revision=revision+1",(scope,batch,str(chat),day))
 
-def initialize():
-    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
-    for item in ("live","history"):(ROOT/item).mkdir(mode=0o700,exist_ok=True)
+def initialize(create_dirs=True):
+    if create_dirs:
+        ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+        for item in ("live","history"):(ROOT/item).mkdir(mode=0o700,exist_ok=True)
     cfg=db.settings()
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE")

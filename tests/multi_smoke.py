@@ -39,12 +39,23 @@ def modules(wid):
 p=start()
 try:
     request("/api/workspaces",status=401)
+    assert not any((reg.base_paths()[1]/kind).exists() for kind in reg.DOWNLOAD_KINDS)
+    assert not (reg.base_paths()[1]/".pending").exists()
+    from PIL import Image
+    import io
+    for name,size in (("favicon-192.png",192),("apple-touch-icon.png",180)):
+        data=request("/static/"+name,raw=True)
+        image=Image.open(io.BytesIO(data))
+        assert image.size==(size,size) and image.mode=="RGB"
+    assert b'apple-touch-icon' in request("/",raw=True)
     csrf=request("/api/login",{"username":"root","password":"admin"})["csrf"]
     assert len(request("/api/workspaces"))==1
     request("/api/workspaces",{"label":"QA二"},status=403)
     wid=request("/api/workspaces",{"label":"QA二"},csrf)["id"]
     path="/w/"+wid+"/api"
     assert len(request("/api/workspaces"))==2
+    assert not (reg.base_paths()[1]/".pending").exists()
+    assert not (reg.base_paths()[0]/".pending").exists()
     request(path+"/dashboard",status=401,client=urllib.request.build_opener())
     request("/w/invalid/api/dashboard",status=404)
     request(path+"/settings",{"archive_default_retention":19},csrf)
@@ -67,7 +78,7 @@ try:
         a.flush(100)
         d.enqueue("user","-100123",1,"files",msg)
         d.log("qa",msg)
-        (d.DOWNLOADS/"files"/"existing.txt").write_text(msg)
+        (d.ensure_download_kind("files")/"existing.txt").write_text(msg)
     for prefix,msg,other in (("/api","PRIMARY_ONLY","SECONDARY_ONLY"),(path,"SECONDARY_ONLY","PRIMARY_ONLY")):
         r=request(prefix+"/messages/search")
         assert r["total"]==1 and r["items"][0]["body"]==msg,r
@@ -100,6 +111,8 @@ for d,a in ((db,archive_store),(dm,am)):
     assert len(list((a.ROOT/"live").rglob("*.txt")))==1
     assert a.refresh_file_presence()==0
 assert "firstuser [1001]" in str(archive_store.ROOT) and "user [1002]" in str(am.ROOT)
+assert not (reg.base_paths()[1]/".pending").exists()
+assert not (reg.base_paths()[0]/".pending").exists()
 # A collision must never merge or overwrite files on either mount.
 ar,dr=reg.base_paths()
 conflict=dr/"兰 [1002]";conflict.mkdir()
@@ -138,7 +151,8 @@ try:
     # Delete a third workspace completely, verify wrong password and CSRF.
     third=request("/api/workspaces",{"label":"delete QA"},csrf)["id"]
     td,ta=modules(third)
-    (td.DOWNLOADS/"files"/"remove.txt").write_text("temporary QA")
+    assert not (dr/".pending").exists()
+    (td.ensure_download_kind("files")/"remove.txt").write_text("temporary QA")
     ta.put("live","","-100123","QA",1,datetime.now(timezone.utc),"QA","temporary QA","texts")
     ta.flush(100)
     delete="/api/workspaces/"+third+"/delete"
@@ -147,6 +161,7 @@ try:
     assert td.DB.exists()
     assert request(delete,{"password":"admin","delete_downloads":True},csrf)["ok"]
     assert not td.DATA.exists() and not ta.ROOT.exists() and not td.DOWNLOADS.exists()
+    assert not (dr/".pending").exists() and not (ar/".pending").exists()
     request("/w/"+third+"/api/dashboard",status=404)
     # Primary account is deletable while another remains; global auth survives.
     assert request("/api/workspaces/main/delete",{"password":"admin"},csrf)["ok"]

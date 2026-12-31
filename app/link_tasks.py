@@ -49,7 +49,7 @@ async def run_http(engine,j):
         if not entry:raise LinkTaskError("链接任务信息缺失，请重新提交")
         info=entry["info"];kind=info["kind"]
         if kind not in FILE_KINDS:raise LinkTaskError("不支持此文件类型")
-        folder=db.DOWNLOADS/kind
+        folder=db.ensure_download_kind(kind)
         if folder.resolve()!=folder or not folder.is_dir():raise LinkTaskError("目标目录异常")
         part=folder/(".tg-"+jid+".part")
         size=int(info["size"] or 0);limit=max_bytes()

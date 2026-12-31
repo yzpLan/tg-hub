@@ -26,12 +26,16 @@ def conn():
         c.rollback();raise
     finally:c.close()
 
-def init(storage=True):
+def init(storage=True, lazy_unbound=False):
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
-    if storage:
-        DOWNLOADS.mkdir(mode=0o700,parents=True,exist_ok=True)
-        for name in ["files","photos","videos","audios","texts"]:
-            (DOWNLOADS/name).mkdir(mode=0o700,exist_ok=True)
+    create_dirs=storage
+    if storage and lazy_unbound:
+        from app.workspaces import get,base_paths
+        for base in base_paths():base.mkdir(mode=0o700,parents=True,exist_ok=True)
+        row=get(WORKSPACE_ID)
+        create_dirs=bool(row and row["folder"])
+    if create_dirs:
+        for name in ["files","photos","videos","audios","texts"]:ensure_download_kind(name)
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript("""
@@ -83,7 +87,16 @@ def init(storage=True):
     os.chmod(DB,0o600)
     if storage:
         from . import archive_store
-        archive_store.initialize()
+        archive_store.initialize(create_dirs=create_dirs)
+
+def ensure_download_kind(kind):
+    """Create storage only when an actual download needs it before login."""
+    if kind not in ("files","photos","videos","audios","texts"):raise ValueError("Invalid download kind")
+    folder=DOWNLOADS/kind
+    if folder.resolve()!=folder:raise ValueError("Invalid download directory")
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if folder.resolve()!=folder or not folder.is_dir():raise ValueError("Invalid download directory")
+    return folder
 
 def valid_username(value):
     return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}",value) is not None

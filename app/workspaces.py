@@ -216,6 +216,17 @@ def locations(wid):
     if wid==PRIMARY:return a,d
     return a/".pending"/wid,d/".pending"/wid
 
+def prune_empty_pending(wid):
+    """Only remove empty TG Hub staging directories, never files or unknown trees."""
+    if wid==PRIMARY or not re.fullmatch(r"[0-9a-f]{16}",wid):return
+    for base,kinds in zip(base_paths(),(ARCHIVE_KINDS,DOWNLOAD_KINDS)):
+        parent=base/".pending";slot=parent/wid
+        for p in (*(slot/k for k in kinds),slot,parent):
+            try:
+                if p.is_symlink() or p.resolve()!=p:continue
+                p.rmdir()
+            except OSError:pass
+
 def move_storage(wid,db_mod,archives_mod):
     """Complete an idempotent migration before the bound account may run.
     Move only known TG Hub directories; never overwrite another destination.
@@ -223,14 +234,18 @@ def move_storage(wid,db_mod,archives_mod):
     moves performed in this attempt; a crash resumes on next startup.
     """
     row=get(wid)
-    if not row or not row["folder"]:return
+    if not row or not row["folder"]:
+        prune_empty_pending(wid)
+        return
     expected=row["folder"]
     if not valid_folder(expected,row["user_id"]):raise WorkspaceError("工作空间目录异常")
     olda,oldd=locations(wid)
     ar,dr=base_paths()
     newa,newd=ar/expected,dr/expected
     with archives_mod.LOCK:
-        if archives_mod.ROOT==newa and db_mod.DOWNLOADS==newd:return
+        if archives_mod.ROOT==newa and db_mod.DOWNLOADS==newd:
+            prune_empty_pending(wid)
+            return
         moves=[]
         try:
             for srcbase,dstbase,kinds in ((olda,newa,ARCHIVE_KINDS),(oldd,newd,DOWNLOAD_KINDS)):
@@ -245,6 +260,7 @@ def move_storage(wid,db_mod,archives_mod):
                         src.rename(dst);moves.append((dst,src))
                     else:dst.mkdir(mode=0o700,exist_ok=True)
             archives_mod.ROOT=newa;db_mod.DOWNLOADS=newd
+            prune_empty_pending(wid)
         except BaseException:
             for dst,src in reversed(moves):dst.rename(src)
             raise
@@ -330,4 +346,5 @@ def purge(row,delete_downloads):
         if delete_downloads:remove(dr,oldd)
         else:retain(dr,oldd,"未登录下载")
         remove(main_db.DATA,main_db.DATA/"accounts"/wid)
+    prune_empty_pending(wid)
     finish_delete(wid)
