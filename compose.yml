@@ -1,6 +1,6 @@
 services:
   tg-hub:
-    image: tg-hub:0.1.0-alpha.19
+    image: tg-hub:0.1.0-alpha.20
     build: .
     container_name: tg-hub
     user: "${PUID:-1000}:${PGID:-1001}"
@@ -10,6 +10,7 @@ services:
       TG_HUB_ADMIN_PASSWORD: "${TG_HUB_ADMIN_PASSWORD:-}"
       TG_HUB_DATA: /data
       TG_HUB_DOWNLOADS: /downloads
+      TG_HUB_DOWNLOAD_DISPLAY_ROOT: "${TG_HUB_DOWNLOAD_DIR:-./downloads}"
       TG_HUB_ARCHIVES: /archives
       TG_HUB_SECURE_COOKIE: "${TG_HUB_SECURE_COOKIE:-0}"
       TG_HUB_PUBLIC_ORIGINS: "${TG_HUB_PUBLIC_ORIGINS:-}"

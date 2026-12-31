@@ -2,7 +2,7 @@
 import asyncio, re, shutil, threading, time
 from pathlib import Path
 from urllib.parse import urlsplit
-from . import db, link_download
+from . import db, link_download, download_queue
 
 class LinkTaskError(Exception):pass
 class Interrupted(Exception):pass
@@ -75,7 +75,7 @@ async def run_http(engine,j):
         dest=await asyncio.to_thread(publish,part,folder,safe_name(info["name"]),sha)
         db.set_job(jid,status="complete",bytes=actual,total=actual,path=str(dest.relative_to(db.DOWNLOADS)),sha256=sha,error="")
         db.log("download","网络文件已保存")
-        await notify(engine,entry["owner"],"✅ 已保存："+dest.name)
+        await notify(engine,entry["owner"],"✅ 下载完成\n"+dest.name+"\n位置："+download_queue.display_path(str(dest.relative_to(db.DOWNLOADS))))
     except Interrupted:pass
     except asyncio.CancelledError:raise
     except Exception as ex:

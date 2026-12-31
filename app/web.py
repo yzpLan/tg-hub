@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse, JSO
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
-from . import db, archive_store
+from . import db, archive_store, download_queue
 from app import db as shared_db
 from app import workspaces as registry
 from .version import VERSION
@@ -518,8 +518,17 @@ async def queue(body:DownloadRequest,csrf=Depends(auth)):
     return {"jobs":await engine.queue_preview(v,chosen)}
 @app.get("/api/jobs")
 async def jobs(status:str="",csrf=Depends(auth)):
-    if status=="pending":return db.rows("SELECT * FROM jobs WHERE status IN ('queued','running','finalizing','paused') ORDER BY created DESC LIMIT 500")
-    return db.rows("SELECT * FROM jobs"+(" WHERE status=?" if status else "")+" ORDER BY created DESC LIMIT 500",(status,) if status else ())
+    return download_queue.list_jobs(status,engine.busy)
+@app.get("/api/download/info")
+async def download_info(csrf=Depends(auth)):
+    return download_queue.info(engine.busy)
+class ClearJobs(BaseModel):
+    scope:str="selected"
+    ids:list[str]=Field(default_factory=list,max_length=500)
+@app.post("/api/jobs/clear")
+async def clear_download_jobs(body:ClearJobs,csrf=Depends(auth)):
+    try:return download_queue.clear_jobs(body.scope,body.ids,engine.busy)
+    except ValueError as e:raise UserError(str(e))
 class JobAction(BaseModel):action:str
 @app.post("/api/jobs/{jid}")
 async def job_action(jid:str,body:JobAction,csrf=Depends(auth)):

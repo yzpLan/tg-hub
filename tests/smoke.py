@@ -138,6 +138,10 @@ try:
     assert json.loads(request("/api/rules"))[0]["enabled"]==0
     request("/api/config/import/apply",{"content":legacy},csrf=c)
     assert len(json.loads(request("/api/schedules")))==1
+    request("/api/jobs/clear",{"scope":"completed"},code=403)
+    assert "directory" in json.loads(request("/api/download/info"))
+    request("/api/jobs/clear",{"scope":"selected","ids":["bad"]},csrf=c,code=400)
+    assert json.loads(request("/api/jobs/clear",{"scope":"completed"},csrf=c))["cleared"]==0
     request("/api/logout",{},csrf=c)
     request("/api/dashboard",code=401)
     print("PASS: parser, file dedup, durable jobs, bot selection, API authentication, CSRF, settings, archive search/export, rule preview, UI static assets, logout")

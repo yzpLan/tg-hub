@@ -7,7 +7,7 @@ import qrcode
 import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors
-from . import db, archive_store, link_download, link_tasks
+from . import db, archive_store, link_download, link_tasks, download_queue
 from .version import VERSION
 from app import workspaces as registry
 
@@ -583,13 +583,13 @@ class Engine:
         if len(items)==1:
             _,_,k,name,size=items[0]
             text=f"{ICONS[k]} {LABELS[k]}下载\n{name}\n{size_label(size)}"
-            return text,[[Button.inline("下载到 NAS",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
+            return text,[[Button.inline("下载",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
         counts={k:sum(x[2]==k for x in items) for k in KINDS}
         selected=sum(counts[k] for k in MASK if b["mask"]&MASK[k])
         text=f"📥 选择下载内容\n共 {len(items)} 项 · 已选 {selected} 项"
         choices=[Button.inline(("✅ " if b["mask"]&v else "○ ")+f"{ICONS[k]} {LABELS[k]} ({counts[k]})",f"{bid}:{k}") for k,v in MASK.items() if counts[k]]
         buttons=[choices[i:i+2] for i in range(0,len(choices),2)]
-        buttons += [[Button.inline("全选",f"{bid}:all"),Button.inline("下载到 NAS",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
+        buttons += [[Button.inline("全选",f"{bid}:all"),Button.inline("下载",f"{bid}:go"),Button.inline("取消",f"{bid}:cancel")]]
         return text,buttons
     async def on_callback(self,event):
         if not self.allowed(event):return
@@ -670,18 +670,19 @@ class Engine:
             active()
             if not part.is_file() or (kind!="texts" and total and part.stat().st_size!=total):raise UserError("下载不完整，可重试")
             size=part.stat().st_size;sha=await asyncio.to_thread(digest,part)
+            if db.write("UPDATE jobs SET status='finalizing',updated=? WHERE id=? AND status='running'",(db.utcnow(),jid))!=1:raise Paused()
             dest=await asyncio.to_thread(publish,part,folder,name,sha)
             db.set_job(jid,status="complete",bytes=size,total=size,path=str(dest.relative_to(db.DOWNLOADS)),sha256=sha)
             db.log("download","完成 1 个文件")
             if j["account"]=="bot" and self.bot_status=="已连接":
-                try:await self.bot.send_message(int(j["peer"]),f"已保存：{dest.relative_to(db.DOWNLOADS)}")
+                try:await self.bot.send_message(int(j["peer"]),f"✅ 下载完成\n{dest.name}\n大小：{size_label(size)}\n位置：{download_queue.display_path(str(dest.relative_to(db.DOWNLOADS)))}",parse_mode=None,link_preview=False)
                 except Exception:pass
         except Paused:pass
         except asyncio.CancelledError:raise
         except Exception as e:
             detail=str(e) if isinstance(e,UserError) else type(e).__name__
             if isinstance(e,errors.FloodWaitError):detail=f"Telegram 限流，至少等待 {e.seconds} 秒再重试"
-            if db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"]=="running":db.set_job(jid,status="failed",error=detail)
+            if db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"] in ("running","finalizing"):db.set_job(jid,status="failed",error=detail)
             db.log("download","有任务失败："+type(e).__name__,"warning")
     async def schedule_loop(self):
         while True:
