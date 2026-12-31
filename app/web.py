@@ -411,7 +411,6 @@ async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
     if not current:raise UserError("来源不存在")
     if body.enabled and not current[0]["enabled"]:
         resolved=await engine.resolve(chat)
-        checkpoint=await engine.latest_checkpoint(resolved["chat"])
         generation=db.utcnow()
         with db.conn() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -419,7 +418,7 @@ async def source_toggle(chat:str,body:Toggle,csrf=Depends(auth)):
                 if c.execute("SELECT 1 FROM sources WHERE chat=?",(resolved["chat"],)).fetchone():raise UserError("该会话已存在，请直接启用已有来源")
                 c.execute("UPDATE sources SET chat=? WHERE chat=? AND enabled=0",(resolved["chat"],chat))
                 chat=resolved["chat"]
-            c.execute("UPDATE sources SET enabled=1,last_id=?,archive_started_at=?,last_error='',last_checked_at='' WHERE chat=? AND enabled=0",(checkpoint,generation,chat))
+            c.execute("UPDATE sources SET enabled=1,archive_started_at=?,last_error='',last_checked_at='' WHERE chat=? AND enabled=0",(generation,chat))
     elif not body.enabled:
         db.write("UPDATE sources SET enabled=0,last_error='' WHERE chat=?",(chat,))
     if bool(current[0]["enabled"])!=body.enabled:db.log("archive",f"来源{'已启用' if body.enabled else '已暂停'}：{current[0]['title']} ({chat})")
@@ -883,7 +882,7 @@ async def clear_local_messages(body:LocalClear,request:Request,csrf=Depends(auth
     async with backup_lock:
         creds=await verify_backup_admin(body,request,maintenance=True)
         if not registry.writes_allowed(db.WORKSPACE_ID):raise UserError("工作空间目录正在同步，请稍后操作")
-        async with engine.archive_catchup_lock:
+        async with engine.archive_health_lock:
             recheck_backup_admin(creds,request)
             if history_active:raise UserError("历史同步正在运行，请等待完成后再清空")
             try:result=archive_store.clear_all_messages()

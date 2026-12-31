@@ -26,10 +26,13 @@ class Fake:
     def __init__(self):self.messages={}
     async def get_entity(self,ref):return NS(noforwards=False,left=False,kicked=False,username="qa",ref=str(ref))
     async def iter_messages(self,entity,**kw):
+        assert not hasattr(m.Engine,"_check_archive_source"),"live-only benchmark forbids history"
         for msg in self.messages.get(entity.ref,[]):
             if msg.id>kw.get("min_id",0):yield msg
 async def workload():
     e=m.Engine();e.user=Fake();e.user_status="已连接"
+    if hasattr(e,"_archive_ready"):
+        e._archive_ready(e.user,force=True);e.archive_live_since=base
     for turn in range(12):
         stamp=base+datetime.timedelta(minutes=turn)
         db.utcnow=lambda stamp=stamp:stamp.isoformat()
@@ -39,7 +42,7 @@ async def workload():
             await e.on_user(NS(message=msg,chat_id=int(ch),chat=NS(noforwards=False)))
             if i%2==1:archive_store.flush()
         for src in db.rows("SELECT * FROM sources ORDER BY chat"):
-            result=await e._catchup_source(src)
+            result=await e._check_archive_source(src) if hasattr(e,"_check_archive_source") else await e._catchup_source(src)
             assert result["ok"],result
         archive_store.flush()
         for _ in range(25):

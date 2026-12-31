@@ -100,64 +100,113 @@ subprocess.run([sys.executable,"-c",code],check=True)
 assert source()["live_count"]==3 and store.pending()==1
 assert store.flush()==1 and "crash pending" in path.read_text()
 
-# Healthy-source checkpoints may lag on disk, but all accepted messages have
-# committed and in-memory progress avoids fetching them again. Restart only
-# replays an already-stored message; stale generation cannot advance a reset.
+# Live-only intake: no history request on restart, reconnect, permission
+# health or manual repair. Exact UTC-second boundary; old connection events
+# are ignored only for archive intake. Deferred health metadata is guarded
+# by the source generation (never advances a history checkpoint).
 chat2="-100700001002"
-db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat2,"Synthetic QA checkpoint",gen))
+db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days,last_id) VALUES(?,?,1,?,0,42)",(chat2,"Synthetic QA live-only",gen))
 class Fake:
     def __init__(self):
         self.entity=NS(noforwards=False,left=False,kicked=False,username="qa")
-        self.messages=[];self.min_ids=[]
+        self.messages=[];self.history_reads=0;self.connected=True
+        self._sender=NS(_state=NS(id=1,time_offset=0),_transport_connected=lambda:self.connected)
     async def get_entity(self,ref):return self.entity
     async def iter_messages(self,entity,**kwargs):
-        self.min_ids.append(kwargs.get("min_id",0))
-        for msg in self.messages:
-            if msg.id>kwargs.get("min_id",0):yield msg
+        self.history_reads+=1
+        raise AssertionError("live-only health must not fetch history")
+        yield
 def checkpoint_row():
     return db.rows("SELECT * FROM sources WHERE chat=?",(chat2,))[0]
+def event(mid,stamp,*,client=None,text="live QA",protected=False):
+    return NS(message=NS(id=mid,date=stamp,raw_text=text,sender_id=100,noforwards=protected,out=False),chat_id=int(chat2),chat=NS(noforwards=False),client=client)
 async def checkpoint_qa():
     e=m.Engine();e.user=Fake();e.user_status="已连接"
-    msg=NS(id=1,date=datetime.now(timezone.utc),raw_text="checkpoint durable",sender_id=100,noforwards=False,out=False)
-    await e.on_user(NS(message=msg,chat_id=int(chat2),chat=NS(noforwards=False)))
-    e.user.messages=[msg];pending=[]
-    result=await e._catchup_source(checkpoint_row(),pending_checks=pending)
-    assert result["ok"] and result["scanned"]==1 and result["added"]==0
-    assert store.has_live(chat2,1) and checkpoint_row()["last_id"]==0
-    assert pending and pending[-1][0]==1
-    result=await e._catchup_source(checkpoint_row(),pending_checks=pending)
-    assert result["ok"] and result["scanned"]==0 and e.user.min_ids[-1]==1
-    # New Engine simulates loss of in-memory checkpoint before its batch.
-    restarted=m.Engine();restarted.user=Fake();restarted.user_status="已连接";restarted.user.messages=[msg]
-    result=await restarted._catchup_source(checkpoint_row())
-    assert result["ok"] and result["scanned"]==1 and result["added"]==0
-    assert checkpoint_row()["last_id"]==1
-    # Manual retry can finish after a deferred healthy scan; committing
-    # that older metadata must not regress the manual retry's time/progress.
+    # An identity that isn't ready cannot archive startup backlog.
+    await e.on_user(event(1,datetime.now(timezone.utc),client=e.user))
+    assert not store.has_live(chat2,1)
+    e._archive_ready(e.user,force=True)
+    cutoff=e.archive_live_since
+    assert cutoff.microsecond==0
+    await e.on_user(event(2,cutoff-timedelta(seconds=1),client=e.user))
+    assert not store.has_live(chat2,2)
+    await e.on_user(event(3,cutoff,client=e.user))
+    assert store.has_live(chat2,3)
+    # During a transport outage Telethon is_connected can remain true.
+    e.user.connected=False
+    await e.on_user(event(4,cutoff+timedelta(seconds=1),client=e.user))
+    assert not store.has_live(chat2,4)
+    e.user.connected=True;e.user._sender._state.id=2
+    e._archive_reconnected(e.user)
+    cutoff=e.archive_live_since
+    await e.on_user(event(5,cutoff-timedelta(seconds=1),client=e.user))
+    await e.on_user(event(6,cutoff,client=e.user))
+    assert not store.has_live(chat2,5) and store.has_live(chat2,6)
+    # If a queued event beats the successful reconnect callback, the changed
+    # MTProto state ID establishes the boundary independently.
+    e.user._sender._state.id=3
+    await e.on_user(event(7,datetime.now(timezone.utc)-timedelta(seconds=10),client=e.user))
+    assert not store.has_live(chat2,7)
+    cutoff=e.archive_live_since
+    e._archive_reconnected(e.user)
+    assert e.archive_live_since==cutoff
+    await e.on_user(event(8,cutoff,client=e.user))
+    assert store.has_live(chat2,8)
+    # Old client events and protected/keyword-excluded events stay excluded.
+    await e.on_user(event(9,cutoff,client=Fake()))
+    db.write("UPDATE sources SET keyword='live' WHERE chat=?",(chat2,))
+    await e.on_user(event(10,cutoff,text="excluded",client=e.user))
+    await e.on_user(event(11,cutoff,protected=True,client=e.user))
+    assert all(not store.has_live(chat2,x) for x in (9,10,11))
+    db.write("UPDATE sources SET keyword='' WHERE chat=?",(chat2,))
+    # Source activation generation retains exact identity while allowing
+    # a genuine same-second Telegram message.
+    same_second=(cutoff+timedelta(microseconds=500000)).isoformat()
+    db.write("UPDATE sources SET archive_started_at=? WHERE chat=?",(same_second,chat2))
+    await e.on_user(event(12,cutoff,client=e.user))
+    assert store.has_live(chat2,12)
+    assert store.put("live","",chat2,"QA",13,cutoff,"QA","wrong generation","texts",require_enabled=True,generation=gen,ingest_method="event") is None
+    # Restart does not read Telegram history, and a manual check only checks
+    # permission. A replay from before the new live fence is discarded.
+    restarted=m.Engine();restarted.user=Fake();restarted.user_status="已连接";restarted._archive_ready(restarted.user,force=True)
+    rc=restarted.archive_live_since
+    await restarted.on_user(event(14,rc-timedelta(seconds=1),client=restarted.user))
+    assert not store.has_live(chat2,14)
+    pending=[];result=await restarted._check_archive_source(checkpoint_row(),pending_checks=pending)
+    assert result["ok"] and result["scanned"]==result["added"]==0
+    assert pending and restarted.user.history_reads==0 and checkpoint_row()["last_id"]==42
+    # Manual check can finish after deferred health; timestamp never regresses.
     newer=(datetime.now(timezone.utc)+timedelta(minutes=1)).isoformat()
     with patch.object(db,"utcnow",lambda:newer):
-        assert (await e.retry_archive_source(chat2))["ok"]
-    e._commit_archive_checks(pending)
+        assert (await restarted.retry_archive_source(chat2))["ok"]
+    restarted._commit_archive_checks(pending)
     assert not pending and checkpoint_row()["last_checked_at"]==newer
-    assert checkpoint_row()["last_id"]==1
-
-    # Actual clear-all changes the source generation. A stale pending update
-    # cannot move the cleared source checkpoint or recreate old messages.
-    pending=[(10,newer,chat2,gen)]
-    cleared=store.clear_all_messages()
-    assert cleared["messages"]>=1 and checkpoint_row()["archive_started_at"]!=gen
-    e._commit_archive_checks(pending)
-    assert checkpoint_row()["last_id"]==1 and not store.has_live(chat2,1)
-    # Disable/re-enable then reset progress: the old generation is ignored.
+    assert checkpoint_row()["last_id"]==42 and restarted.user.history_reads==0
+    # Manual source enable resolves permission without reading the latest
+    # message or modifying the compatibility checkpoint.
+    from app import web
+    db.write("UPDATE sources SET enabled=0 WHERE chat=?",(chat2,))
+    async def resolve(ref):return {"chat":chat2,"title":"QA"}
+    restarted.resolve=resolve
+    with patch.object(web,"engine",restarted):
+        assert (await web.source_toggle(chat2,web.Toggle(enabled=True)))["ok"]
+    assert checkpoint_row()["enabled"] and checkpoint_row()["last_id"]==42 and restarted.user.history_reads==0
     old_gen=checkpoint_row()["archive_started_at"]
-    pending=[(10,newer,chat2,old_gen)]
+    pending=[(newer,chat2,old_gen)]
+    cleared=store.clear_all_messages()
+    assert cleared["messages"]>=1 and checkpoint_row()["archive_started_at"]!=old_gen
+    restarted._commit_archive_checks(pending)
+    assert checkpoint_row()["last_id"]==42 and not store.has_live(chat2,12)
+    # Stale health metadata for disabled/re-enabled generation is ignored.
+    old_gen=checkpoint_row()["archive_started_at"]
+    pending=[(newer,chat2,old_gen)]
     db.write("UPDATE sources SET enabled=0 WHERE chat=?",(chat2,))
     different=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
-    db.write("UPDATE sources SET enabled=1,archive_started_at=?,last_id=0,last_checked_at='' WHERE chat=?",(different,chat2))
-    e._commit_archive_checks(pending)
-    assert checkpoint_row()["last_id"]==0 and checkpoint_row()["last_checked_at"]==""
+    db.write("UPDATE sources SET enabled=1,archive_started_at=?,last_checked_at='' WHERE chat=?",(different,chat2))
+    restarted._commit_archive_checks(pending)
+    assert checkpoint_row()["last_id"]==42 and checkpoint_row()["last_checked_at"]==""
 asyncio.run(checkpoint_qa())
-print("PASS: realtime counts before TXT, concurrent dirty generation, crash pending replay and generation-scoped checkpoint batching")
+print("PASS: realtime counts, dirty replay, live-only startup/reconnect, source generations, and health-only checks")
 
 # The public default is selective WAL NORMAL only on explicitly replayable
 # transactions; there is no configuration mode or migration setting.
@@ -187,7 +236,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
         return store.put(scope,"qa-history" if scope=="history" else "",chat3,"QA low write",mid,datetime.now(timezone.utc),"QA",text,"texts",require_enabled=scope=="live",generation=generation,ingest_method=method,replayable=replayable)
     assert verify_modes(lambda:msg(1),normal=True)
     assert store.has_live(chat3,1)
-    assert verify_modes(lambda:msg(2,"catchup"),normal=True)
+    assert verify_modes(lambda:msg(2,"catchup"))
     # History and edit paths cannot set NORMAL even if passed an unsafe flag.
     assert verify_modes(lambda:msg(3,"catchup",scope="history"))
     verify_modes(lambda:msg(1,"edit",text="QA edited"))
@@ -224,12 +273,12 @@ assert store.has_live(chat3,99)
 assert any("消息 #99" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE kind='archive'"))
 assert store.pending()>0 and store.flush(100)>0
 
-# Exercise the actual manual and automatic catch-up entry points with their
+# Exercise the actual manual and automatic health-check entry points with their
 # real transaction choices. The fake Telegram client never touches network.
 async def mode_qa():
     chat4="-100700001004"
     db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat4,"QA mode entry",generation))
-    e=m.Engine();e.user=Fake();e.user_status="已连接"
+    e=m.Engine();e.user=Fake();e.user_status="已连接";e._archive_ready(e.user,force=True)
     def mk(mid):
         return NS(id=mid,date=datetime.now(timezone.utc),raw_text="QA real entry",sender_id=100,noforwards=False,out=False)
     def row():return db.rows("SELECT * FROM sources WHERE chat=?",(chat4,))[0]
@@ -237,23 +286,26 @@ async def mode_qa():
         modes.clear();await e.on_user(NS(message=mk(1),chat_id=int(chat4),chat=NS(noforwards=False)))
         assert 1 in modes and store.has_live(chat4,1)
         e.user.messages=[mk(1),mk(2)]
-        modes.clear();r=await e._catchup_source(row(),pending_checks=[])
-        assert r["ok"] and r["added"]==1 and 1 in modes
+        pending=[];modes.clear();r=await e._check_archive_source(row(),pending_checks=pending)
+        assert r["ok"] and r["added"]==0 and e.user.history_reads==0 and pending
+        assert not store.has_live(chat4,2)
+        verify_modes(lambda:e._commit_archive_checks(pending),normal=True)
         e.user.messages=[mk(3)]
         modes.clear();r=await e.retry_archive_source(chat4)
-        assert r["ok"] and r["added"]==1 and modes and set(modes)=={2},modes
+        assert r["ok"] and r["added"]==0 and modes and set(modes)=={2},modes
         # The recovery and warning paths are never NORMAL.
         e.user.entity.noforwards=True
-        modes.clear();r=await e._catchup_source(row(),pending_checks=[])
+        modes.clear();r=await e._check_archive_source(row(),pending_checks=[])
         assert not r["ok"] and modes and set(modes)=={2},modes
         e.user.entity.noforwards=False
         e.archive_retry.clear()
         e.user.messages=[mk(4)]
-        modes.clear();r=await e._catchup_source(row(),pending_checks=[])
-        assert r["ok"] and r["added"]==1 and modes and set(modes)=={2},modes
-        pending=[(4,db.utcnow(),chat4,generation)]
+        modes.clear();r=await e._check_archive_source(row(),pending_checks=[])
+        assert r["ok"] and r["added"]==0 and modes and set(modes)=={2},modes
+        assert e.user.history_reads==0 and not store.has_live(chat4,4)
+        pending=[(db.utcnow(),chat4,generation)]
         verify_modes(lambda:e._commit_archive_checks(pending),normal=True)
-        verify_modes(lambda:e._commit_archive_checks([(4,db.utcnow(),chat4,generation)],replayable=False))
+        verify_modes(lambda:e._commit_archive_checks([(db.utcnow(),chat4,generation)],replayable=False))
 asyncio.run(mode_qa())
 
 # Actual projection loop uses the fixed 5-minute interval, while a full

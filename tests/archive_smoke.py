@@ -33,7 +33,7 @@ class Fake:
         rows=[m for m in history if offset_date is None or m.date<offset_date]
         for m in rows[:limit]:yield m
 async def main():
-    e=Engine();e.user=Fake();e.user_status="已连接"
+    e=Engine();e.user=Fake();e.user_status="已连接";e._archive_ready(e.user,force=True)
     assert store.default_days()==7
     task=store.create_task(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
     progress=[];result=await e.backfill(task,progress.append)
@@ -99,8 +99,8 @@ async def main():
     await e.on_user(SimpleNamespace(message=incoming,chat_id=int(event_chat),chat=SimpleNamespace(noforwards=False)))
     assert store.has_live(event_chat,11)
     assert db.rows("SELECT last_ingest_method,last_ingest_lag_ms FROM sources WHERE chat=?",(event_chat,))[0]["last_ingest_method"]=="event"
-    # Duplicates found by fallback do not overwrite original event provenance.
-    await e.record(incoming,event_chat,"事件测试",require_enabled=True,generation=gen,ingest_method="catchup")
+    # Repeated live push does not overwrite original event provenance.
+    await e.on_user(SimpleNamespace(message=incoming,chat_id=int(event_chat),chat=SimpleNamespace(noforwards=False)))
     assert db.rows("SELECT last_ingest_method FROM sources WHERE chat=?",(event_chat,))[0]["last_ingest_method"]=="event"
     # Preserve text and media captions, original message link, and reply context.
     media=msg(12,stamp.isoformat(),"caption");media.photo=True;media.file=SimpleNamespace(name=None,ext=".jpg",size=100)

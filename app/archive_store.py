@@ -156,14 +156,17 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
     day=day_for(stamp)
     if reply_sender or reply_text:reply_state="resolved"
     values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state)
-    # New live intake and routine automatic catch-up only. Edits, history,
-    # manual maintenance, deletion and other paths remain FULL.
-    with db.conn(replayable=replayable and scope=="live" and ingest_method in ("event","catchup")) as c:
+    # New live intake only. Edits, manual history, maintenance and deletion
+    # remain FULL and no missed-message backfill is performed automatically.
+    with db.conn(replayable=replayable and scope=="live" and ingest_method=="event") as c:
         c.execute("BEGIN IMMEDIATE")
         if require_enabled:
             row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
             if not row or not row["enabled"] or (generation is not None and row["archive_started_at"]!=generation):return None
-            if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]):return None
+            if row["archive_started_at"]:
+                activated=datetime.fromisoformat(row["archive_started_at"])
+                if ingest_method=="event":activated=activated.replace(microsecond=0)
+                if stamp<activated:return None
         if scope=="live" and c.execute("SELECT 1 FROM archive_suppressed WHERE chat=? AND mid=?",(chat,mid)).fetchone():return False
         folder(c,chat,title)
         existing=c.execute("SELECT day,title,date,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4]).fetchone()
@@ -191,7 +194,7 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
                 if scope=="live" and ingest_method=="edit":live_event_log(c,chat,title,mid,kind,"消息编辑已同步")
             return bool(hidden)
         c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
-        if scope=="live" and ingest_method in ("event","catchup"):
+        if scope=="live" and ingest_method=="event":
             received=datetime.now(timezone.utc)
             lag=max(0,int((received-stamp).total_seconds()*1000))
             processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None

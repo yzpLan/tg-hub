@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-image="${1:-tg-hub:1.0.4}"
+image="${1:-tg-hub:1.0.5}"
 for t in io_optimization_smoke auth_smoke multi_smoke archive_smoke name_sync_smoke dialog_cache_smoke local_cleanup_activity_smoke automation_actual_test_smoke credential_backup_smoke archive_diagnostics_smoke automation_batch_smoke ui_contract_smoke archive_lists_smoke log_maintenance_smoke log_live_smoke automation_smoke download_queue_smoke unified_download_smoke link_download_smoke download_logs_smoke smoke; do
   echo "=== $t"
   set --

@@ -2,7 +2,7 @@
 
 把 Telegram 聊天归档、附件下载、自动转发和定时任务集中到一个本地 Web 管理界面。支持多账号独立工作空间，不需要外部数据库、AI API 或共享 Telegram 会话。
 
-> **1.0.4 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
+> **1.0.5 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
 
 ## 主要功能
 
@@ -32,7 +32,7 @@ docker compose -f compose.release.yml pull
 docker compose -f compose.release.yml up -d
 ~~~
 
-预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.0.4`。`:beta` 为独立测试通道，不建议日常使用。
+预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.0.5`。`:beta` 为独立测试通道，不建议日常使用。
 
 **Portainer / NAS**：新建 Stack，将 release Compose 内容填入；根据本机路径设置环境变量。建议使用绝对宿主机目录路径，确保 PUID/PGID 有写入权限。默认只绑定 `127.0.0.1:8786`，要在可信局域网直接访问，可将 `TG_HUB_BIND` 设为 NAS 私有 IP；不建议直接对公网暴露端口。
 
@@ -50,7 +50,7 @@ docker compose -f compose.release.yml up -d
 
 以上三个目录应独立挂载。新安装默认使用 /archives，无需额外环境变量；旧版如已有 /data/archives 则保持兼容，可用 TG_HUB_ARCHIVES 明确指定。登录后以 Telegram 用户名或昵称和固定 ID 建立账号目录；未实际产生文件时不提前创建暂存目录。默认仅建立 files、photos、videos、audios 四类下载目录；旧文字下载记录和文件保留，空 texts 自动回收。SQLite 是归档索引，TXT 是本地文件副本。清理操作请优先通过 Web 管理界面进行。
 
-**归档写入策略**：普通实时归档和常规归档信息日志即时提交，网页记录即时可查；实时 TXT 约每 5 分钟合并同步，手动操作及历史同步不等待该周期。为了降低磁盘写入，可重放的普通归档事务使用 SQLite WAL NORMAL。**突然断电或操作系统崩溃可能丢失近期尚未同步的消息和信息日志**；仍可访问的 Telegram 消息会尝试补齐，已删除、受保护或无法访问的消息不保证恢复。账号配置、登录凭证、自动化执行、防重记录、下载状态、历史同步、手动删除清理、警告错误日志以及 TXT 原子写入和文件索引仍保留完整同步。无须额外设置。
+**归档写入策略**：普通实时归档和常规归档信息日志即时提交，网页记录即时可查；实时 TXT 约每 5 分钟合并同步，手动操作及历史同步不等待该周期。为了降低磁盘写入，可重放的普通归档事务使用 SQLite WAL NORMAL。**突然断电或操作系统崩溃可能丢失近期尚未同步的消息和信息日志**。实时归档仅采集连接就绪期间的新消息，停机、暂停或断线期间的消息不自动补采。若需要旧消息，请手动创建独立历史同步任务；仍遵守 Telegram 权限及内容保护。账号配置、登录凭证、自动化执行、防重记录、下载状态、历史同步、手动删除清理、警告错误日志以及 TXT 原子写入和文件索引仍保留完整同步。无须额外设置。
 
 TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置安全链接下载器可能通过加密公网 DNS 查询真实公网地址（仅域名，不发送 URL 路径、查询参数或凭据）；可通过 `TG_HUB_PUBLIC_DNS_FALLBACK=0` 关闭。下载器拒绝内网地址、嵌入凭证的 URL 和非标准端口。
 
@@ -78,8 +78,8 @@ TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置
 ~~~sh
 docker compose build
 docker compose up -d
-sh tools/run_smoke_tests.sh tg-hub:1.0.4
-sh tools/compose_smoke.sh tg-hub:1.0.4
+sh tools/run_smoke_tests.sh tg-hub:1.0.5
+sh tools/compose_smoke.sh tg-hub:1.0.5
 ~~~
 
 - [更新日志](CHANGELOG.md)

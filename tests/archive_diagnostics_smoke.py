@@ -30,17 +30,17 @@ with tempfile.TemporaryDirectory(prefix="tg-hub-archive-diag-") as tmp:
             return self.entity
         async def iter_messages(self,ent,**kwargs):
             self.iters+=1
-            for msg in self.messages:
-                if msg.id>kwargs.get("min_id",0):yield msg
+            raise AssertionError("health/repair must never read chat history")
+            yield  # Preserve async-generator signature for a forbidden call.
         async def send_message(self,*args,**kwargs):self.sent.append(args)
     async def qa():
-        e=m.Engine();fake=Fake();e.user=fake;e.user_status="已连接"
-        result=await e._catchup_source(row())
+        e=m.Engine();fake=Fake();e.user=fake;e.user_status="已连接";e._archive_ready(fake,force=True)
+        result=await e._check_archive_source(row())
         assert not result["ok"] and result["status"]=="error" and m.ARCHIVE_PROTECTED in result["detail"]
         assert m.ARCHIVE_PROTECTED in row()["last_error"] and fake.iters==0 and count()==0
-        assert "QA来源" in logtext() and chat in logtext() and "自动重试" in logtext()
+        assert "QA来源" in logtext() and chat in logtext() and "自动检查" in logtext()
         # Auto checks obey backoff, and stale event cache must not bypass it.
-        n=fake.calls;assert (await e._catchup_source(row()))["status"]=="waiting" and fake.calls==n
+        n=fake.calls;assert (await e._check_archive_source(row()))["status"]=="waiting" and fake.calls==n
         await e.on_user(NS(message=message(1),chat_id=int(chat),chat=NS(noforwards=False)))
         assert count()==0
         # Manual retry may recheck permission, but never archive protected data.
@@ -50,11 +50,11 @@ with tempfile.TemporaryDirectory(prefix="tg-hub-archive-diag-") as tmp:
         fake.entity.noforwards=False;fake.messages=[message(1),message(2,True)]
         e.archive_manual_at[chat]["at"]-=11
         result=await e.retry_archive_source(chat)
-        assert result["ok"] and result["scanned"]==2 and result["added"]==1
-        assert row()["last_error"]=="" and row()["last_checked_at"] and row()["last_id"]==2
+        assert result["ok"] and result["scanned"]==0 and result["added"]==0 and fake.iters==0 and count()==0
+        assert row()["last_error"]=="" and row()["last_checked_at"] and row()["last_id"]==0
         saved_checked=row()["last_checked_at"]
         fake.messages=[]
-        assert (await e._catchup_source(row()))["ok"]
+        assert (await e._check_archive_source(row()))["ok"]
         assert row()["last_checked_at"]==saved_checked
         from app import web
         prior_engine=web.engine;web.engine=e
@@ -65,18 +65,18 @@ with tempfile.TemporaryDirectory(prefix="tg-hub-archive-diag-") as tmp:
         old_utcnow=db.utcnow
         db.utcnow=lambda:(datetime.fromisoformat(saved_checked)+timedelta(minutes=6)).isoformat()
         try:
-            assert (await e._catchup_source(row()))["ok"]
+            assert (await e._check_archive_source(row()))["ok"]
             assert row()["last_checked_at"]!=saved_checked
         finally:db.utcnow=old_utcnow
-        assert count()==1
+        assert count()==0 and fake.iters==0
         await e.on_user(NS(message=message(3),chat_id=int(chat),chat=NS(noforwards=False)))
-        assert count()==2 and "来源已恢复" in logtext()
+        assert count()==1 and "来源已恢复" in logtext()
         # A protected event immediately marks source once. It cannot push the
         # retry deadline forward for every message, and never stores its body.
         await e.on_user(NS(message=message(4),chat_id=int(chat),chat=NS(noforwards=True)))
         due=e.archive_retry[chat];n=len(db.rows("SELECT id FROM events"));assert m.ARCHIVE_PROTECTED in row()["last_error"]
         await e.on_user(NS(message=message(5),chat_id=int(chat),chat=NS(noforwards=True)))
-        assert e.archive_retry[chat]==due and len(db.rows("SELECT id FROM events"))==n and count()==2
+        assert e.archive_retry[chat]==due and len(db.rows("SELECT id FROM events"))==n and count()==1
         # Genuine FloodWait is shared by archive sources; manual or automatic
         # checks cannot force another request before its deadline.
         e.archive_manual_at[chat]["at"]-=11;fake.fail=errors.FloodWaitError(request=None,capture=120)
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="tg-hub-archive-diag-") as tmp:
         assert not result["ok"] and result["retry_after"]>=119
         n=fake.calls
         assert (await e.retry_archive_source(other))["status"]=="waiting"
-        assert (await e._catchup_source(row(other)))["status"]=="waiting" and fake.calls==n
+        assert (await e._check_archive_source(row(other)))["status"]=="waiting" and fake.calls==n
         e.archive_flood_until=0;fake.fail=None
         # A stale-generation failure cannot overwrite a changed source.
         old=row(other)
@@ -92,11 +92,11 @@ with tempfile.TemporaryDirectory(prefix="tg-hub-archive-diag-") as tmp:
             db.write("UPDATE sources SET archive_started_at=?,last_error='new generation' WHERE chat=?",(datetime.now(timezone.utc).isoformat(),other))
             fake.entity.noforwards=True
         fake.change=change
-        result=await e._catchup_source(old,manual=True)
+        result=await e._check_archive_source(old,manual=True)
         assert result["status"]=="busy" and row(other)["last_error"]=="new generation"
         fake.change=None;fake.entity.noforwards=False
         fake.fail=m.UserError("https://secret.example/path?token=DO_NOT_LEAK")
-        result=await e._catchup_source(row(other),manual=True)
+        result=await e._check_archive_source(row(other),manual=True)
         assert result["status"]=="error" and "DO_NOT_LEAK" not in result["detail"] and "DO_NOT_LEAK" not in logtext()
         fake.fail=None
         # Forward lifecycle uses actual configured metadata and never logs

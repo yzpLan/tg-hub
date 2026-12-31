@@ -229,15 +229,31 @@ def download_link_label(url):
     return "无效或不支持的链接（内容已隐藏）"
 
 
+class ArchiveTelegramClient(TelegramClient):
+    async def _handle_auto_reconnect(self):
+        # Telethon invokes this on successful transport reconnection. Keep
+        # its original update/subscription behavior; only mark our archive
+        # live boundary before the high-level request.
+        hook=getattr(self,"archive_reconnect_hook",None)
+        try:
+            if hook:hook(self)
+        finally:
+            await super()._handle_auto_reconnect()
+
+
 class Engine:
     def __init__(self):
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0;self.dialog_cache_lock=asyncio.Lock()
-        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_checked={};self.archive_flood_until=0;self.archive_catchup_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.archive_summary_at=0;self.connection_log_states={}
+        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_checked={};self.archive_flood_until=0;self.archive_health_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.archive_summary_at=0;self.connection_log_states={}
+        # UTC-second fence for the currently ready Telegram transport. Until
+        # authorization/identity verification completes, nothing is archived.
+        self.archive_live_since=None;self.archive_transport=None
     async def start(self):
-        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
+        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
     async def stop(self):
+        self.archive_live_since=None;self.archive_transport=None
         for t in self.tasks:t.cancel()
         if self.qr_task:self.qr_task.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True)
@@ -252,7 +268,44 @@ class Engine:
             u=urlsplit(cfg["proxy"])
             if u.scheme not in ("socks5","socks4","http") or not u.hostname or not u.port:raise UserError("代理地址无效")
             proxy=(u.scheme,u.hostname,u.port,True,u.username,u.password)
-        return TelegramClient(str(db.DATA/name),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version=VERSION,sequential_updates=True)
+        cls=ArchiveTelegramClient if name=="user" else TelegramClient
+        client=cls(str(db.DATA/name),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version=VERSION,sequential_updates=True)
+        if name=="user":client.archive_reconnect_hook=self._archive_reconnected
+        return client
+    @staticmethod
+    def _archive_transport_token(cli):
+        # The supported Telethon sender resets its random MTProto session ID
+        # before automatic reconnect. This detects a new transport even if
+        # is_connected() remained true or an event beat the callback.
+        state=getattr(getattr(cli,"_sender",None),"_state",None)
+        return (id(cli),getattr(state,"id",None))
+    def _archive_ready(self,cli,*,force=False):
+        if cli is not self.user:return
+        token=self._archive_transport_token(cli)
+        if force or self.archive_live_since is None or token!=self.archive_transport:
+            state=getattr(getattr(cli,"_sender",None),"_state",None)
+            offset=getattr(state,"time_offset",0)
+            # Telegram message dates are whole UTC seconds. Include the
+            # connection's own second instead of discarding genuine messages
+            # merely because the local handshake had a fractional timestamp.
+            stamp=datetime.now(timezone.utc)+timedelta(seconds=offset if type(offset) is int else 0)
+            self.archive_live_since=stamp.replace(microsecond=0)
+            self.archive_transport=token
+    def _archive_reconnected(self,cli):
+        if cli is self.user and self.user_status=="已连接" and self.archive_live_since is not None:
+            self._archive_ready(cli,force=self._archive_transport_token(cli)[1] is None)
+    def _archive_live_event(self,event):
+        cli=self.user
+        if cli is None or self.archive_live_since is None:return False
+        event_client=getattr(event,"client",None)
+        if event_client is not None and event_client is not cli:return False
+        transport=getattr(getattr(cli,"_sender",None),"_transport_connected",None)
+        if callable(transport) and not transport():return False
+        self._archive_ready(cli)
+        stamp=getattr(event.message,"date",None)
+        if not isinstance(stamp,datetime):return False
+        if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(timezone.utc)>=self.archive_live_since
     def bind_identity(self,me):
         if not me or getattr(me,"bot",False):raise UserError("个人账号验证失败")
         identity=self.identity(me)
@@ -298,6 +351,7 @@ class Engine:
                     cfg=db.settings();common=(cfg["api_id"],cfg["api_hash"],cfg.get("proxy",""))
                     uk=common+(cfg["user_enabled"],);bk=common+(cfg["bot_enabled"],cfg["bot_token"])
                     if self.user_key!=uk:
+                        self.archive_live_since=None;self.archive_transport=None
                         if self.qr_task:self.qr_task.cancel();await asyncio.gather(self.qr_task,return_exceptions=True);self.qr_task=None
                         if self.user:await self.user.disconnect()
                         self.user=None;self.user_key=uk;self.qr=None;self.user_identity=None;self.identity_refresh_at=0;self.user_status="未连接"
@@ -317,6 +371,7 @@ class Engine:
                             # A high-level request activates the update stream.
                             if reconnected or self.user_status!="已连接" or not self.user_identity:
                                 await self.refresh_identity(self.user,20)
+                                self._archive_ready(self.user,force=True)
                             elif time.monotonic()>=self.identity_refresh_at:
                                 try:await self.refresh_identity(self.user)
                                 except errors.FloodWaitError as ex:self.identity_refresh_at=time.monotonic()+max(60,ex.seconds)
@@ -324,8 +379,10 @@ class Engine:
                                 except Exception:self.identity_refresh_at=time.monotonic()+60
                             self.user_status="已连接"
                             self.try_folder_sync()
-                        elif self.user_status not in ("等待扫码","需要两步验证密码"):self.user_status="待登录"
-                    else:self.user_status="已关闭" if cfg["api_id"] else "未配置"
+                        elif self.user_status not in ("等待扫码","需要两步验证密码"):
+                            self.archive_live_since=None;self.archive_transport=None;self.user_status="待登录"
+                    else:
+                        self.archive_live_since=None;self.archive_transport=None;self.user_status="已关闭" if cfg["api_id"] else "未配置"
                     if cfg["bot_enabled"] and cfg["bot_token"] and cfg["api_id"] and cfg["api_hash"] and cfg["allowed_ids"]:
                         try:
                             # Separate bot sessions must not compete for the same bot.
@@ -346,6 +403,7 @@ class Engine:
                     else:self.bot_status="已关闭" if cfg["bot_token"] else "未配置"
             except asyncio.CancelledError:raise
             except Exception as e:
+                self.archive_live_since=None;self.archive_transport=None
                 self.user_status="连接异常："+(str(e) if isinstance(e,UserError) else type(e).__name__)
             self.log_connection_transitions()
             await asyncio.sleep(5)
@@ -404,7 +462,7 @@ class Engine:
         async with self.lock:
             if self.busy:raise UserError("当前有下载任务正在运行，请稍后退出")
             if not self.user or not self.user.is_connected():raise UserError("请先启用并连接个人账号")
-            self.user_status="退出登录中"
+            self.user_status="退出登录中";self.archive_live_since=None;self.archive_transport=None
             if self.qr_task:
                 self.qr_task.cancel();await asyncio.gather(self.qr_task,return_exceptions=True);self.qr_task=None
             cli=self.user
@@ -431,7 +489,7 @@ class Engine:
             return self.state()
     async def wait_qr(self,token):
         try:
-            await token.wait(timeout=120);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.bind_identity(me);self.user_status="已连接";db.log("account","个人账号已登录")
+            await token.wait(timeout=120);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.bind_identity(me);self._archive_ready(self.user,force=True);self.user_status="已连接";db.log("account","个人账号已登录")
         except errors.SessionPasswordNeededError:self.user_status="需要两步验证密码"
         except asyncio.TimeoutError:self.user_status="二维码已过期"
         except asyncio.CancelledError:raise
@@ -439,7 +497,7 @@ class Engine:
         finally:self.qr=None
     async def password(self,password):
         if not self.user or self.user_status!="需要两步验证密码":raise UserError("当前没有等待两步验证的登录")
-        await self.user.sign_in(password=password);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.bind_identity(me);self.user_status="已连接";return self.state()
+        await self.user.sign_in(password=password);me=await asyncio.wait_for(self.user.get_me(),20);self.user_identity=self.bind_identity(me);self._archive_ready(self.user,force=True);self.user_status="已连接";return self.state()
     async def resolve(self,ref):
         cli=self.require_user()
         ent=await cli.get_entity(source_ref(ref))
@@ -614,13 +672,6 @@ class Engine:
                 except asyncio.TimeoutError:pass
             except asyncio.CancelledError:raise
             except Exception as ex:db.log("archive","引用补齐异常："+type(ex).__name__,"warning");await asyncio.sleep(2)
-    async def latest_checkpoint(self,ref):
-        cli=self.require_user()
-        ent=await cli.get_entity(peer_ref(ref))
-        problem=archive_access_reason(ent)
-        if problem:raise ArchiveSourceAccessError(problem)
-        async for m in cli.iter_messages(ent,limit=1):return m.id
-        return 0
     async def archive_projection_loop(self):
         next_clean=0;next_file_check=0;next_projection=0
         while True:
@@ -675,16 +726,16 @@ class Engine:
         # Log initial/change/recovery/manual results; repeated identical
         # failures cannot fill the logs on every message or polling cycle.
         if manual or not same or now-last_log>=600:
-            db.log("archive",f"{source_log_label(current)} · 补齐异常：{detail} · 自动重试约 {max(1,int(due-now))} 秒后","warning")
+            db.log("archive",f"{source_log_label(current)} · 采集检查异常：{detail} · 自动检查约 {max(1,int(due-now))} 秒后","warning")
             self.archive_failures[chat]["last_log"]=now
         return self._archive_result("error",detail,retry_after=max(1,int(due-now)))
     def _commit_archive_checks(self,pending,*,replayable=True):
         if not pending:return
         with db.conn(replayable=replayable) as c:
-            c.executemany("UPDATE sources SET last_id=MAX(last_id,?),last_checked_at=MAX(last_checked_at,?) WHERE chat=? AND enabled=1 AND archive_started_at=? AND last_error=''",pending)
+            c.executemany("UPDATE sources SET last_checked_at=MAX(last_checked_at,?) WHERE chat=? AND enabled=1 AND archive_started_at=? AND last_error=''",pending)
         pending.clear()
-    async def _catchup_source(self,src,manual=False,pending_checks=None):
-        """One source check; caller owns archive_catchup_lock."""
+    async def _check_archive_source(self,src,manual=False,pending_checks=None):
+        """Permission/connectivity check only; never request chat history."""
         chat=src["chat"];generation=src["archive_started_at"]
         current=self._current_archive_source(src)
         if not current or not generation:return self._archive_result("busy","来源已暂停或设置变化，请刷新")
@@ -694,80 +745,43 @@ class Engine:
         now=time.monotonic()
         if now<self.archive_flood_until:return self._archive_result("waiting","Telegram 正在限流，请等待后再重试",retry_after=max(1,int(self.archive_flood_until-now)))
         if not manual and now<self.archive_retry.get(chat,0):
-            return self._archive_result("waiting","等待自动重试",retry_after=max(1,int(self.archive_retry[chat]-now)))
-        recovering=bool(current["last_error"]);scanned=added=existing=skipped=0
-        if manual or recovering:db.log("archive",f"{source_log_label(current)} · {'手动修复检查开始' if manual else '自动重试开始'}")
+            return self._archive_result("waiting","等待自动检查",retry_after=max(1,int(self.archive_retry[chat]-now)))
+        recovering=bool(current["last_error"])
+        if manual or recovering:db.log("archive",f"{source_log_label(current)} · {'手动连接检查开始' if manual else '自动检查开始'}")
         try:
-            cli=self.require_user()
+            cli=self.require_user();started=time.monotonic()
             ent=await asyncio.wait_for(cli.get_entity(peer_ref(chat)),20)
+            if self.user is not cli or self.user_status!="已连接":
+                return self._archive_result("busy","账号连接已变化，请重新检查")
             problem=archive_access_reason(ent)
             if problem:raise ArchiveSourceAccessError(problem)
-            validated_at=time.monotonic()
             current=self._current_archive_source(src)
             if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试")
-            checkpoint=int(current["last_id"] or 0)
-            if pending_checks is not None and not manual and not current["last_error"]:
-                # A completed healthy scan already committed all accepted
-                # messages. Its in-memory high-water mark avoids requesting
-                # those messages again while replayable metadata is batched.
-                checkpoint=max(checkpoint,max((r[0] for r in pending_checks if r[2]==chat and r[3]==generation),default=0))
-            highwater=checkpoint;tz=archive_store.zone()
-            async for msg in cli.iter_messages(ent,min_id=checkpoint,reverse=True,limit=1000):
-                current=self._current_archive_source(src)
-                if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
-                observed=self.archive_failures.get(chat,{})
-                if observed.get("at",0)>validated_at and archive_source_blocked(current):
-                    return self._archive_result("error",current["last_error"],scanned=scanned,added=added,retry_after=max(1,int(self.archive_retry.get(chat,time.monotonic())-time.monotonic())))
-                cutoff=(datetime.now(tz).date()-timedelta(days=max(0,current["retention_days"]-1))).isoformat() if current["retention_days"] else None
-                scanned+=1
-                if restricted(msg,ent) or (cutoff and archive_store.day_for(msg.date,tz)<cutoff) or (current["keyword"] and current["keyword"].lower() not in (msg.raw_text or "").lower()):
-                    skipped+=1
-                else:
-                    saved=await self.record(msg,chat,current["title"],require_enabled=True,generation=generation,ingest_method="catchup",entity=ent,replayable=not (manual or recovering or current["last_error"]))
-                    if saved is True:added+=1
-                    elif saved is False:existing+=1
-                    else:skipped+=1
-                # Each accepted message was already committed in SQLite.
-                # WAL NORMAL retains consistency for ordinary archive intake,
-                # though recent unsynced transactions may roll back on power loss.
-                # A lagging checkpoint is safe: interrupted scans replay and
-                # deduplicate. Publish the high-water mark only after the scan.
-                highwater=max(highwater,int(msg.id))
-            current=self._current_archive_source(src)
             observed=self.archive_failures.get(chat,{})
-            if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
-            if observed.get("at",0)>validated_at and archive_source_blocked(current):
-                return self._archive_result("error",current["last_error"],scanned=scanned,added=added,retry_after=max(1,int(self.archive_retry.get(chat,time.monotonic())-time.monotonic())))
+            if observed.get("at",0)>started and archive_source_blocked(current):
+                return self._archive_result("error",current["last_error"],retry_after=max(1,int(self.archive_retry.get(chat,time.monotonic())-time.monotonic())))
             checked_at=db.utcnow()
-            # The actual check remains just as frequent. A successful idle
-            # heartbeat is visible in memory immediately, but needs a durable
-            # checkpoint only every five minutes. Errors, manual checks, new
-            # messages and first checks are written immediately as before.
             try:
                 age=(datetime.fromisoformat(checked_at)-datetime.fromisoformat(current["last_checked_at"])).total_seconds()
                 due=age<0 or age>=300
             except (ValueError,TypeError):due=True
-            detail=f"来源已恢复，扫描 {scanned} 条，新增 {added} 条" if recovering else f"来源检查正常，扫描 {scanned} 条，新增 {added} 条"
-            if pending_checks is not None and not (manual or recovering or current["last_error"] or added) and (scanned or due):
-                # Replayable healthy-source metadata only. Do not defer
-                # errors, manual checks, new catch-up data or related logs.
-                pending_checks.append((highwater,checked_at,chat,generation))
-            elif manual or recovering or current["last_error"] or scanned or due:
-                # Routine healthy catch-up and its INFO summary can be
-                # replayed; manual/error recovery changes remain FULL.
+            detail="来源已恢复，仅采集后续实时新消息" if recovering else "来源检查正常，仅采集实时新消息"
+            if pending_checks is not None and not (manual or recovering or current["last_error"]) and due:
+                pending_checks.append((checked_at,chat,generation))
+            elif manual or recovering or current["last_error"] or due:
+                # Checking a source never reads missed messages. Manual and
+                # error-recovery state/logs remain FULL; ordinary health is
+                # replayable/derived metadata.
                 with db.conn(replayable=not (manual or recovering or current["last_error"])) as c:
-                    if not c.execute("UPDATE sources SET last_id=MAX(last_id,?),last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(highwater,checked_at,chat,generation)).rowcount:
-                        return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
-                    if manual or recovering or added:
-                        db.log("archive",f"{source_log_label(current)} · {detail} · 已存在 {existing} · 跳过 {skipped}"+(" · 本轮达到1000条上限，后续继续补齐" if scanned>=1000 else ""),connection=c)
+                    if not c.execute("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(checked_at,chat,generation)).rowcount:
+                        return self._archive_result("busy","来源设置已变化，请刷新后重试")
+                    if manual or recovering:db.log("archive",f"{source_log_label(current)} · {detail}",connection=c)
             self.archive_checked[chat]=(generation,checked_at)
             self.archive_retry.pop(chat,None);self.archive_failures.pop(chat,None)
-            return self._archive_result("recovered",detail,scanned=scanned,added=added)
+            return self._archive_result("recovered",detail)
         except asyncio.CancelledError:raise
         except Exception as ex:
-            result=self._archive_failure(src,ex,manual)
-            result.update(scanned=scanned,added=added)
-            return result
+            return self._archive_failure(src,ex,manual)
     async def retry_archive_source(self,chat):
         self.require_user()
         rows=db.rows("SELECT * FROM sources WHERE chat=?",(str(chat),))
@@ -779,11 +793,11 @@ class Engine:
         previous=self.archive_manual_at.get(src["chat"],{})
         if previous.get("generation")==src["archive_started_at"] and now-previous.get("at",0)<10:
             return self._archive_result("waiting","请等待本次修复检查冷却",retry_after=max(1,int(10-(now-previous["at"]))))
-        if self.archive_catchup_lock.locked():return self._archive_result("busy","正在检查其他来源，请稍后重试")
-        async with self.archive_catchup_lock:
+        if self.archive_health_lock.locked():return self._archive_result("busy","正在检查其他来源，请稍后重试")
+        async with self.archive_health_lock:
             self.archive_manual_at[src["chat"]]={"generation":src["archive_started_at"],"at":now}
-            return await self._catchup_source(src,manual=True)
-    async def archive_catchup_loop(self):
+            return await self._check_archive_source(src,manual=True)
+    async def archive_health_loop(self):
         pending_checks=[];next_commit=0
         while True:
             interval=30
@@ -798,8 +812,8 @@ class Engine:
                     for src in active:
                         if time.monotonic()<self.archive_flood_until:break
                         # Auto and manual checks share one serialization lock.
-                        async with self.archive_catchup_lock:
-                            results.append(await self._catchup_source(src,pending_checks=pending_checks))
+                        async with self.archive_health_lock:
+                            results.append(await self._check_archive_source(src,pending_checks=pending_checks))
                     now=time.monotonic()
                     if now>=next_commit or len(pending_checks)>=100:
                         self._commit_archive_checks(pending_checks)
@@ -810,11 +824,8 @@ class Engine:
                         waiting=sum(r["status"]=="waiting" for r in results)
                         abnormal=sum(r["status"]=="error" for r in results)
                         other=len(active)-normal-waiting-abnormal
-                        scanned=sum(r.get("scanned",0) for r in results)
-                        added=sum(r.get("added",0) for r in results)
-                        detail=f"实时采集巡检 · 启用 {len(active)} 个来源 · 正常 {normal} 个 · 等待重试 {waiting} 个 · 本轮异常 {abnormal} 个"
+                        detail=f"实时采集巡检 · 启用 {len(active)} 个来源 · 正常 {normal} 个 · 等待检查 {waiting} 个 · 本轮异常 {abnormal} 个"
                         if other:detail+=f" · 未完成检查 {other} 个"
-                        detail+=f" · 本轮扫描 {scanned} 条 · 补齐新增 {added} 条"
                         db.log("archive",detail,"warning" if abnormal else "info",replayable=not abnormal)
                 elif pending_checks:
                     self._commit_archive_checks(pending_checks,replayable=False)
@@ -822,7 +833,7 @@ class Engine:
                 try:self._commit_archive_checks(pending_checks,replayable=False)
                 except Exception:pass # committed messages survive; replay old checkpoint
                 raise
-            except Exception as ex:db.log("archive","实时补齐循环异常："+diagnostic_reason(ex)+"（"+diagnostic_type(ex)+"）","warning")
+            except Exception as ex:db.log("archive","实时采集巡检异常："+diagnostic_reason(ex)+"（"+diagnostic_type(ex)+"）","warning")
             try:
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
@@ -842,7 +853,9 @@ class Engine:
                     self._archive_failure(current,ArchiveSourceAccessError(problem),from_event=True)
             return
         if restricted(msg,event.chat) or (src and archive_source_blocked(src[0])):return
-        if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
+        # Apply the connection fence to archival intake only. Forwarding
+        # continues under its pre-existing event handling and protection.
+        if src and self._archive_live_event(event) and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
             try:
                 await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event",entity=event.chat,started_at=started_at,replayable=True)
             except asyncio.CancelledError:raise
