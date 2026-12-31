@@ -136,12 +136,12 @@ lm.dispatch_snapshot("sched:inflight:2025-01-01", "schedule", task_id="inflight"
 event("forward", "old operational", at=old)
 before = db.rows("SELECT * FROM dispatch ORDER BY key")
 assert lm.maintenance(0, cleanup=False)["logs"]["total"] == 0
-# Default 365 days prunes all visible types, while retaining the last 45 days.
-default_prune = lm.maintenance(cleanup=False)
+# Explicit old 365-day setting must still prune only the older visible types.
+default_prune = lm.maintenance(365, cleanup=False)
 assert default_prune["logs"] == {"system":3,"forward":0,"schedule":0,"total":3},default_prune
 assert lm.event_page("system",status="error")["total"] == 1
 old_last = automation_store.dispatch_meta("schedule", "old-only")
-result = lm.maintenance(30, cleanup=False)
+result = lm.maintenance(cleanup=False)
 assert result["logs"]["forward"] == 2 and result["logs"]["schedule"] == 1 and result["logs"]["system"] == 1, result
 assert db.rows("SELECT * FROM dispatch ORDER BY key") == before
 assert automation_store.dispatch_meta("schedule", "old-only") == old_last
@@ -231,4 +231,4 @@ assert otherlm.event_page("system")["total"]==1 and lm.event_page("system")["tot
 otherlm.prune_logs("all",0)
 assert lm.event_page("forward")["total"]==1
 assert not otherlm.event_page("system")["items"]
-print("PASS: unified log stream, module/severity filters, 365-day retention, legacy log tabs, historical snapshots and fallback names, deduplicated execution events, timezone date filters, 50-row server pagination, non-destructive retention, permanent dispatch keys, safe orphan cleanup, workspace isolation")
+print("PASS: unified log stream, module/severity filters, 30-day default and 365-day explicit retention, legacy log tabs, historical snapshots and fallback names, deduplicated execution events, timezone date filters, 50-row server pagination, non-destructive retention, permanent dispatch keys, safe orphan cleanup, workspace isolation")

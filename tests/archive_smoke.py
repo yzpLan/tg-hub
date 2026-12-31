@@ -34,7 +34,7 @@ class Fake:
         for m in rows[:limit]:yield m
 async def main():
     e=Engine();e.user=Fake();e.user_status="已连接";e._archive_ready(e.user,force=True)
-    assert store.default_days()==7
+    assert store.default_days()==30
     task=store.create_task(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
     progress=[];result=await e.backfill(task,progress.append)
     assert result["scanned"]==4 and result["count"]==2 and result["new"]==2,result

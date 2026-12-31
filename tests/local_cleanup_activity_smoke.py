@@ -16,9 +16,8 @@ assert put(1,body) is False
 assert put(1,body+" edit","edit") is False
 assert put(2,body,"catchup") is True
 rows=db.rows("SELECT detail FROM events WHERE kind='archive' ORDER BY id")
-assert len(rows)==2 and "实时归档成功" in rows[0]["detail"] and "消息 #1" in rows[0]["detail"] and "本地处理" in rows[0]["detail"]
-assert "编辑已同步" in rows[1]["detail"] and body not in str(rows)
-assert not lm.recent_activity()  # normal per-message rows are not dashboard activity
+assert not rows, "normal messages and edits must not produce system logs"
+assert not lm.recent_activity()
 db.log("account","QA connection changed")
 db.log("archive","QA warning","warning")
 assert len(lm.recent_activity())==2

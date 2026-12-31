@@ -94,7 +94,7 @@ with db.runtime_wal():
     folder=db.rows("SELECT folder FROM archive_folders WHERE chat=?",(chat,))[0]["folder"]
     path=store.file_path(row,folder)
     assert "first" in path.read_text() and "second" in path.read_text()
-    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]==2
+    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]==0
 code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat)+",'Synthetic QA source',3,datetime.now(timezone.utc),'QA','crash pending','texts',require_enabled=True,generation="+repr(gen)+",ingest_method='event')\n os._exit(0)\n"
 subprocess.run([sys.executable,"-c",code],check=True)
 assert source()["live_count"]==3 and store.pending()==1
@@ -236,7 +236,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
         return store.put(scope,"qa-history" if scope=="history" else "",chat3,"QA low write",mid,datetime.now(timezone.utc),"QA",text,"texts",require_enabled=scope=="live",generation=generation,ingest_method=method,replayable=replayable)
     assert verify_modes(lambda:msg(1))
     assert store.has_live(chat3,1) and db.pending_records
-    assert verify_modes(db.flush_pending,normal=True)==2
+    assert verify_modes(db.flush_pending,normal=True)==1
     assert verify_modes(lambda:msg(2,"catchup"))
     # History and edit paths cannot set NORMAL even if passed an unsafe flag.
     assert verify_modes(lambda:msg(3,"catchup",scope="history"))
@@ -262,7 +262,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
     # A durable pending reply can be retried if its background enrichment
     # rolls back; it cannot create a new record.
     assert store.put("live","",chat3,"QA low write",5,datetime.now(timezone.utc),"QA","reply","texts",reply_id=999,reply_state="pending",require_enabled=True,generation=generation,ingest_method="event",replayable=True)
-    assert verify_modes(db.flush_pending,normal=True)==2
+    assert verify_modes(db.flush_pending,normal=True)==1
     pending=next(x for x in store.pending_replies() if x["chat"]==chat3)
     assert verify_modes(lambda:store.finish_reply(pending,"resolved","QA","resolved reply"),normal=True)
     assert verify_modes(lambda:store.clear_live(chat3))>=1
@@ -273,7 +273,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
 code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat3)+",'QA low write',99,datetime.now(timezone.utc),'QA','NORMAL committed','texts',require_enabled=True,generation="+repr(generation)+",ingest_method='event',replayable=True)\n db.flush_pending()\n os._exit(0)\n"
 subprocess.run([sys.executable,"-c",code],check=True)
 assert store.has_live(chat3,99)
-assert any("消息 #99" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE kind='archive'"))
+assert not any("消息 #99" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE kind='archive'"))
 assert store.pending()>0 and store.flush(100)>0
 
 # Exercise the actual manual and automatic health-check entry points with their
@@ -288,7 +288,7 @@ async def mode_qa():
     with patch.object(db,"conn",traced_conn),db.runtime_wal():
         modes.clear();await e.on_user(NS(message=mk(1),chat_id=int(chat4),chat=NS(noforwards=False)))
         assert 1 not in modes and store.has_live(chat4,1)
-        assert verify_modes(db.flush_pending,normal=True)==2
+        assert verify_modes(db.flush_pending,normal=True)==1
         e.user.messages=[mk(1),mk(2)]
         pending=[];modes.clear();r=await e._check_archive_source(row(),pending_checks=pending)
         assert r["ok"] and r["added"]==0 and e.user.history_reads==0 and pending
@@ -326,7 +326,7 @@ async def interval_qa():
         return 100 if ticks[0]==300 else 1
     fake_time=NS(monotonic=lambda:ticks[0])
     fake_asyncio=NS(to_thread=run_thread,sleep=sleep,CancelledError=asyncio.CancelledError)
-    with patch.object(m,"time",fake_time),patch.object(m,"asyncio",fake_asyncio),patch.object(store,"clean_retention",lambda:0),patch.object(store,"refresh_file_presence",lambda:0),patch.object(store,"flush",projection):
+    with patch.object(m,"time",fake_time),patch.object(m,"asyncio",fake_asyncio),patch.object(store,"clean_retention",lambda **kwargs:0),patch.object(store,"refresh_file_presence",lambda:0),patch.object(store,"flush",projection):
         try:await e.archive_projection_loop()
         except asyncio.CancelledError:pass
     assert m.ARCHIVE_PROJECTION_SECONDS==300

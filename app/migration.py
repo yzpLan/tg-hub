@@ -32,8 +32,10 @@ def parse(raw):
                 ref=str(source_ref(v["chat"]));title=str(v.get("title",ref))[:150];key=str(v.get("keyword",""))[:200]
                 days=v.get("retention_days")
                 if days is not None:
-                    days=int(days)
-                    if not 0<=days<=3650:raise UserError("保留天数无效")
+                    # Legacy YAML/JSON may use numeric strings; preserve
+                    # those without silently truncating fractions or booleans.
+                    if isinstance(days,str) and re.fullmatch(r"[0-9]+",days.strip()):days=int(days)
+                    if type(days) is not int or not 0<=days<=3650:raise UserError("保留天数无效")
             else:ref=str(source_ref(v));title=ref;key="";days=None
             sources.append((ref,title,key,days))
         except (KeyError,ValueError,TypeError,UserError):invalid+=1

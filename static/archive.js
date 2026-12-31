@@ -46,7 +46,7 @@ function archiveModal(title,body,action,handler,danger=false){
 }
 async function archive(n){
  const cfg=await api("/settings");
- if(!put(n,'<div class="archive-tabs" role="tablist" aria-label="聊天归档">'+ARCHIVE_TABS.map(([key,name])=>'<button role="tab" aria-selected="'+(key===archiveTab)+'" data-archive-tab="'+key+'" class="'+(key===archiveTab?"active":"")+'">'+esc(name)+'</button>').join("")+'</div><div class="info-strip"><strong>实时归档：仅在线采集新消息，网页记录即时可查，TXT 约每 <span id="archive-projection-minutes">'+esc(cfg.archive_projection_minutes??5)+'</span> 分钟同步。</strong> 停机或断线期间的消息不自动补采，可手动使用历史同步。异常退出、突然断电或系统崩溃可能丢失近期未落盘的普通归档和信息日志。</div><div id="archive-body"></div>'))return;
+ if(!put(n,'<div class="archive-tabs" role="tablist" aria-label="聊天归档">'+ARCHIVE_TABS.map(([key,name])=>'<button role="tab" aria-selected="'+(key===archiveTab)+'" data-archive-tab="'+key+'" class="'+(key===archiveTab?"active":"")+'">'+esc(name)+'</button>').join("")+'</div><div class="info-strip"><strong>实时归档：仅在线采集新消息，网页记录即时可查，数据库与 TXT 约每 <span id="archive-projection-minutes">'+esc(cfg.archive_projection_minutes??5)+'</span> 分钟同步。</strong> 停机或断线期间的消息不自动补采，可手动使用历史同步。异常退出、突然断电或系统崩溃可能丢失近期未落盘的普通归档和信息日志。</div><div id="archive-body"></div>'))return;
  bindButtons("[data-archive-tab]",d=>navigate("archive",d.archiveTab));
  const body=$("#archive-body");
  if(archiveTab==="sources")await archiveSources(n,body);
@@ -95,7 +95,7 @@ async function archiveSources(n,body){
  const form=$("#source-add-form"),select=$("#source-dialogs");
  let dialogs=[],dialogSeq=0,dialogSelected=draft.dialog||"",resolveTimer=null,resolveSeq=0,rows=sources,polling=false,total=initial.total;const selected=new Set();let batchBusy=false,batchMode=false,flushBusy=false,projectionBusy=Boolean(info.projection_busy);
  function syncFlushButton(){const button=$("#archive-flush-now");button.disabled=flushBusy||projectionBusy;button.textContent=button.disabled?"归档处理中…":"立即归档"}
- $("#archive-flush-now").onclick=async()=>{if(flushBusy||projectionBusy)return;flushBusy=true;syncFlushButton();try{const r=await api("/archive/flush-now",{});if(archiveHere(n,"sources"))toast((r.ok?"归档完成":"归档未全部完成，请检查目录或稍后重试")+"：已处理 "+r.files_written+" 个文件，待处理 "+r.files_pending+" 个")}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{if(archiveHere(n,"sources")){flushBusy=false;projectionBusy=false;syncFlushButton();await refreshRows(true)}}};
+ $("#archive-flush-now").onclick=async()=>{if(flushBusy||projectionBusy)return;flushBusy=true;syncFlushButton();try{const r=await api("/archive/flush-now",{});if(archiveHere(n,"sources")){const changed=r.files_changed??r.files_written;const result=r.ok?(changed?"归档完成：更新 "+changed+" 个文件"+(r.messages!=null?"，涉及 "+r.messages+" 条消息":""):r.files_written?"归档完成：文件无需更新":"暂无待归档消息"):"归档未全部完成，请检查目录或稍后重试：已处理 "+r.files_written+" 个文件";toast(result+"，待处理 "+r.files_pending+" 个")}}catch(e){if(archiveHere(n,"sources"))toast(e.message)}finally{if(archiveHere(n,"sources")){flushBusy=false;projectionBusy=false;syncFlushButton();await refreshRows(true)}}};
  function saveDraft(){stateSet("archive-source-draft",{...formData(form),dialog:dialogSelected})}
  form.addEventListener("input",saveDraft);
  async function loadDialogs(refresh=false){

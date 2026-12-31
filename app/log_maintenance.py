@@ -427,7 +427,7 @@ def _prune(tabs, days):
     return counts
 
 
-def prune_logs(tab="all", days=365):
+def prune_logs(tab="all", days=30):
     """Remove visible rows older than days; zero means all currently visible.
 
     Specific system-module scopes are safe, parameterized event deletes.
@@ -532,7 +532,7 @@ def cleanup_orphans(*, busy=None):
     return _scan_orphans(cleanup=True, busy=busy)
 
 
-def maintenance(max_age_days=365, *, cleanup=True, busy=None):
+def maintenance(max_age_days=30, *, cleanup=True, busy=None):
     """Periodic retention of all visible logs; zero means permanent."""
     _validate_days(max_age_days)
     logs = (_prune(TABS, max_age_days) if max_age_days

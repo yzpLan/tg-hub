@@ -25,7 +25,7 @@ def day_for(stamp,tz=None):
     return stamp.astimezone(tz or zone()).date().isoformat()
 
 def default_days():
-    return int(db.settings().get("archive_default_retention",7))
+    return int(db.settings().get("archive_default_retention",30))
 
 def folder(c,chat,title):
     row=c.execute("SELECT folder FROM archive_folders WHERE chat=?",(str(chat),)).fetchone()
@@ -52,7 +52,7 @@ def initialize(create_dirs=True):
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         cols={r["name"] for r in c.execute("PRAGMA table_info(sources)")}
-        if "retention_days" not in cols:c.execute("ALTER TABLE sources ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 7")
+        if "retention_days" not in cols:c.execute("ALTER TABLE sources ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 30")
         if "archive_started_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN archive_started_at TEXT NOT NULL DEFAULT ''")
         if "last_error" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
         if "last_checked_at" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_checked_at TEXT NOT NULL DEFAULT ''")
@@ -74,7 +74,7 @@ def initialize(create_dirs=True):
         CREATE TABLE IF NOT EXISTS archive_tasks(id TEXT PRIMARY KEY,chat TEXT NOT NULL,title TEXT NOT NULL,keyword TEXT NOT NULL DEFAULT '',start TEXT NOT NULL,end TEXT NOT NULL,scan_limit INTEGER NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL);
         """)
         c.execute("BEGIN IMMEDIATE")
-        c.execute("INSERT OR IGNORE INTO settings VALUES('archive_default_retention',?)",(json.dumps(7),))
+        c.execute("INSERT OR IGNORE INTO settings VALUES('archive_default_retention',?)",(json.dumps(30),))
         record_cols={r["name"] for r in c.execute("PRAGMA table_info(archive_records)")}
         for col in ("link","reply_sender","reply_text","reply_state","reply_retry_at"):
             if col not in record_cols:c.execute(f"ALTER TABLE archive_records ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
@@ -86,7 +86,7 @@ def initialize(create_dirs=True):
         if not c.execute("SELECT 1 FROM settings WHERE key='archive_schema_v2'").fetchone():
             if not cfg.get("archive_enabled",False):
                 c.execute("UPDATE sources SET enabled=0")
-            c.execute("UPDATE sources SET retention_days=7,archive_started_at=CASE WHEN enabled=1 THEN ? ELSE '' END",(db.utcnow(),))
+            c.execute("UPDATE sources SET archive_started_at=CASE WHEN enabled=1 THEN ? ELSE '' END",(db.utcnow(),))
             tz=ZoneInfo(cfg.get("timezone","Asia/Shanghai"))
             for group in c.execute("SELECT chat,MAX(title) title,MIN(date) first,MAX(date) last,COUNT(*) n FROM messages GROUP BY chat").fetchall():
                 chat=group["chat"];title=group["title"];jid="legacy-"+hashlib.sha256(chat.encode()).hexdigest()[:16]
@@ -139,17 +139,6 @@ def local_reply(c,scope,batch,chat,mid):
 def find_reply(scope,batch,chat,mid):
     with db.conn(visible=True) as c:return local_reply(c,scope,batch,chat,mid)
 
-def live_event_log(c,chat,title,mid,kind,action,lag=None,processing=None,buffered=False):
-    # Record metadata only, never message body, reply text or sender details.
-    from .engine import diagnostic_label
-    label={"texts":"文字","photos":"图片","videos":"视频","audios":"音频","files":"文件"}.get(kind,"消息")
-    detail=f"来源「{diagnostic_label(title)}」({diagnostic_label(chat,50)}) · {action} · 消息 #{int(mid)} · {label}"
-    if lag is not None:detail+=f" · 推送延迟 {lag} ms"
-    if processing is not None:detail+=f" · 本地处理 {processing} ms"
-    values=(db.utcnow(),"info","archive",db.safe_log_detail(detail))
-    if buffered:db.queued_event(c,values)
-    else:c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",values)
-
 def commit_buffer(c,records):
     """Publish accepted new rows and their original receipt diagnostics together."""
     latest={}
@@ -162,24 +151,28 @@ def commit_buffer(c,records):
     c.executemany("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=?,last_ingest_processing_ms=? WHERE chat=?",latest.values())
 
 def stage_live(values,stamp,require_enabled,generation,started_at):
-    """Validate synchronously at receipt. Existing rows use the durable edit path."""
+    """Validate receipt and suppress unchanged duplicates without flushing."""
     scope,batch,chat,mid,title,_,day=values[:7]
     key=values[:4]
     with db.BUFFER_LOCK:
-        if len(db.pending_records)+len(db.pending_events)>=db.BATCH_MAX-1:db.flush_pending()
         with db.conn() as c:
             if require_enabled:
                 row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
                 if not row or not row["enabled"] or (generation is not None and row["archive_started_at"]!=generation):return None
                 if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]).replace(microsecond=0):return None
             if c.execute("SELECT 1 FROM archive_suppressed WHERE chat=? AND mid=?",(chat,mid)).fetchone():return False
-            if key in db.pending_records or c.execute("SELECT 1 FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",key).fetchone():
+            if key in db.pending_records:
+                return False if db.pending_records[key][0]==values else NotImplemented
+            stored=c.execute("SELECT scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",key).fetchone()
+            if stored:
+                if tuple(stored)==values:return False
+                if c.execute("SELECT 1 FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",key).fetchone():return False
                 return NotImplemented
-            received=datetime.now(timezone.utc)
-            lag=max(0,int((received-stamp).total_seconds()*1000))
-            processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
-            live_event_log(c,chat,title,mid,values[9],"实时归档成功",lag,processing,buffered=True)
-            db.pending_records[key]=(values,received.isoformat(),lag,processing)
+        if len(db.pending_records)+len(db.pending_events)>=db.BATCH_MAX-1:db.flush_pending()
+        received=datetime.now(timezone.utc)
+        lag=max(0,int((received-stamp).total_seconds()*1000))
+        processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
+        db.pending_records[key]=(values,received.isoformat(),lag,processing)
         db.flush_due()
         return True
 
@@ -229,7 +222,6 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
                 if reply_id!=existing["reply_id"]:c.execute("UPDATE archive_records SET reply_attempts=0,reply_retry_at='' WHERE scope=? AND batch=? AND chat=? AND mid=?",values[:4])
                 dirty(c,scope,batch,chat,existing["day"])
                 if existing["day"]!=day:dirty(c,scope,batch,chat,day)
-                if scope=="live" and ingest_method=="edit":live_event_log(c,chat,title,mid,kind,"消息编辑已同步")
             return bool(hidden)
         c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
         if scope=="live" and ingest_method=="event":
@@ -237,7 +229,6 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
             lag=max(0,int((received-stamp).total_seconds()*1000))
             processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
             c.execute("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=?,last_ingest_processing_ms=? WHERE chat=?",(received.isoformat(),ingest_method,lag,processing,chat))
-            if ingest_method=="event":live_event_log(c,chat,title,mid,kind,"实时归档成功",lag,processing)
         dirty(c,scope,batch,chat,day)
         return True
 
@@ -309,19 +300,33 @@ def delete_live_message(chat,mid):
         src=c.execute("SELECT enabled,title FROM sources WHERE chat=?",(str(chat),)).fetchone()
         if src and src["enabled"]:
             count=delete_where(c,"scope='live' AND chat=? AND mid=?",(str(chat),mid))
-            if count:live_event_log(c,str(chat),src["title"],mid,"","消息删除已同步")
             return count
     return 0
 
-def clean_retention():
-    today=datetime.now(zone()).date()
-    with db.conn(barrier=True) as c:
-        count=0
-        for row in c.execute("SELECT chat,retention_days FROM sources WHERE retention_days>0").fetchall():
-            cutoff=(today-timedelta(days=row["retention_days"]-1)).isoformat()
-            count+=delete_where(c,"scope='live' AND chat=? AND day<?",(row["chat"],cutoff))
-    if count:db.log("archive",f"实时归档过期清理：{count} 条")
-    return count
+def retention_day(now=None):
+    tz=zone()
+    return (datetime.now(tz) if now is None else now.astimezone(tz)).date()
+
+
+def clean_retention(*,today=None):
+    today=today or retention_day()
+    # Read the combined durable + buffered records under the same lock. In
+    # the normal no-expired-record case, a daily check must not flush the
+    # ordinary queue, create dirty work or mutate any tables.
+    with db.BUFFER_LOCK:
+        with db.conn(visible=True) as c:
+            expired=[]
+            for row in c.execute("SELECT chat,retention_days FROM sources WHERE retention_days>0").fetchall():
+                cutoff=(today-timedelta(days=row["retention_days"]-1)).isoformat()
+                args=(row["chat"],cutoff)
+                if c.execute("SELECT 1 FROM archive_records WHERE scope='live' AND chat=? AND day<? LIMIT 1",args).fetchone():
+                    expired.append(args)
+        if not expired:return 0
+        with db.conn(barrier=True) as c:
+            c.execute("BEGIN IMMEDIATE")
+            count=sum(delete_where(c,"scope='live' AND chat=? AND day<?",args) for args in expired)
+        if count:db.log("archive",f"实时归档过期清理：{count} 条")
+        return count
 
 def remove_source(chat,erase=False):
     with db.conn(barrier=True) as c:
@@ -608,11 +613,20 @@ def write_projection(path,messages,tz,allow_clone=True,append_count=None):
             try:temp.unlink(missing_ok=True)
             except OSError:pass
 
+class ProjectionResult(int):
+    """Integer-compatible count plus verified changed files and snapshot rows."""
+    def __new__(cls,completed=0,changed_files=0,message_count=0,failed_files=0):
+        result=int.__new__(cls,completed)
+        result.changed_files=changed_files
+        result.message_count=message_count
+        result.failed_files=failed_files
+        return result
+
 def flush(limit=100,batch=None):
     """Project a source/day; generation checks preserve concurrent changes."""
     if batch is None:db.flush_pending()
     if not LOCK.acquire(blocking=False):return 0
-    completed=[]
+    completed=[];failed=0
     try:
         if not writes_allowed(db.WORKSPACE_ID):return 0
         tz=zone()
@@ -647,12 +661,14 @@ def flush(limit=100,batch=None):
                         previous_present=False
                     messages=[dict(x) for x in c.execute("""SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=?
                         AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) ORDER BY date,mid""",args)]
-                unchanged=False
+                unchanged=False;changed=False
                 if messages:
                     append_count=old["count"] if append_ready and previous_present and row["scope"]=="live" else None
                     unchanged=write_projection(path,messages,tz,allow_clone=row["scope"]=="live",append_count=append_count)=="unchanged"
+                    changed=not unchanged
                 else:
                     _APPEND_STATES.pop(path,None)
+                    changed=path.is_file()
                     path.unlink(missing_ok=True)
                     parent=path.parent;stop=ROOT.resolve()/row["scope"]
                     while parent!=stop and parent.is_relative_to(stop):
@@ -662,16 +678,17 @@ def flush(limit=100,batch=None):
                 stats=(len(messages),messages[-1]["date"],max(m["mid"] for m in messages),db.utcnow()) if messages else None
                 same_stats=bool(previous_present and unchanged and stats is not None and
                                 (old["count"],old["last_date"],old["last_mid"])==stats[:3])
-                completed.append((args,row["revision"],stats,previous_present,same_stats))
+                completed.append((args,row["revision"],stats,previous_present,same_stats,changed,len(messages)))
             except (OSError,ValueError):
                 # Leave outbox entry pending; retry on a subsequent worker pass.
+                failed+=1
                 continue
         # Commit derived file metadata in one durable transaction per batch.
         # On interruption the entire uncommitted outbox remains replayable.
         if completed:
             with db.conn() as c:
                 c.execute("BEGIN IMMEDIATE")
-                for args,revision,stats,previous_present,same_stats in completed:
+                for args,revision,stats,previous_present,same_stats,changed,rows in completed:
                     if stats is not None and previous_present:
                         # Do not rewrite the (scope,chat,present) index on
                         # every append. present=1 is unchanged.
@@ -683,7 +700,7 @@ def flush(limit=100,batch=None):
                     else:c.execute("DELETE FROM archive_file_stats WHERE scope=? AND batch=? AND chat=? AND day=?",args)
                     c.execute("DELETE FROM archive_dirty WHERE scope=? AND batch=? AND chat=? AND day=? AND revision=?",(*args,revision))
     finally:LOCK.release()
-    return len(completed)
+    return ProjectionResult(len(completed),sum(int(x[5]) for x in completed),sum(x[6] for x in completed if x[5]),failed)
 
 def _missing_rows(c,scope=None,batch=None,chat=None,day=None):
     # Check only committed, clean projections; pending outbox entries are not missing files.

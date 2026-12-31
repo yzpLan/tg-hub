@@ -53,8 +53,8 @@ with db.runtime_wal():
     assert add(3,"buffered beta",reply=2)
     assert a.find_reply("live","",chat,2)==("Bob","buffered alpha")
     db.log("archive","ordinary巡检成功",replayable=True)
-    assert durable("archive_records")==1 and durable("events")==1
-    assert len(db.pending_records)==2 and len(db.pending_events)==3
+    assert durable("archive_records")==1 and durable("events")==0
+    assert len(db.pending_records)==2 and len(db.pending_events)==1
     assert http("/api/messages/search",params={"limit":2})["total"]==3
     assert [i["mid"] for i in http("/api/messages/search",params={"limit":2})["items"]]==[3,2]
     assert [i["mid"] for i in http("/api/messages/search",params={"limit":2,"offset":2})["items"]]==[1]
@@ -66,25 +66,25 @@ with db.runtime_wal():
     state=http("/api/archive/source-state")
     assert state["sources"][0]["live_count"]==3 and state["meta"]["pending_files"]>=1
     assert http("/api/dashboard")["stats"]["messages"]==3
-    assert http("/api/logs",params={"kind":"system","status":"info","page_size":2})["total"]==4
-    assert http("/api/logs",params={"tab":"system","module":"archive"})["total"]==4
-    assert len(http("/api/events")["events"])==4
-    assert http("/api/maintenance")["visible_logs"]==4
+    assert http("/api/logs",params={"kind":"system","status":"info","page_size":2})["total"]==1
+    assert http("/api/logs",params={"tab":"system","module":"archive"})["total"]==1
+    assert len(http("/api/events")["events"])==1
+    assert http("/api/maintenance")["visible_logs"]==1
     exported=client.get("/api/messages/export",params={"format":"txt"})
     assert exported.status_code==200 and "buffered alpha" in exported.text
     # Clear cursor is durable, not deletion. Existing pending IDs never
     # reappear after later commits, and new queued IDs stay identical.
     cur=http("/api/logs/cursor")
-    assert durable("archive_records")==3 and durable("events")==4
+    assert durable("archive_records")==3 and durable("events")==1
     def live():return http("/api/logs",params={"kind":"all","live":"true","event_after":cur["event"],"dispatch_after":cur["dispatch"]})
     assert live()["total"]==0
     assert add(4,"new message")
     db.log("archive","new inspection",replayable=True)
-    seen=live();assert seen["total"]==2
+    seen=live();assert seen["total"]==1
     ids={x["id"] for x in seen["items"]}
     db.flush_pending()
     assert {x["id"] for x in live()["items"]}==ids
-    assert db.rows("SELECT count(*) n FROM events")[0]["n"]==6
+    assert db.rows("SELECT count(*) n FROM events")[0]["n"]==2
     # A pending record and manual history of same message deduplicate in
     # merged page. Manual history is immediate and does not fake new events.
     job=a.create_task(chat,"QA source","","2000-01-01","2099-01-01",100)
@@ -129,7 +129,7 @@ with db.runtime_wal():
             except OSError:pass
             else:raise AssertionError("failed full buffer allowed growth")
             assert list(db.pending_records)==saved
-    assert db.flush_pending()==2
+    assert db.flush_pending()==1
     assert add(11,"shutdown")
     assert durable("archive_records")==before+2
 assert not db.pending_records and not db.pending_events
@@ -159,10 +159,10 @@ with db.runtime_wal(),other.runtime_wal():
     assert add(13,"main only")
     other.log("archive","other only",replayable=True)
     assert not other_a.has_live(chat,13) and a.has_live(chat,13)
-    assert len(other.pending_events)==1 and len(db.pending_events)==1
+    assert len(other.pending_events)==1 and len(db.pending_events)==0
     assert not any(x["detail"]=="other only" for x in db.rows("SELECT * FROM events"))
     assert other.flush_pending()==1 and db.pending_records
-    assert db.flush_pending()==2
+    assert db.flush_pending()==1
 server.should_exit=True;worker.join(10)
 assert not worker.is_alive()
 print("PASS ordinary batching: authenticated realtime search/filter/sort/pagination/count/export/log cursor, edits, deletes, retry bound, FULL critical result, graceful/abrupt exit and workspace isolation")

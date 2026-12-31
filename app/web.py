@@ -265,7 +265,7 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
     db.save_settings(data)
     for key,kind,label in (("forward_enabled","forward","自动转发总开关"),("schedule_enabled","schedule","定时任务总开关"),("user_enabled","account","个人账号开关"),("bot_enabled","account","机器人开关")):
         if key in data and old.get(key)!=data[key]:db.log(kind,label+"："+("已开启" if data[key] else "已关闭"))
-    if "archive_projection_minutes" in data and old.get("archive_projection_minutes")!=data["archive_projection_minutes"]:db.log("config",f"TXT 归档间隔设置：{data['archive_projection_minutes']} 分钟")
+    if "archive_projection_minutes" in data and old.get("archive_projection_minutes")!=data["archive_projection_minutes"]:db.log("config",f"消息归档间隔设置：{data['archive_projection_minutes']} 分钟")
     if "log_retention_days" in data and old.get("log_retention_days")!=data["log_retention_days"]:db.log("config",f"应用日志保留设置：{data['log_retention_days']} 天（0=永久）")
     if any(k in data and old.get(k)!=data[k] for k in ("api_id","api_hash","bot_token","proxy","allowed_ids")):db.log("account","Telegram 账号或机器人连接配置已更新")
     return public_config()
@@ -832,7 +832,7 @@ async def logs_cursor(csrf=Depends(auth)):
     return log_maintenance.live_cursor()
 class LogPrune(BaseModel):
     tab:str="all"
-    days:int=Field(default=365,ge=0,le=3650)
+    days:int=Field(default=30,ge=0,le=3650)
 @app.post("/api/logs/prune")
 async def log_prune(body:LogPrune,csrf=Depends(auth)):
     # Older open browser tabs must not erase history after the console redesign.

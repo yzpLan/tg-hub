@@ -17,12 +17,12 @@ async def main():
     data=await web.logs_page(module="qa",status="warning")
     assert data["total"]==1 and "qa" in data["modules"]
     settings=await web.get_settings()
-    assert settings["automation_log_retention_days"]==30 and settings["log_retention_days"]==365
+    assert settings["automation_log_retention_days"]==30 and settings["log_retention_days"]==30 and settings["archive_default_retention"]==30
     assert not ({"archive_low_write","archive_projection_seconds"}&settings.keys())
     from pathlib import Path
     static=Path(__file__).resolve().parents[1]/"static"
     archive_js=(static/"archive.js").read_text()
-    assert "网页记录即时可查，TXT 约每 " in archive_js and "archive-projection-minutes" in archive_js
+    assert "网页记录即时可查，数据库与 TXT 约每 " in archive_js and "archive-projection-minutes" in archive_js
     assert "archive-flush-now" in archive_js and "立即归档" in archive_js and "/archive/flush-now" in archive_js
     assert "突然断电或系统崩溃可能丢失近期未落盘" in archive_js
     assert 'class="info-strip"><strong>实时归档：' in archive_js
@@ -41,12 +41,12 @@ async def main():
     else:os.environ["TZ"]=original
 
     combined=await web.logs_page(kind="all")
-    assert combined["total"]>=1 and combined["retention_days"]==365
+    assert combined["total"]>=1 and combined["retention_days"]==30
     with db.conn() as c:
         c.executemany("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",[(db.utcnow(),"info","qa","retained") for _ in range(5010)])
     db.log("qa","test token=very-private-secret; url https://example.org/path?token=hidden")
     assert db.rows("SELECT COUNT(*) n FROM events")[0]["n"]>5000
     last=db.rows("SELECT detail FROM events ORDER BY id DESC LIMIT 1")[0]["detail"]
     assert "very-private-secret" not in last and "token=hidden" not in last
-    print("PASS frozen clear scope, unified logging API, 365-day setting, no short row cap and credential redaction")
+    print("PASS frozen clear scope, unified logging API, 30-day setting, no short row cap and credential redaction")
 asyncio.run(main())

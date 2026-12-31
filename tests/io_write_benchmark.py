@@ -50,7 +50,7 @@ async def workload():
     assert db.rows("SELECT count(*) n FROM archive_records")[0]["n"]==60
     assert db.rows("SELECT count(*) n FROM archive_dirty")[0]["n"]==0
     assert sum(r["live_count"] for r in archive_store.source_rows())==60
-    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]>=60
+    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]>=(0 if hasattr(m.Engine,"_log_archive_projection") else 60)
 mode=os.getenv("BENCH_MODE","app")
 anchor=contextlib.nullcontext()
 if mode=="anchor-only":

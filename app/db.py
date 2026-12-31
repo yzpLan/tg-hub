@@ -11,33 +11,29 @@ if WORKSPACE_ID!="main":
     DATA=DATA/"accounts"/WORKSPACE_ID
     DOWNLOADS=DOWNLOADS/".pending"/WORKSPACE_ID
 DB=DATA/"hub.sqlite3"
-DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"archive_projection_minutes":5,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":365}
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":30,"archive_projection_minutes":5,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":30}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
 # Per-workspace worker state. No private records leave this process. All
 # visible reads and commit barriers share the same lock, so a WAL commit never
 # appears alongside its still-pending overlay. A bounded queue is deliberately
 # volatile; ordinary messages/logs may be lost on an abrupt process exit.
-BATCH_SECONDS=60
 BATCH_MAX=500
 BUFFER_LOCK=threading.RLock()
 buffer_active=False
 pending_records={}
 pending_events=[]
 pending_event_id=0
-pending_since=None
 
 def queued_event(c,values):
-    global pending_event_id,pending_since
+    global pending_event_id
     if len(pending_records)+len(pending_events)>=BATCH_MAX:raise RuntimeError("Ordinary write buffer full")
     if not pending_events:
         row=c.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
         pending_event_id=max(pending_event_id,int(row[0]) if row else 0)
     pending_event_id+=1
     pending_events.append((pending_event_id,*values))
-    if pending_since is None:pending_since=time.monotonic()
 
 def flush_pending(*,durable=False):
-    global pending_since
     with BUFFER_LOCK:
         if not pending_records and not pending_events:return 0
         from . import archive_store
@@ -46,13 +42,13 @@ def flush_pending(*,durable=False):
             archive_store.commit_buffer(c,pending_records.values())
             c.executemany("INSERT INTO events(id,date,level,kind,detail) VALUES(?,?,?,?,?)",pending_events)
         n=len(pending_records)+len(pending_events)
-        pending_records.clear();pending_events.clear();pending_since=None
+        pending_records.clear();pending_events.clear()
         return n
 
-def flush_due(*,now=None):
+def flush_due():
+    """Pressure-only barrier. The archive projection worker owns the shared timer."""
     with BUFFER_LOCK:
-        if pending_since is not None and ((time.monotonic() if now is None else now)-pending_since>=BATCH_SECONDS
-                or len(pending_records)+len(pending_events)>=BATCH_MAX):
+        if len(pending_records)+len(pending_events)>=BATCH_MAX:
             return flush_pending()
     return 0
 
@@ -171,9 +167,9 @@ def init(storage=True, lazy_unbound=False):
             old_retention=c.execute("SELECT value FROM settings WHERE key='automation_log_retention_days'").fetchone()
             try:legacy=json.loads(old_retention[0]) if old_retention else 30
             except (TypeError,ValueError):legacy=30
-            # The old 30-day setting was for automation only; the new unified
-            # default is 365 days. Preserve any deliberately non-default setting.
-            days=legacy if type(legacy) is int and 0<=legacy<=3650 and legacy!=30 else 365
+            # Only fill a missing unified setting. Keep a valid legacy
+            # retention value (including 0=permanent); use 30 otherwise.
+            days=legacy if type(legacy) is int and 0<=legacy<=3650 else 30
             c.execute("INSERT INTO settings VALUES('log_retention_days',?)",(json.dumps(days),))
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
         c.execute("INSERT OR IGNORE INTO settings VALUES('admin_avatar',?)",(json.dumps(""),))

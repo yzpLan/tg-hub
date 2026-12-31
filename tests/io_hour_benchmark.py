@@ -1,7 +1,7 @@
 """Simulated hour, exact projection ticks, isolated scratch data only.
 Set PROJECTION_SECONDS=2 for v1.0.2, 150 for v1.0.3, 300 for v1.0.4.
 Set CHECKPOINT_MINUTES=3 for v1.0.3+ and VERIFY_REALTIME=1.
-All modes verify identical messages, logs, and final TXT contents.
+All modes verify identical messages and final TXT contents; 1.0.7 deliberately reduces ordinary logs.
 """
 import asyncio,datetime,os,time,json
 from pathlib import Path
@@ -34,7 +34,8 @@ class Fake:
 interval=int(os.getenv("PROJECTION_SECONDS","2"))
 cp_every=int(os.getenv("CHECKPOINT_MINUTES","1"))
 counts={ch:0 for ch in chats};flushes=0
-batch_interval=int(os.getenv("BATCH_SECONDS",str(getattr(db,"BATCH_SECONDS",60))))
+shared_interval=not hasattr(db,"BATCH_SECONDS") and hasattr(m.Engine,"_log_archive_projection")
+batch_interval=interval if shared_interval else int(os.getenv("BATCH_SECONDS",str(getattr(db,"BATCH_SECONDS",60))))
 next_batch=batch_interval
 def clock_at(second):
     stamp=base+datetime.timedelta(seconds=second)
@@ -49,12 +50,13 @@ async def workload():
     def project_through(at):
         nonlocal next_tick
         global flushes,next_batch
-        if hasattr(db,"flush_pending"):
+        if hasattr(db,"flush_pending") and not shared_interval:
             while next_batch<=at:
                 clock_at(next_batch);db.flush_pending();next_batch+=batch_interval
         while next_tick<=at:
             clock_at(next_tick)
-            flushes+=a.flush(100)
+            done=a.flush(100);flushes+=done
+            if shared_interval:e._log_archive_projection(done)
             next_tick+=interval
     for minute in range(60):
         e.user.messages={}
@@ -84,11 +86,15 @@ async def workload():
         if hasattr(e,"_commit_archive_checks") and (minute%cp_every==0 or minute==59):e._commit_archive_checks(pending)
     project_through(3600)
     clock_at(3600)
-    flushes+=a.flush(100)
+    done=a.flush(100);flushes+=done
+    if shared_interval:e._log_archive_projection(done)
     assert db.rows("SELECT count(*) n FROM archive_records")[0]["n"]==420
     assert db.rows("SELECT count(*) n FROM archive_dirty")[0]["n"]==0
     assert sum(r["live_count"] for r in a.source_rows())==420
-    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]==450
+    logs=db.rows("SELECT * FROM events WHERE kind='archive'")
+    if shared_interval:
+        assert len(logs)==3600//interval and all("消息归档完成" in r["detail"] and "消息 #" not in r["detail"] for r in logs),logs
+    else:assert len(logs)==450
     assert all(r["last_id"]==(0 if hasattr(e,"_check_archive_source") else counts[r["chat"]]) for r in db.rows("SELECT * FROM sources"))
     for r in db.rows("SELECT * FROM archive_file_stats"):
         folder=db.rows("SELECT folder FROM archive_folders WHERE chat=?",(r["chat"],))[0]["folder"]
@@ -100,4 +106,4 @@ with db.runtime_wal():
     t=time.monotonic();before=io();asyncio.run(workload())
 time.sleep(2)
 after=io()
-print(json.dumps({"records":420,"events":450,"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
+print(json.dumps({"records":420,"events":db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"],"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))

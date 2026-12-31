@@ -246,13 +246,13 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0;self.dialog_cache_lock=asyncio.Lock()
-        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_checked={};self.archive_flood_until=0;self.archive_health_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.archive_summary_at=0;self.connection_log_states={}
+        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_checked={};self.archive_flood_until=0;self.archive_health_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.connection_log_states={}
         # UTC-second fence for the currently ready Telegram transport. Until
         # authorization/identity verification completes, nothing is archived.
         self.archive_live_since=None;self.archive_transport=None
         self.archive_projection_lock=asyncio.Lock();self.archive_projection_last=None;self.archive_projection_retry_at=None
     async def start(self):
-        self.tasks=[asyncio.create_task(self.buffer_loop()),asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
+        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
     async def stop(self):
         self.archive_live_since=None;self.archive_transport=None
         for t in self.tasks:t.cancel()
@@ -261,7 +261,15 @@ class Engine:
         if self.qr_task:await asyncio.gather(self.qr_task,return_exceptions=True)
         for cli in (self.user,self.bot):
             if cli:await cli.disconnect()
-        db.flush_pending()
+        try:
+            # Graceful stop projects only local records. A remaining durable
+            # dirty key is safely replayed at next startup, without Telegram.
+            done=await asyncio.to_thread(archive_store.flush,500)
+            self._log_archive_projection(done)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("Local archive projection at shutdown did not complete")
+        finally:db.flush_pending()
     def state(self):
         return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None,"folder_sync":registry.folder_status(registry.get(db.WORKSPACE_ID))}
     def client(self,name,cfg):
@@ -674,20 +682,6 @@ class Engine:
                 except asyncio.TimeoutError:pass
             except asyncio.CancelledError:raise
             except Exception as ex:db.log("archive","引用补齐异常："+type(ex).__name__,"warning");await asyncio.sleep(2)
-    async def buffer_loop(self):
-        last_warning=0
-        while True:
-            try:await asyncio.to_thread(db.flush_due)
-            except asyncio.CancelledError:raise
-            except Exception:
-                # Do not discard queued records on a disk failure. Retry with
-                # backoff; intake applies a hard queue bound.
-                if time.monotonic()-last_warning>=60:
-                    import logging
-                    logging.getLogger(__name__).warning("Ordinary archive/log buffer flush failed; will retry")
-                    last_warning=time.monotonic()
-                await asyncio.sleep(5)
-            await asyncio.sleep(1)
     @staticmethod
     def archive_projection_minutes():
         value=db.settings().get("archive_projection_minutes",ARCHIVE_PROJECTION_SECONDS//60)
@@ -704,6 +698,14 @@ class Engine:
         return now>=due
 
     @staticmethod
+    def _log_archive_projection(done):
+        files=getattr(done,"changed_files",0)
+        messages=getattr(done,"message_count",0)
+        failed=getattr(done,"failed_files",0)
+        if failed:db.log("archive",f"消息归档未完成：更新 {files} 个文件 · 涉及 {messages} 条消息 · {failed} 个文件待重试，请检查归档目录","warning")
+        elif files:db.log("archive",f"消息归档完成：更新 {files} 个文件 · 涉及 {messages} 条消息",replayable=True)
+
+    @staticmethod
     def _flush_archive_now():
         # Snapshot just the current workspace's pending keys. Any messages
         # received during this operation remain eligible for the next flush.
@@ -712,7 +714,7 @@ class Engine:
         before=keys()
         done=archive_store.flush(max(100,len(before)))
         after=keys()
-        return {"files_written":done,"files_pending":len(after),"ok":not bool(before&after)}
+        return {"files_written":int(done),"files_changed":getattr(done,"changed_files",0),"messages":getattr(done,"message_count",0),"files_pending":len(after),"ok":not bool(before&after)}
 
     async def flush_archive_now(self):
         if self.archive_projection_busy():raise UserError("归档正在处理，请稍后重试")
@@ -720,10 +722,11 @@ class Engine:
             try:result=await asyncio.to_thread(self._flush_archive_now)
             except Exception:
                 # Avoid exposing raw filesystem paths or protected content.
-                result={"files_written":0,"files_pending":archive_store.pending(),"ok":False}
+                result={"files_written":0,"files_changed":0,"messages":0,"files_pending":archive_store.pending(),"ok":False}
             if result["ok"]:
                 self.archive_projection_last=time.monotonic();self.archive_projection_retry_at=None
-                db.log("archive",f"立即归档完成：已处理 {result['files_written']} 个文件，待处理 {result['files_pending']} 个；仅同步本地已收消息")
+                if result["files_changed"]:
+                    db.log("archive",f"立即归档完成：更新 {result['files_changed']} 个文件 · 涉及 {result['messages']} 条消息；仅同步本地已收消息")
             else:
                 try:db.log("archive",f"立即归档未完成：已处理 {result['files_written']} 个文件，待处理 {result['files_pending']} 个；请检查归档目录或稍后重试","warning")
                 except Exception:
@@ -731,19 +734,28 @@ class Engine:
                     logging.getLogger(__name__).warning("Manual archive projection failed")
             return result
 
+    async def archive_retention_tick(self,now=None):
+        today=archive_store.retention_day(now)
+        if getattr(self,"archive_retention_last_day",None)==today:return False
+        count=await asyncio.to_thread(archive_store.clean_retention,today=today)
+        self.archive_retention_last_day=today
+        # Real deletions create dirty projection work. Let it run now, rather
+        # than leave expired TXT until the next normal archive interval.
+        if count:self.archive_projection_retry_at=time.monotonic()
+        return True
+
     async def archive_projection_loop(self):
-        next_clean=0;next_file_check=0
+        next_file_check=0
         while True:
             try:
-                if time.monotonic()>=next_clean:
-                    await asyncio.to_thread(archive_store.clean_retention)
-                    next_clean=time.monotonic()+1800
+                await self.archive_retention_tick()
                 if self.archive_projection_due(time.monotonic()):
                     # Recompute the deadline from the current global interval
                     # on every tick so shortening or extending takes effect
                     # without a restart. Explicit manual/history tasks flush now.
                     async with self.archive_projection_lock:
                         done=await asyncio.to_thread(archive_store.flush,100)
+                        self._log_archive_projection(done)
                         self.archive_projection_last=time.monotonic()
                         self.archive_projection_retry_at=self.archive_projection_last+2 if done>=100 else None
                 if time.monotonic()>=next_file_check:
@@ -867,25 +879,15 @@ class Engine:
                     for table in (self.archive_retry,self.archive_failures,self.archive_manual_at,self.archive_checked):
                         for chat in set(table)-ids:table.pop(chat,None)
                     interval=15 if len(active)<=5 else 60
-                    results=[]
                     for src in active:
                         if time.monotonic()<self.archive_flood_until:break
                         # Auto and manual checks share one serialization lock.
                         async with self.archive_health_lock:
-                            results.append(await self._check_archive_source(src,pending_checks=pending_checks))
+                            await self._check_archive_source(src,pending_checks=pending_checks)
                     now=time.monotonic()
                     if now>=next_commit or len(pending_checks)>=100:
                         self._commit_archive_checks(pending_checks)
                         next_commit=now+180
-                    if active and now>=self.archive_summary_at:
-                        self.archive_summary_at=now+300
-                        normal=sum(r["status"]=="recovered" for r in results)
-                        waiting=sum(r["status"]=="waiting" for r in results)
-                        abnormal=sum(r["status"]=="error" for r in results)
-                        other=len(active)-normal-waiting-abnormal
-                        detail=f"实时采集巡检 · 启用 {len(active)} 个来源 · 正常 {normal} 个 · 等待检查 {waiting} 个 · 本轮异常 {abnormal} 个"
-                        if other:detail+=f" · 未完成检查 {other} 个"
-                        db.log("archive",detail,"warning" if abnormal else "info",replayable=not abnormal)
                 elif pending_checks:
                     self._commit_archive_checks(pending_checks,replayable=False)
             except asyncio.CancelledError:

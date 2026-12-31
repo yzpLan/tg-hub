@@ -109,10 +109,12 @@ async def main():
         assert not result["ok"] and result["files_pending"]==1,result
         assert any("立即归档未完成" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE level='warning'"))
         assert (await request("/api/archive/flush-now",{}))["ok"]
-        assert (await request("/api/archive/flush-now",{}))=={"ok":True,"files_written":0,"files_pending":0}
+        result=await request("/api/archive/flush-now",{})
+        assert result=={"ok":True,"files_written":0,"files_changed":0,"messages":0,"files_pending":0}
         assert (await request("/api/settings"))["archive_projection_minutes"]==2
         assert "立即归档".encode() in await request("/static/archive.js",raw=True)
-        assert "TXT归档间隔（分钟）".encode() in await request("/static/app.js",raw=True)
+        assert "消息归档间隔（分钟）".encode() in await request("/static/app.js",raw=True)
+        assert "TXT归档间隔（分钟）".encode() not in await request("/static/app.js",raw=True)
     finally:
         server.should_exit=True
         await asyncio.wait_for(task,10)
