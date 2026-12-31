@@ -55,6 +55,7 @@ def page_jobs(status="",busy=None,page=1,page_size=20,*,max_page_size=200):
         j["kind_label"]=KINDS.get(j["kind"],j["kind"])
         j["directory"]=display_path(j["kind"] if j["kind"] in KINDS else "")
         j["display_path"]=display_path(j["path"]) if j["path"] else ""
+        j["file_state"]=db.saved_file_state(j)
         j["clearable"]=j["status"] in TERMINAL and j["id"]!=busy
     return {"items":rows,"total":total,"page":page,"page_size":page_size,"pages":pages}
 

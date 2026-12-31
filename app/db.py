@@ -1,5 +1,5 @@
-import hashlib, hmac, json, os, re, secrets, sqlite3, time, sys
-from pathlib import Path
+import hashlib, hmac, json, os, re, secrets, sqlite3, stat, time, sys
+from pathlib import Path, PurePosixPath
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -146,12 +146,36 @@ def log(kind,detail,level="info"):
 def reserve(key,kind):
     return write("INSERT OR IGNORE INTO dispatch VALUES(?,?,?,'sending','')",(key,kind,utcnow()))==1
 def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,error[:100],key))
+def saved_file_state(job):
+    """Check the current saved file without mutating historical job status.
+    Never follow symlinks or mistake an inaccessible workspace for deletion.
+    """
+    if job["status"]!="complete":return "not_applicable"
+    path=PurePosixPath(str(job["path"] or ""))
+    if path.is_absolute() or len(path.parts)!=2 or ".." in path.parts or path.parts[0]!=job["kind"] or job["kind"] not in ("files","photos","videos","audios","texts"):return "unavailable"
+    root=DOWNLOADS
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode) or root.resolve()!=root:return "unavailable"
+    except OSError:return "unavailable"
+    try:
+        folder=root/path.parts[0]
+        if not stat.S_ISDIR(folder.lstat().st_mode):return "unavailable"
+        return "present" if stat.S_ISREG((root/path).lstat().st_mode) else "unavailable"
+    except FileNotFoundError:return "missing"
+    except OSError:return "unavailable"
+
 def enqueue(account,peer,mid,kind,name="",total=0):
     jid=secrets.token_hex(12); now=utcnow()
     with conn() as c:
         c.execute("INSERT OR IGNORE INTO jobs(id,account,peer,mid,kind,name,status,total,created,updated) VALUES(?,?,?,?,?,?,'queued',?,?,?)",(jid,account,str(peer),mid,kind,name,total,now,now))
         c.execute("UPDATE jobs SET status='queued',error='',updated=? WHERE account=? AND peer=? AND mid=? AND kind=? AND status='cancelled'",(now,account,str(peer),mid,kind))
-        return dict(c.execute("SELECT * FROM jobs WHERE account=? AND peer=? AND mid=? AND kind=?",(account,str(peer),mid,kind)).fetchone())
+        r=c.execute("SELECT * FROM jobs WHERE account=? AND peer=? AND mid=? AND kind=?",(account,str(peer),mid,kind)).fetchone()
+        # An explicit repeat download may restore a missing saved file.
+        # A completed record with an inaccessible/uncertain path is not reset.
+        if saved_file_state(r)=="missing":
+            c.execute("UPDATE jobs SET status='queued',name=?,bytes=0,total=?,path='',sha256='',error='',updated=? WHERE id=? AND status='complete'",(name,total,now,r["id"]))
+            r=c.execute("SELECT * FROM jobs WHERE id=?",(r["id"],)).fetchone()
+        return dict(r)
 def set_job(jid,**values):
     allowed={"status","bytes","total","name","path","sha256","error","attempts"}
     assert set(values)<=allowed
@@ -169,6 +193,9 @@ def enqueue_link(info,owner=0):
         # Cancelled ordinary file downloads can be submitted again.
         if r["status"]=="cancelled":
             c.execute("UPDATE jobs SET status='queued',error='',updated=? WHERE id=?",(now,r["id"]))
+            c.execute("UPDATE link_jobs SET info=?,owner=? WHERE job_id=?",(json.dumps(info,ensure_ascii=False),int(owner or 0),r["id"]))
+        elif saved_file_state(r)=="missing":
+            c.execute("UPDATE jobs SET status='queued',name=?,bytes=0,total=?,path='',sha256='',error='',updated=? WHERE id=? AND status='complete'",(info["name"],info["size"],now,r["id"]))
             c.execute("UPDATE link_jobs SET info=?,owner=? WHERE job_id=?",(json.dumps(info,ensure_ascii=False),int(owner or 0),r["id"]))
         return dict(c.execute("SELECT * FROM jobs WHERE id=?",(r["id"],)).fetchone())
 def link_job(jid):
