@@ -1,6 +1,6 @@
 services:
   tg-hub:
-    image: ${TG_HUB_IMAGE:-ghcr.io/yzplan/tg-hub:beta}
+    image: ${TG_HUB_IMAGE:-ghcr.io/yzplan/tg-hub:latest}
     user: "${PUID:-1000}:${PGID:-1001}"
     environment:
       TZ: "${TZ:-Asia/Shanghai}"

@@ -35,7 +35,9 @@ def init(storage=True, lazy_unbound=False):
         row=get(WORKSPACE_ID)
         create_dirs=bool(row and row["folder"])
     if create_dirs:
-        for name in ["files","photos","videos","audios","texts"]:ensure_download_kind(name)
+        from app.workspaces import ACTIVE_DOWNLOAD_KINDS,prune_empty_legacy_texts
+        for name in ACTIVE_DOWNLOAD_KINDS:ensure_download_kind(name)
+        prune_empty_legacy_texts(DOWNLOADS)
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript("""

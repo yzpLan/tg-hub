@@ -98,6 +98,8 @@ try:
     assert request("/api/workspaces")[1]["label"]=="第二账号"
 finally:stop(p)
 # Offline migration of preexisting logs and downloads, then launch as on upgrade.
+db.ensure_download_kind("texts") # old empty directory: removable
+(dm.ensure_download_kind("texts")/"legacy.txt").write_text("legacy text")
 reg.claim_user("main",{"id":"1001","username":"firstuser","name":"First"})
 reg.claim_user(wid,{"id":"1002","username":"","name":"兰"})
 assert reg.get(wid)["folder"]=="兰 [1002]"
@@ -124,6 +126,9 @@ for d,a in ((db,archive_store),(dm,am)):
         assert a.missing_count()==0
     finally:gone.rename(live)
 assert "firstuser [1001]" in str(archive_store.ROOT) and "user [1002]" in str(am.ROOT)
+assert not (db.DOWNLOADS/"texts").exists()
+assert (dm.DOWNLOADS/"texts"/"legacy.txt").read_text()=="legacy text"
+assert all((db.DOWNLOADS/k).is_dir() for k in reg.ACTIVE_DOWNLOAD_KINDS)
 assert not (reg.base_paths()[1]/".pending").exists()
 assert not (reg.base_paths()[0]/".pending").exists()
 # A collision must never merge or overwrite files on either mount.
@@ -141,6 +146,8 @@ try:
     assert request("/api/workspaces")[1]["user_id"]=="1002"
     assert request("/api/workspaces")[1]["folder"]=="兰 [1002]"
     assert (dr/"兰 [1002]"/"files"/"existing.txt").is_file()
+    assert (dr/"兰 [1002]"/"texts"/"legacy.txt").read_text()=="legacy text"
+    assert not (dr/"firstuser [1001]"/"texts").exists()
     assert len(list((ar/"兰 [1002]"/"live").rglob("*.txt")))==1
     assert not (ar/"user [1002]").exists() and not (dr/"user [1002]").exists()
     assert request("/api/archive/info")["directory"].endswith("firstuser [1001]")

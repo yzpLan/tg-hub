@@ -8,7 +8,8 @@ from app import db as main_db
 
 PRIMARY="main"
 GLOBAL_KEYS=("timezone","archive_default_retention","max_file_mib","automation_log_retention_days","log_retention_days")
-DOWNLOAD_KINDS=("files","photos","videos","audios","texts")
+ACTIVE_DOWNLOAD_KINDS=("files","photos","videos","audios")
+DOWNLOAD_KINDS=(*ACTIVE_DOWNLOAD_KINDS,"texts")
 ARCHIVE_KINDS=("live","history")
 MAX_WORKSPACES=12
 class WorkspaceError(Exception):pass
@@ -232,6 +233,13 @@ def prune_empty_pending(wid):
                 p.rmdir()
             except OSError:pass
 
+def prune_empty_legacy_texts(root):
+    """Legacy text downloads stay available; only remove an empty category."""
+    p=root/"texts"
+    try:
+        if not p.is_symlink() and p.resolve()==p:p.rmdir()
+    except OSError:pass
+
 def move_storage(wid,db_mod,archives_mod):
     """Complete an idempotent migration before the bound account may run.
     Move only known TG Hub directories; never overwrite another destination.
@@ -249,6 +257,7 @@ def move_storage(wid,db_mod,archives_mod):
     newa,newd=ar/expected,dr/expected
     with archives_mod.LOCK:
         if archives_mod.ROOT==newa and db_mod.DOWNLOADS==newd:
+            prune_empty_legacy_texts(newd)
             prune_empty_pending(wid)
             return
         moves=[]
@@ -259,12 +268,15 @@ def move_storage(wid,db_mod,archives_mod):
                 for kind in kinds:
                     src,dst=srcbase/kind,dstbase/kind
                     if src.is_symlink() or dst.is_symlink():raise WorkspaceError("数据目录不能使用符号链接")
+                    if kind=="texts":
+                        prune_empty_legacy_texts(srcbase);prune_empty_legacy_texts(dstbase)
                     if src.exists() and dst.exists():raise WorkspaceError("旧数据与账号目录同时存在，拒绝覆盖")
                     if src.exists():
                         if not src.is_dir():raise WorkspaceError("旧目录异常")
                         src.rename(dst);moves.append((dst,src))
-                    else:dst.mkdir(mode=0o700,exist_ok=True)
+                    elif kind!="texts":dst.mkdir(mode=0o700,exist_ok=True)
             archives_mod.ROOT=newa;db_mod.DOWNLOADS=newd
+            prune_empty_legacy_texts(newd)
             prune_empty_pending(wid)
         except BaseException:
             for dst,src in reversed(moves):dst.rename(src)
