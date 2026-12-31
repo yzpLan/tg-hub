@@ -1,5 +1,7 @@
 """Simulated hour, exact projection ticks, isolated scratch data only.
-Set PROJECTION_SECONDS=2 for v1.0.2, 150 for candidate; CHECKPOINT_MINUTES=3 for candidate.
+Set PROJECTION_SECONDS=2 for v1.0.2, 150 for v1.0.3, 300 for v1.0.4.
+Set CHECKPOINT_MINUTES=3 for v1.0.3+ and VERIFY_REALTIME=1.
+All modes verify identical messages, logs, and final TXT contents.
 """
 import asyncio,datetime,os,time,json
 from pathlib import Path
@@ -7,6 +9,14 @@ from types import SimpleNamespace as NS
 from app import db,archive_store as a,engine as m
 assert str(db.DATA).startswith("/bench/") and not db.DB.exists()
 db.init()
+# Check actual transaction policy of the image/source under test, without
+# changing any settings. Prior release versions expose only the FULL default.
+import inspect
+low_write=False
+with db.conn() as c:assert c.execute("PRAGMA synchronous").fetchone()[0]==2
+if "replayable" in inspect.signature(db.conn).parameters:
+    with db.conn(replayable=True) as c:low_write=c.execute("PRAGMA synchronous").fetchone()[0]==1
+if os.getenv("EXPECT_REPLAYABLE_NORMAL"):assert low_write
 base=datetime.datetime.now(datetime.timezone.utc).replace(hour=5,minute=0,second=0,microsecond=0)
 generation=(base-datetime.timedelta(hours=1)).isoformat()
 chats=[str(-1007000000000-i) for i in range(14)]
@@ -80,4 +90,4 @@ with db.runtime_wal():
     t=time.monotonic();before=io();asyncio.run(workload())
 time.sleep(2)
 after=io()
-print(json.dumps({"records":420,"events":450,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
+print(json.dumps({"records":420,"events":450,"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))

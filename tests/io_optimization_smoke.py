@@ -158,3 +158,122 @@ async def checkpoint_qa():
     assert checkpoint_row()["last_id"]==0 and checkpoint_row()["last_checked_at"]==""
 asyncio.run(checkpoint_qa())
 print("PASS: realtime counts before TXT, concurrent dirty generation, crash pending replay and generation-scoped checkpoint batching")
+
+# The public default is selective WAL NORMAL only on explicitly replayable
+# transactions; there is no configuration mode or migration setting.
+# Inspect actual PRAGMA values, not merely a caller's flag.
+from contextlib import contextmanager
+assert not ({"archive_low_write","archive_projection_seconds"}&db.settings().keys())
+with db.conn() as c:assert c.execute("PRAGMA synchronous").fetchone()[0]==2
+with db.conn(replayable=True) as c:assert c.execute("PRAGMA synchronous").fetchone()[0]==1
+
+actual_conn=db.conn
+modes=[]
+@contextmanager
+def traced_conn(*args,**kwargs):
+    with actual_conn(*args,**kwargs) as c:
+        modes.append(c.execute("PRAGMA synchronous").fetchone()[0])
+        yield c
+def verify_modes(fn,normal=False):
+    modes.clear();value=fn()
+    assert modes and all(x in (1,2) for x in modes),modes
+    assert (1 in modes)==normal,(fn,modes)
+    return value
+
+chat3="-100700001003";generation=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat3,"QA low write",generation))
+with patch.object(db,"conn",traced_conn),db.runtime_wal():
+    def msg(mid,method="event",replayable=True,scope="live",text="QA message"):
+        return store.put(scope,"qa-history" if scope=="history" else "",chat3,"QA low write",mid,datetime.now(timezone.utc),"QA",text,"texts",require_enabled=scope=="live",generation=generation,ingest_method=method,replayable=replayable)
+    assert verify_modes(lambda:msg(1),normal=True)
+    assert store.has_live(chat3,1)
+    assert verify_modes(lambda:msg(2,"catchup"),normal=True)
+    # History and edit paths cannot set NORMAL even if passed an unsafe flag.
+    assert verify_modes(lambda:msg(3,"catchup",scope="history"))
+    verify_modes(lambda:msg(1,"edit",text="QA edited"))
+    verify_modes(lambda:msg(4,"catchup",replayable=False))
+    verify_modes(lambda:db.log("archive","QA routine",replayable=True),normal=True)
+    for level in ("warning","error"):
+        verify_modes(lambda level=level:db.log("archive","QA important",level,replayable=True))
+    for kind in ("config","auth","account","forward","schedule","download","maintenance","system"):
+        verify_modes(lambda kind=kind:db.log(kind,"QA critical",replayable=True))
+    with actual_conn(replayable=True) as c:
+        try:db.log("archive","must not be NORMAL","warning",connection=c)
+        except RuntimeError:pass
+        else:raise AssertionError("warning accepted in NORMAL connection")
+    verify_modes(lambda:db.save_settings({"max_file_mib":123}))
+    verify_modes(lambda:db.new_session())
+    assert verify_modes(lambda:db.reserve("qa:normal-mode-test","schedule"))
+    verify_modes(lambda:db.finish("qa:normal-mode-test","sent"))
+    verify_modes(lambda:db.enqueue("user",chat3,42,"files","qa.dat"))
+    assert verify_modes(lambda:store.delete_live_message(chat3,2))==1
+    verify_modes(lambda:store.flush(100))
+    # A durable pending reply can be retried if its background enrichment
+    # rolls back; it cannot create a new record.
+    assert store.put("live","",chat3,"QA low write",5,datetime.now(timezone.utc),"QA","reply","texts",reply_id=999,reply_state="pending",require_enabled=True,generation=generation,ingest_method="event",replayable=True)
+    pending=next(x for x in store.pending_replies() if x["chat"]==chat3)
+    assert verify_modes(lambda:store.finish_reply(pending,"resolved","QA","resolved reply"),normal=True)
+    assert verify_modes(lambda:store.clear_live(chat3))>=1
+
+# Process-only abrupt termination leaves committed WAL transactions readable.
+# This is not a power-loss test; WAL NORMAL can lose unsynced transactions
+# when the operating system or storage loses power.
+code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat3)+",'QA low write',99,datetime.now(timezone.utc),'QA','NORMAL committed','texts',require_enabled=True,generation="+repr(generation)+",ingest_method='event',replayable=True)\n os._exit(0)\n"
+subprocess.run([sys.executable,"-c",code],check=True)
+assert store.has_live(chat3,99)
+assert any("消息 #99" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE kind='archive'"))
+assert store.pending()>0 and store.flush(100)>0
+
+# Exercise the actual manual and automatic catch-up entry points with their
+# real transaction choices. The fake Telegram client never touches network.
+async def mode_qa():
+    chat4="-100700001004"
+    db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat4,"QA mode entry",generation))
+    e=m.Engine();e.user=Fake();e.user_status="已连接"
+    def mk(mid):
+        return NS(id=mid,date=datetime.now(timezone.utc),raw_text="QA real entry",sender_id=100,noforwards=False,out=False)
+    def row():return db.rows("SELECT * FROM sources WHERE chat=?",(chat4,))[0]
+    with patch.object(db,"conn",traced_conn),db.runtime_wal():
+        modes.clear();await e.on_user(NS(message=mk(1),chat_id=int(chat4),chat=NS(noforwards=False)))
+        assert 1 in modes and store.has_live(chat4,1)
+        e.user.messages=[mk(1),mk(2)]
+        modes.clear();r=await e._catchup_source(row(),pending_checks=[])
+        assert r["ok"] and r["added"]==1 and 1 in modes
+        e.user.messages=[mk(3)]
+        modes.clear();r=await e.retry_archive_source(chat4)
+        assert r["ok"] and r["added"]==1 and modes and set(modes)=={2},modes
+        # The recovery and warning paths are never NORMAL.
+        e.user.entity.noforwards=True
+        modes.clear();r=await e._catchup_source(row(),pending_checks=[])
+        assert not r["ok"] and modes and set(modes)=={2},modes
+        e.user.entity.noforwards=False
+        e.archive_retry.clear()
+        e.user.messages=[mk(4)]
+        modes.clear();r=await e._catchup_source(row(),pending_checks=[])
+        assert r["ok"] and r["added"]==1 and modes and set(modes)=={2},modes
+        pending=[(4,db.utcnow(),chat4,generation)]
+        verify_modes(lambda:e._commit_archive_checks(pending),normal=True)
+        verify_modes(lambda:e._commit_archive_checks([(4,db.utcnow(),chat4,generation)],replayable=False))
+asyncio.run(mode_qa())
+
+# Actual projection loop uses the fixed 5-minute interval, while a full
+# backlog batch is drained promptly. No mutable user setting controls it.
+async def interval_qa():
+    e=m.Engine();ticks=[0];projected=[]
+    times=iter((299,300,301,302,601,602))
+    async def run_thread(fn,*args,**kwargs):return fn(*args,**kwargs)
+    async def sleep(seconds):
+        try:ticks[0]=next(times)
+        except StopIteration:raise asyncio.CancelledError
+    def projection(limit):
+        projected.append(ticks[0])
+        return 100 if ticks[0]==300 else 1
+    fake_time=NS(monotonic=lambda:ticks[0])
+    fake_asyncio=NS(to_thread=run_thread,sleep=sleep,CancelledError=asyncio.CancelledError)
+    with patch.object(m,"time",fake_time),patch.object(m,"asyncio",fake_asyncio),patch.object(store,"clean_retention",lambda:0),patch.object(store,"refresh_file_presence",lambda:0),patch.object(store,"flush",projection):
+        try:await e.archive_projection_loop()
+        except asyncio.CancelledError:pass
+    assert m.ARCHIVE_PROJECTION_SECONDS==300
+    assert projected==[0,300,302,602],projected
+asyncio.run(interval_qa())
+print("PASS: default selective WAL NORMAL, critical FULL paths, manual recovery, process crash replay, and five-minute TXT projection")

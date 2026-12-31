@@ -14,13 +14,16 @@ DB=DATA/"hub.sqlite3"
 DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":7,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":365}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
 @contextmanager
-def conn():
+def conn(*,replayable=False):
+    # FULL remains the default for every caller. Only explicitly classified
+    # replayable routine archive transactions may use WAL NORMAL, never OFF.
     c=sqlite3.connect(DB,timeout=10)
-    c.row_factory=sqlite3.Row
-    c.execute("PRAGMA busy_timeout=10000")
-    c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA synchronous=FULL")
     try:
+        c.row_factory=sqlite3.Row
+        c.execute("PRAGMA busy_timeout=10000")
+        c.execute("PRAGMA foreign_keys=ON")
+        normal=replayable and c.execute("PRAGMA journal_mode").fetchone()[0].lower()=="wal"
+        c.execute("PRAGMA synchronous="+("NORMAL" if normal else "FULL"))
         yield c
         c.commit()
     except BaseException:
@@ -31,7 +34,8 @@ def conn():
 def runtime_wal():
     """Keep an idle WAL connection alive for the worker lifespan.
 
-    All operations retain their own connection/transaction and FULL sync.
+    Each operation retains its own connection/transaction. Critical writes
+    default to FULL; explicitly replayable archive writes use WAL NORMAL.
     SQLite normally checkpoints and deletes the WAL at the last close;
     especially on copy-on-write filesystems repeated close/open cycles
     amplify small writes. The idle anchor never holds a read transaction.
@@ -207,15 +211,21 @@ def safe_log_detail(value,limit=1200):
     text=re.sub(r"(?i)(https?://[^\s?#]+)[?#][^\s]+",r"\1?[参数已隐藏]",text)
     return text[:limit]
 
-def log(kind,detail,level="info",*,connection=None):
+def log(kind,detail,level="info",*,connection=None,replayable=False):
     # Keep visible application logs by date via daily maintenance, not an
     # arbitrary short row cap. Avoid per-message/progress log spam in callers.
     if level not in ("info","warning","error"):level="info"
     values=(utcnow(),level,str(kind)[:60],safe_log_detail(detail))
     sql="INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)"
-    if connection is not None:connection.execute(sql,values)
+    eligible=level=="info" and kind=="archive"
+    if connection is not None:
+        # Warnings/errors and non-archive audit records must not be added
+        # to a NORMAL transaction by an accidental future caller.
+        if not eligible and connection.execute("PRAGMA synchronous").fetchone()[0]<2:
+            raise RuntimeError("Critical log requires FULL sync")
+        connection.execute(sql,values)
     else:
-        with conn() as c:c.execute(sql,values)
+        with conn(replayable=replayable and eligible) as c:c.execute(sql,values)
 def reserve(key,kind):
     return write("INSERT OR IGNORE INTO dispatch VALUES(?,?,?,'sending','')",(key,kind,utcnow()))==1
 def finish(key,status,error=""):write("UPDATE dispatch SET status=?,error=? WHERE key=?",(status,safe_log_detail(error,600),key))

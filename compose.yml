@@ -1,6 +1,6 @@
 services:
   tg-hub:
-    image: tg-hub:1.0.3
+    image: tg-hub:1.0.4
     build: .
     container_name: tg-hub
     user: "${PUID:-1000}:${PGID:-1001}"

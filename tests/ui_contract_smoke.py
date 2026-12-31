@@ -18,6 +18,15 @@ async def main():
     assert data["total"]==1 and "qa" in data["modules"]
     settings=await web.get_settings()
     assert settings["automation_log_retention_days"]==30 and settings["log_retention_days"]==365
+    assert not ({"archive_low_write","archive_projection_seconds"}&settings.keys())
+    from pathlib import Path
+    static=Path(__file__).resolve().parents[1]/"static"
+    archive_js=(static/"archive.js").read_text()
+    assert "网页记录即时可查，TXT 约每 5 分钟同步" in archive_js
+    assert "突然断电或系统崩溃可能丢失近期未落盘" in archive_js
+    assert 'class="info-strip"><strong>实时归档：' in archive_js
+    system_js=(static/"app.js").read_text()
+    assert "archive_low_write" not in system_js and "archive_projection_seconds" not in system_js
     import os
     original=os.environ.get("TZ")
     os.environ["TZ"]="UTC"

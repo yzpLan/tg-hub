@@ -126,6 +126,7 @@ def regex_match(pattern,text):
 # Controlled diagnostics: never log raw exception repr, Telegram bodies, signed
 # URLs, cookies, credentials, or command text. Names/IDs are useful metadata
 # but may contain secrets or control characters; sanitize before publishing.
+ARCHIVE_PROJECTION_SECONDS = 300
 ARCHIVE_PROTECTED = "会话已开启内容保护，无法采集；解除限制后再重试"
 ARCHIVE_NOT_MEMBER = "当前账号未加入此会话或已被移除，请检查会话权限"
 ARCHIVE_INACCESSIBLE = "当前账号无法访问会话，请检查会话权限或来源 ID"
@@ -536,7 +537,7 @@ class Engine:
         else:jobs=[db.enqueue("user",v["peer"],v["mid"],x["kind"],x["name"],x["size"]) for x in items]
         for j in jobs:download_queue.job_log_submission(j,"机器人" if owner else "网页")
         return jobs
-    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method="",entity=None,started_at=None):
+    async def record(self,msg,chat,title,scope="live",batch="",require_enabled=False,generation=None,ingest_method="",entity=None,started_at=None,*,replayable=False):
         if started_at is None:started_at=time.monotonic()
         if restricted(msg,entity):return None
         kindlist=kinds(msg)
@@ -566,7 +567,7 @@ class Engine:
                             reply_sender,reply_text=self.reply_content(parent)
                     except errors.FloodWaitError as ex:self.reply_retry_at=time.monotonic()+max(60,ex.seconds)
                     except Exception:pass
-        result=archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,reply_id,require_enabled,generation,ingest_method,link,reply_sender,reply_text,reply_state,started_at)
+        result=archive_store.put(scope,batch,chat,title,msg.id,msg.date,s,msg.raw_text or "",media,name,size,reply_id,require_enabled,generation,ingest_method,link,reply_sender,reply_text,reply_state,started_at,replayable=replayable)
         if reply_state=="pending" and result is not None:self.reply_wakeup.set()
         return result
     def reply_content(self,parent):
@@ -628,12 +629,13 @@ class Engine:
                     await asyncio.to_thread(archive_store.clean_retention)
                     next_clean=time.monotonic()+1800
                 if time.monotonic()>=next_projection:
-                    # SQLite FULL commits already hold durable, searchable
-                    # records and logs. Coalesce derived TXT snapshots only;
-                    # the persistent dirty queue safely replays after an
-                    # abrupt exit. Manual/history tasks can still flush now.
+                    # Searchable SQLite records and logs commit independently
+                    # of TXT. Routine WAL NORMAL transactions may roll back
+                    # after power loss; the surviving dirty queue replays.
+                    # Atomic file replacement and derived index commits retain
+                    # full synchronization. Manual/history tasks flush now.
                     done=await asyncio.to_thread(archive_store.flush,100)
-                    next_projection=time.monotonic()+(2 if done>=100 else 150)
+                    next_projection=time.monotonic()+(2 if done>=100 else ARCHIVE_PROJECTION_SECONDS)
                 if time.monotonic()>=next_file_check:
                     next_file_check=time.monotonic()+30
                     await asyncio.to_thread(archive_store.refresh_file_presence)
@@ -676,9 +678,9 @@ class Engine:
             db.log("archive",f"{source_log_label(current)} · 补齐异常：{detail} · 自动重试约 {max(1,int(due-now))} 秒后","warning")
             self.archive_failures[chat]["last_log"]=now
         return self._archive_result("error",detail,retry_after=max(1,int(due-now)))
-    def _commit_archive_checks(self,pending):
+    def _commit_archive_checks(self,pending,*,replayable=True):
         if not pending:return
-        with db.conn() as c:
+        with db.conn(replayable=replayable) as c:
             c.executemany("UPDATE sources SET last_id=MAX(last_id,?),last_checked_at=MAX(last_checked_at,?) WHERE chat=? AND enabled=1 AND archive_started_at=? AND last_error=''",pending)
         pending.clear()
     async def _catchup_source(self,src,manual=False,pending_checks=None):
@@ -721,11 +723,13 @@ class Engine:
                 if restricted(msg,ent) or (cutoff and archive_store.day_for(msg.date,tz)<cutoff) or (current["keyword"] and current["keyword"].lower() not in (msg.raw_text or "").lower()):
                     skipped+=1
                 else:
-                    saved=await self.record(msg,chat,current["title"],require_enabled=True,generation=generation,ingest_method="catchup",entity=ent)
+                    saved=await self.record(msg,chat,current["title"],require_enabled=True,generation=generation,ingest_method="catchup",entity=ent,replayable=not (manual or recovering or current["last_error"]))
                     if saved is True:added+=1
                     elif saved is False:existing+=1
                     else:skipped+=1
-                # Each accepted message was already committed with FULL sync.
+                # Each accepted message was already committed in SQLite.
+                # WAL NORMAL retains consistency for ordinary archive intake,
+                # though recent unsynced transactions may roll back on power loss.
                 # A lagging checkpoint is safe: interrupted scans replay and
                 # deduplicate. Publish the high-water mark only after the scan.
                 highwater=max(highwater,int(msg.id))
@@ -749,7 +753,9 @@ class Engine:
                 # errors, manual checks, new catch-up data or related logs.
                 pending_checks.append((highwater,checked_at,chat,generation))
             elif manual or recovering or current["last_error"] or scanned or due:
-                with db.conn() as c:
+                # Routine healthy catch-up and its INFO summary can be
+                # replayed; manual/error recovery changes remain FULL.
+                with db.conn(replayable=not (manual or recovering or current["last_error"])) as c:
                     if not c.execute("UPDATE sources SET last_id=MAX(last_id,?),last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(highwater,checked_at,chat,generation)).rowcount:
                         return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
                     if manual or recovering or added:
@@ -809,18 +815,18 @@ class Engine:
                         detail=f"实时采集巡检 · 启用 {len(active)} 个来源 · 正常 {normal} 个 · 等待重试 {waiting} 个 · 本轮异常 {abnormal} 个"
                         if other:detail+=f" · 未完成检查 {other} 个"
                         detail+=f" · 本轮扫描 {scanned} 条 · 补齐新增 {added} 条"
-                        db.log("archive",detail,"warning" if abnormal else "info")
+                        db.log("archive",detail,"warning" if abnormal else "info",replayable=not abnormal)
                 elif pending_checks:
-                    self._commit_archive_checks(pending_checks)
+                    self._commit_archive_checks(pending_checks,replayable=False)
             except asyncio.CancelledError:
-                try:self._commit_archive_checks(pending_checks)
+                try:self._commit_archive_checks(pending_checks,replayable=False)
                 except Exception:pass # committed messages survive; replay old checkpoint
                 raise
             except Exception as ex:db.log("archive","实时补齐循环异常："+diagnostic_reason(ex)+"（"+diagnostic_type(ex)+"）","warning")
             try:
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
-                try:self._commit_archive_checks(pending_checks)
+                try:self._commit_archive_checks(pending_checks,replayable=False)
                 except Exception:pass # committed messages survive; replay old checkpoint
                 raise
     async def on_user(self,event):
@@ -838,7 +844,7 @@ class Engine:
         if restricted(msg,event.chat) or (src and archive_source_blocked(src[0])):return
         if src and (not src[0]["keyword"] or src[0]["keyword"].lower() in (msg.raw_text or "").lower()):
             try:
-                await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event",entity=event.chat,started_at=started_at)
+                await self.record(msg,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="event",entity=event.chat,started_at=started_at,replayable=True)
             except asyncio.CancelledError:raise
             except Exception as ex:
                 self._archive_failure(src[0],ex,from_event=True)

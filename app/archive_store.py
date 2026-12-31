@@ -148,7 +148,7 @@ def live_event_log(c,chat,title,mid,kind,action,lag=None,processing=None):
     if processing is not None:detail+=f" · 本地处理 {processing} ms"
     c.execute("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",(db.utcnow(),"info","archive",db.safe_log_detail(detail)))
 
-def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text="",reply_state="",started_at=None):
+def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text="",reply_state="",started_at=None,*,replayable=False):
     chat=str(chat)
     if scope=="live":batch=""
     if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
@@ -156,7 +156,9 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
     day=day_for(stamp)
     if reply_sender or reply_text:reply_state="resolved"
     values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state)
-    with db.conn() as c:
+    # New live intake and routine automatic catch-up only. Edits, history,
+    # manual maintenance, deletion and other paths remain FULL.
+    with db.conn(replayable=replayable and scope=="live" and ingest_method in ("event","catchup")) as c:
         c.execute("BEGIN IMMEDIATE")
         if require_enabled:
             row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
@@ -207,7 +209,9 @@ def pending_replies(limit=12):
 
 def finish_reply(job,state,sender="",body="",delay=0):
     """Only enrich the still-existing exact record; never create or resurrect it."""
-    with db.conn() as c:
+    # A rolled-back background enrichment leaves its durable pending job
+    # eligible for replay. It cannot revive deleted or hidden records.
+    with db.conn(replayable=True) as c:
         c.execute("BEGIN IMMEDIATE")
         key=(str(job["chat"]),job["mid"],job["reply_id"])
         where="""scope='live' AND batch='' AND chat=? AND mid=? AND reply_id=? AND reply_state='pending'

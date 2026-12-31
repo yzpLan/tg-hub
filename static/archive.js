@@ -45,7 +45,7 @@ function archiveModal(title,body,action,handler,danger=false){
  d.showModal();return d;
 }
 async function archive(n){
- if(!put(n,'<div class="archive-tabs" role="tablist" aria-label="聊天归档">'+ARCHIVE_TABS.map(([key,name])=>'<button role="tab" aria-selected="'+(key===archiveTab)+'" data-archive-tab="'+key+'" class="'+(key===archiveTab?"active":"")+'">'+esc(name)+'</button>').join("")+'</div><div id="archive-body"></div>'))return;
+ if(!put(n,'<div class="archive-tabs" role="tablist" aria-label="聊天归档">'+ARCHIVE_TABS.map(([key,name])=>'<button role="tab" aria-selected="'+(key===archiveTab)+'" data-archive-tab="'+key+'" class="'+(key===archiveTab?"active":"")+'">'+esc(name)+'</button>').join("")+'</div><div class="info-strip"><strong>实时归档：网页记录即时可查，TXT 约每 5 分钟同步。</strong> 突然断电或系统崩溃可能丢失近期未落盘的普通归档和信息日志；仍可访问的 Telegram 消息会尝试补齐，已删除或受限消息不保证恢复。</div><div id="archive-body"></div>'))return;
  bindButtons("[data-archive-tab]",d=>navigate("archive",d.archiveTab));
  const body=$("#archive-body");
  if(archiveTab==="sources")await archiveSources(n,body);
