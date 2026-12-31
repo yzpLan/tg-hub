@@ -47,4 +47,12 @@ assert r["cleared"]==0 and r["skipped"]==1 and p.is_symlink() and saved.is_file(
 # Re-enqueuing a cleared record is allowed without touching its saved file.
 new=db.enqueue("user","-100123",1,"files","keep.apk",5)
 assert new["id"]!=complete and saved.read_bytes()==b"saved"
-print("PASS download details, source privacy, terminal-only bulk cleanup, busy/active protections, temporary file safety and saved file preservation")
+for mid in range(1000,1530):job(mid,"complete")
+first=q.page_jobs("complete",page=1,page_size=100)
+last=q.page_jobs("complete",page=999,page_size=100)
+assert first["total"]==530 and first["pages"]==6 and len(first["items"])==100
+assert last["page"]==6 and len(last["items"])==30
+all_ids=[row["id"] for page in range(1,7) for row in q.page_jobs("complete",page=page,page_size=100)["items"]]
+assert len(all_ids)==len(set(all_ids))==530
+assert q.page_jobs("paused")["total"]==1
+print("PASS download details, exact paginated counts over 500 jobs, source privacy, terminal-only bulk cleanup, busy/active protections, temporary file safety and saved file preservation")

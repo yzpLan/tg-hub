@@ -1,5 +1,6 @@
 import asyncio, types, tempfile, os, json
 from types import SimpleNamespace as N
+from datetime import datetime, timezone
 from pathlib import Path
 from app import db,engine as m,web,link_tasks,link_download
 from telethon import types as t
@@ -19,6 +20,31 @@ async def main():
  r=db.rows("select * from jobs where id=?",(j["id"],))[0]
  assert r["status"]=="complete" and (db.DOWNLOADS/r["path"]).read_bytes()==body
  assert (await web.queue(web.DownloadRequest(id=v["id"],kinds=["files"])))["jobs"][0]["id"]==j["id"]
+ # Comment IDs are resolved in the linked chat, never in the channel.
+ assert m.parse_message_link("https://t.me/qa_release/120?comment=452")==("qa_release",120,452)
+ assert m.parse_message_link("https://t.me/c/12345/120?single&comment=452")==(-10012345,120,452)
+ for u in ("https://t.me/qa_release/120?comment=0","https://t.me/qa_release/120?comment=3&comment=4"):
+  try:m.parse_message_link(u)
+  except m.UserError:pass
+  else:raise AssertionError(u)
+ channel=t.Channel(id=12345,title="channel",photo=t.ChatPhotoEmpty(),date=datetime.now(timezone.utc),broadcast=True,access_hash=1)
+ group=t.Channel(id=54321,title="discussion",photo=t.ChatPhotoEmpty(),date=datetime.now(timezone.utc),megagroup=True,access_hash=2)
+ msg=N(id=452,peer_id=t.PeerChannel(54321),raw_text="",document=True,file=N(name="comment.apk",size=5))
+ class FakeUser:
+  async def get_entity(self,peer):return channel if peer=="qa_release" else group
+  async def __call__(self,req):
+   assert req.msg_id==120 and req.min_id==451 and req.max_id==453
+   return N(messages=[msg],chats=[group])
+  async def get_messages(self,ent,ids):
+   assert ent is group and ids==452
+   return msg
+ fake=FakeUser();e.require_user=lambda:fake
+ comment=await e.inspect("https://t.me/qa_release/120?comment=452")
+ assert comment["peer"]==str(m.utils.get_peer_id(group)) and comment["mid"]==452 and comment["items"][0]["name"]=="comment.apk"
+ msg.id=453
+ try:await e.inspect("https://t.me/qa_release/120?comment=452")
+ except m.UserError:pass
+ else:raise AssertionError("wrong comment accepted")
  # Plain text ignored. A link preview image is not considered an attachment.
  assert m.download_kinds(N(raw_text="plain text"))==[]
  assert m.download_kinds(N(raw_text="web",media=t.MessageMediaWebPage(webpage=t.WebPageEmpty(id=1)),photo=True))==[]

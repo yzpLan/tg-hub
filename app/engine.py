@@ -1,12 +1,12 @@
 import asyncio, base64, hashlib, io, json, os, re, secrets, shutil, time, threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit,parse_qsl
 from zoneinfo import ZoneInfo
 import qrcode
 import regex as safe_regex
 from croniter import croniter
-from telethon import TelegramClient, events, Button, types, utils, errors
+from telethon import TelegramClient, events, Button, types, utils, errors, functions
 from . import db, archive_store, link_download, link_tasks, download_queue
 from .version import VERSION
 from app import workspaces as registry
@@ -38,16 +38,31 @@ def source_ref(value):
     if len(parts)==1 and not parts[0].startswith("+") and parts[0]!="joinchat":return peer_ref(parts[0])
     raise UserError("请粘贴已加入会话里的消息链接，不支持自动加入邀请链接")
 
-def parse_link(url):
+def parse_message_link(url):
     u=urlsplit(url)
-    if u.scheme!="https" or u.netloc.lower()!="t.me" or u.query not in ("","single") or u.fragment:raise UserError("请填写准确的 Telegram 消息链接")
+    if u.scheme!="https" or u.netloc.lower() not in ("t.me","telegram.me") or u.fragment:raise UserError("请填写准确的 Telegram 消息链接")
     p=u.path.strip("/").split("/")
     if len(p)==2:peer=peer_ref(p[0]);s=p[1]
     elif len(p) in (3,4) and p[0]=="c" and all(x.isdigit() for x in p[1:]):peer=int("-100"+p[1]);s=p[-1]
     elif len(p)==3 and p[0]!="c" and p[1].isdigit():peer=peer_ref(p[0]);s=p[-1]
     else:raise UserError("不支持的消息链接格式")
-    if not s.isdigit() or not 0<int(s)<=2147483647:raise UserError("消息编号无效")
-    return peer,int(s)
+    def message_id(v):
+        if not re.fullmatch(r"[0-9]{1,10}",v) or not 0<int(v)<=2147483647:raise UserError("消息编号无效")
+        return int(v)
+    query={}
+    for k,v in parse_qsl(u.query,keep_blank_values=True):
+        if k in query or k not in ("single","comment","thread","t"):raise UserError("不支持的 Telegram 消息链接参数")
+        query[k]=v
+    if "single" in query and query["single"] not in ("","1"):raise UserError("无效的 single 参数")
+    if "thread" in query:message_id(query["thread"])
+    comment=message_id(query["comment"]) if "comment" in query else None
+    if comment and (len(p)==4 or (len(p)==3 and p[0]!="c") or "thread" in query):raise UserError("评论链接格式无效")
+    return peer,message_id(s),comment
+
+def parse_link(url):
+    peer,mid,comment=parse_message_link(url)
+    if comment:raise UserError("评论链接需要定位到讨论组")
+    return peer,mid
 
 def safe_name(name):
     n=re.sub(r'[\x00-\x1f<>:"/\\|?*]',"_",str(name or "")).strip(". ")
@@ -316,14 +331,32 @@ class Engine:
             if not getattr(d.entity,"noforwards",False):result.append({"chat":str(d.id),"title":d.name,"group":bool(d.is_group or d.is_channel)})
         return result
     async def inspect(self,url):
-        cli=self.require_user();peer,mid=parse_link(url);ent=await cli.get_entity(peer)
-        msg=await cli.get_messages(ent,ids=mid)
+        cli=self.require_user();peer,mid,comment=parse_message_link(url);ent=await cli.get_entity(peer)
+        if comment:
+            # Telegram's comment ID belongs to the linked discussion group,
+            # not the broadcast channel. Scope the lookup to the parent post.
+            if getattr(ent,"noforwards",False):raise UserError("频道限制保存")
+            try:
+                replies=await cli(functions.messages.GetRepliesRequest(peer=ent,msg_id=mid,offset_id=0,offset_date=None,add_offset=0,limit=1,max_id=comment+1 if comment<2147483647 else 0,min_id=comment-1,hash=0))
+                found=[m for m in replies.messages if m.id==comment and isinstance(getattr(m,"peer_id",None),types.PeerChannel) and utils.get_peer_id(m.peer_id)!=utils.get_peer_id(ent)]
+                if len(found)!=1:raise UserError("此评论不存在或无法访问，请确认评论链接")
+                linked_id=utils.get_peer_id(found[0].peer_id)
+                group=next((c for c in replies.chats if utils.get_peer_id(c)==linked_id),None)
+                if group is None or restricted(found[0],group):raise UserError("评论不可访问或限制保存")
+                ent=await cli.get_entity(group);mid=comment
+                # Confirm the worker can read the exact message through the
+                # same group entity; never fall back to the parent post.
+                msg=await cli.get_messages(ent,ids=mid)
+                if not msg or msg.id!=mid or utils.get_peer_id(msg.peer_id)!=linked_id:raise UserError("当前账号无法直接读取这条评论，请确认讨论组访问权限")
+            except (errors.RPCError,ValueError) as exc:raise UserError("当前账号无法读取频道评论，请确认讨论组访问权限") from exc
+        else:
+            msg=await cli.get_messages(ent,ids=mid)
         if not msg or restricted(msg,ent):raise UserError("消息不可访问或限制保存")
         # Exact message only, not adjacent unrelated messages.
         return {"peer":str(utils.get_peer_id(ent)),"mid":mid,"title":utils.get_display_name(ent),"items":[{"kind":k,"name":meta(msg,k)[0],"size":meta(msg,k)[1]} for k in download_kinds(msg)]}
     async def inspect_download(self,url):
         url=url.strip()
-        if url.startswith("https://t.me/"):return await self.inspect(url)
+        if urlsplit(url).hostname in ("t.me","telegram.me"):return await self.inspect(url)
         try:return await link_tasks.preview(url)
         except (link_download.LinkDownloadError,link_tasks.LinkTaskError) as e:raise UserError(str(e))
     async def queue_preview(self,v,chosen,owner=0):

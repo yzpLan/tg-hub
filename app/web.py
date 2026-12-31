@@ -517,8 +517,9 @@ async def queue(body:DownloadRequest,csrf=Depends(auth)):
     v=p["value"];chosen=set(body.kinds)
     return {"jobs":await engine.queue_preview(v,chosen)}
 @app.get("/api/jobs")
-async def jobs(status:str="",csrf=Depends(auth)):
-    return download_queue.list_jobs(status,engine.busy)
+async def jobs(status:str="",page:int|None=None,page_size:int|None=None,csrf=Depends(auth)):
+    if page is None and page_size is None:return download_queue.list_jobs(status,engine.busy)
+    return download_queue.page_jobs(status,engine.busy,page or 1,page_size or 20)
 @app.get("/api/download/info")
 async def download_info(csrf=Depends(auth)):
     return download_queue.info(engine.busy)

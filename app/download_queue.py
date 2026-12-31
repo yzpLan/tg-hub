@@ -28,12 +28,20 @@ def info(busy=None):
     root,label=display_root()
     return {"directory":root,"directory_label":label,"counts":counts,"total":sum(counts.values()),"clearable":sum(counts.get(k,0) for k in TERMINAL),"busy":busy or ""}
 
-def list_jobs(status="",busy=None):
+def job_filter(status):
     condition="";args=()
     if status=="pending":condition=" WHERE j.status IN ('queued','running','finalizing','paused')"
     elif status=="running":condition=" WHERE j.status IN ('running','finalizing')"
     elif status:condition=" WHERE j.status=?";args=(status,)
-    rows=db.rows("SELECT j.*, l.info AS link_info, s.title AS source_title FROM jobs j LEFT JOIN link_jobs l ON l.job_id=j.id LEFT JOIN sources s ON j.account='user' AND s.chat=j.peer"+condition+" ORDER BY j.created DESC LIMIT 500",args)
+    return condition,args
+
+def page_jobs(status="",busy=None,page=1,page_size=20,*,max_page_size=200):
+    page_size=max(1,min(max_page_size,int(page_size)))
+    condition,args=job_filter(status)
+    total=db.rows("SELECT COUNT(*) n FROM jobs j"+condition,args)[0]["n"]
+    pages=max(1,(total+page_size-1)//page_size)
+    page=max(1,min(pages,int(page)))
+    rows=db.rows("SELECT j.*, l.info AS link_info, s.title AS source_title FROM jobs j LEFT JOIN link_jobs l ON l.job_id=j.id LEFT JOIN sources s ON j.account='user' AND s.chat=j.peer"+condition+" ORDER BY j.created DESC,j.id DESC LIMIT ? OFFSET ?",(*args,page_size,(page-1)*page_size))
     for j in rows:
         link=j.pop("link_info",None);title=j.pop("source_title",None)
         name={"bot":"Telegram 机器人","user":"Telegram 消息","link":"网络文件"}.get(j["account"],"未知来源")
@@ -48,7 +56,10 @@ def list_jobs(status="",busy=None):
         j["directory"]=display_path(j["kind"] if j["kind"] in KINDS else "")
         j["display_path"]=display_path(j["path"]) if j["path"] else ""
         j["clearable"]=j["status"] in TERMINAL and j["id"]!=busy
-    return rows
+    return {"items":rows,"total":total,"page":page,"page_size":page_size,"pages":pages}
+
+def list_jobs(status="",busy=None):
+    return page_jobs(status,busy,1,500,max_page_size=500)["items"]
 
 def clear_jobs(scope,ids,busy=None):
     if scope not in ("selected","completed","terminal"):raise ValueError("未知清除范围")
