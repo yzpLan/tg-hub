@@ -402,6 +402,81 @@ def hide_projection(c,row,last_mid):
         WHERE scope=? AND batch=? AND chat=? AND day=? AND mid<=?""",(row["scope"],row["batch"],row["chat"],row["day"],last_mid))
     c.execute("UPDATE archive_file_stats SET present=0 WHERE scope=? AND batch=? AND chat=? AND day=?",(row["scope"],row["batch"],row["chat"],row["day"]))
 
+PROJECTION_COMPARE_LIMIT=8*1024*1024
+PROJECTION_CLONE_MIN=64*1024
+
+def _file_identity(st):
+    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+def _projection_payload(messages,tz):
+    """Bound memory use; large/history projections keep the streaming path."""
+    out=bytearray()
+    for m in messages:
+        chunk=log_text(m,tz,False).encode("utf-8")
+        if len(out)+len(chunk)>PROJECTION_COMPARE_LIMIT:return None
+        out.extend(chunk)
+    return bytes(out)
+
+def write_projection(path,messages,tz,allow_clone=True):
+    """Write exactly the desired snapshot with an atomic replace and fsync.
+
+    A verified identical projection needs no file write. When a live source
+    only adds a suffix to a sufficiently large existing file, try a CoW clone
+    to a private temporary file; verify the cloned prefix before appending.
+    Unsupported filesystems, edits/deletions, or unexpected contents use the
+    previous complete streaming rewrite. The original is never appended to.
+    """
+    import stat
+    src=None;temp=None;payload=None;prefix=None;mode="rewrite"
+    try:
+        path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if allow_clone:
+            try:
+                fd=os.open(path,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0))
+                src=os.fdopen(fd,"rb")
+                before=os.fstat(src.fileno())
+                if stat.S_ISREG(before.st_mode) and before.st_size<=PROJECTION_COMPARE_LIMIT:
+                    old=src.read(PROJECTION_COMPARE_LIMIT+1)
+                    after=os.fstat(src.fileno())
+                    if len(old)==before.st_size and _file_identity(after)==_file_identity(before):
+                        payload=_projection_payload(messages,tz)
+                        if payload is not None:
+                            if payload==old and _file_identity(path.stat(follow_symlinks=False))==_file_identity(before):
+                                return "unchanged"
+                            if len(old)>=PROJECTION_CLONE_MIN and payload.startswith(old) and len(payload)>len(old):
+                                prefix=old
+            except OSError:
+                pass
+        with tempfile.NamedTemporaryFile(mode="w+b",dir=path.parent,prefix=".archive-",delete=False) as fp:
+            temp=Path(fp.name)
+            if src is not None and prefix is not None:
+                try:
+                    import fcntl
+                    # Linux FICLONE (linux/fs.h); use the Python constant when available.
+                    fcntl.ioctl(fp.fileno(),getattr(fcntl,"FICLONE",0x40049409),src.fileno())
+                    fp.seek(0,os.SEEK_END)
+                    if fp.tell()==len(prefix):
+                        fp.seek(0)
+                        if fp.read(len(prefix))==prefix:
+                            fp.seek(0,os.SEEK_END)
+                            fp.write(payload[len(prefix):])
+                            mode="clone"
+                except (ImportError,OSError,ValueError):
+                    mode="rewrite"
+            if mode!="clone":
+                fp.seek(0);fp.truncate(0)
+                if payload is None:
+                    for m in messages:fp.write(log_text(m,tz,False).encode("utf-8"))
+                else:fp.write(payload)
+            fp.flush();os.fsync(fp.fileno())
+        os.replace(temp,path);temp=None
+        return mode
+    finally:
+        if src is not None:src.close()
+        if temp is not None:
+            try:temp.unlink(missing_ok=True)
+            except OSError:pass
+
 def flush(limit=100,batch=None):
     """Atomically rewrite a source/day; generation checks preserve concurrent changes."""
     if not LOCK.acquire(blocking=False):return 0
@@ -414,7 +489,6 @@ def flush(limit=100,batch=None):
         items=db.rows("SELECT * FROM archive_dirty"+where+" ORDER BY scope,batch,chat,day LIMIT ?",select_args)
         for row in items:
             args=(row["scope"],row["batch"],row["chat"],row["day"])
-            temp=None
             try:
                 with db.conn() as c:
                     c.execute("BEGIN IMMEDIATE")
@@ -426,12 +500,7 @@ def flush(limit=100,batch=None):
                     messages=[dict(x) for x in c.execute("""SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=?
                         AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) ORDER BY date,mid""",args)]
                 if messages:
-                    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-                    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=path.parent,prefix=".archive-",delete=False) as fp:
-                        temp=Path(fp.name)
-                        for m in messages:fp.write(log_text(m,tz,False))
-                        fp.flush();os.fsync(fp.fileno())
-                    os.replace(temp,path);temp=None
+                    write_projection(path,messages,tz,allow_clone=row["scope"]=="live")
                 else:
                     path.unlink(missing_ok=True)
                     parent=path.parent;stop=ROOT.resolve()/row["scope"]
@@ -451,7 +520,6 @@ def flush(limit=100,batch=None):
                     c.execute("DELETE FROM archive_dirty WHERE scope=? AND batch=? AND chat=? AND day=? AND revision=?",(*args,row["revision"]))
                 done+=1
             except (OSError,ValueError):
-                if temp is not None:temp.unlink(missing_ok=True)
                 # Leave outbox entry pending; retry on a subsequent worker pass.
                 continue
     finally:LOCK.release()

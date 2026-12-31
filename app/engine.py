@@ -233,7 +233,7 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0;self.dialog_cache_lock=asyncio.Lock()
-        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_flood_until=0;self.archive_catchup_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.archive_summary_at=0;self.connection_log_states={}
+        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_checked={};self.archive_flood_until=0;self.archive_catchup_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.archive_summary_at=0;self.connection_log_states={}
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
     async def stop(self):
@@ -717,8 +717,19 @@ class Engine:
             if not current:return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
             if observed.get("at",0)>validated_at and archive_source_blocked(current):
                 return self._archive_result("error",current["last_error"],scanned=scanned,added=added,retry_after=max(1,int(self.archive_retry.get(chat,time.monotonic())-time.monotonic())))
-            if not db.write("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(db.utcnow(),chat,generation)):
-                return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
+            checked_at=db.utcnow()
+            # The actual check remains just as frequent. A successful idle
+            # heartbeat is visible in memory immediately, but needs a durable
+            # checkpoint only every five minutes. Errors, manual checks, new
+            # messages and first checks are written immediately as before.
+            try:
+                age=(datetime.fromisoformat(checked_at)-datetime.fromisoformat(current["last_checked_at"])).total_seconds()
+                due=age<0 or age>=300
+            except (ValueError,TypeError):due=True
+            if manual or recovering or current["last_error"] or scanned or due:
+                if not db.write("UPDATE sources SET last_error='',last_checked_at=? WHERE chat=? AND enabled=1 AND archive_started_at=?",(checked_at,chat,generation)):
+                    return self._archive_result("busy","来源设置已变化，请刷新后重试",scanned=scanned,added=added)
+            self.archive_checked[chat]=(generation,checked_at)
             self.archive_retry.pop(chat,None);self.archive_failures.pop(chat,None)
             detail=f"来源已恢复，扫描 {scanned} 条，新增 {added} 条" if recovering else f"来源检查正常，扫描 {scanned} 条，新增 {added} 条"
             if manual or recovering or added:
@@ -751,7 +762,7 @@ class Engine:
                 if self.user and self.user_status=="已连接":
                     active=db.rows("SELECT * FROM sources WHERE enabled=1")
                     ids={r["chat"] for r in active}
-                    for table in (self.archive_retry,self.archive_failures,self.archive_manual_at):
+                    for table in (self.archive_retry,self.archive_failures,self.archive_manual_at,self.archive_checked):
                         for chat in set(table)-ids:table.pop(chat,None)
                     interval=15 if len(active)<=5 else 60
                     results=[]

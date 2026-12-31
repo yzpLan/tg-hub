@@ -54,21 +54,23 @@ def secure_login_cookie(request):
 @asynccontextmanager
 async def life(app):
     old=os.umask(0o077)
-    registry.recover_pending(db.WORKSPACE_ID)
-    registry.upgrade_legacy_folder(db.WORKSPACE_ID)
-    registry.move_storage(db.WORKSPACE_ID,db,archive_store)
-    db.init(lazy_unbound=True)
-    db.log("system",f"TG Hub {VERSION} 工作空间服务已启动")
-    if os.getenv("TZ") and os.getenv("TZ").strip()!=db.settings()["timezone"]:
-        db.log("system","Compose TZ 配置无效，已使用默认配置","warning")
-    await engine.start()
-    try:yield
-    finally:
-        active=list(history_active.values())
-        for task in active:task.cancel()
-        await asyncio.gather(*active,return_exceptions=True)
-        await engine.stop()
-        os.umask(old)
+    try:
+        registry.recover_pending(db.WORKSPACE_ID)
+        registry.upgrade_legacy_folder(db.WORKSPACE_ID)
+        registry.move_storage(db.WORKSPACE_ID,db,archive_store)
+        db.init(lazy_unbound=True)
+        with db.runtime_wal():
+            db.log("system",f"TG Hub {VERSION} 工作空间服务已启动")
+            if os.getenv("TZ") and os.getenv("TZ").strip()!=db.settings()["timezone"]:
+                db.log("system","Compose TZ 配置无效，已使用默认配置","warning")
+            await engine.start()
+            try:yield
+            finally:
+                active=list(history_active.values())
+                for task in active:task.cancel()
+                await asyncio.gather(*active,return_exceptions=True)
+                await engine.stop()
+    finally:os.umask(old)
 app=FastAPI(title="TG Hub",version=VERSION,docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
 
 @app.middleware("http")
@@ -345,6 +347,9 @@ async def archive_reconcile_file(body:FileReconcile,csrf=Depends(auth)):
 def source_snapshot():
     rows=archive_store.source_rows()
     for r in rows:
+        heartbeat=engine.archive_checked.get(r["chat"])
+        if r["enabled"] and engine.user_status=="已连接" and heartbeat and heartbeat[0]==r["archive_started_at"]:
+            r["last_checked_at"]=heartbeat[1]
         r["status"]="已暂停" if not r["enabled"] else "账号未连接" if engine.user_status!="已连接" else "采集异常" if r["last_error"] else ("实时采集中" if r["live_count"] else "等待新消息")
     return rows
 @app.get("/api/sources")

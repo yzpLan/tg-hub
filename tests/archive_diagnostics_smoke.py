@@ -52,6 +52,22 @@ with tempfile.TemporaryDirectory(prefix="tg-hub-archive-diag-") as tmp:
         result=await e.retry_archive_source(chat)
         assert result["ok"] and result["scanned"]==2 and result["added"]==1
         assert row()["last_error"]=="" and row()["last_checked_at"] and row()["last_id"]==2
+        saved_checked=row()["last_checked_at"]
+        fake.messages=[]
+        assert (await e._catchup_source(row()))["ok"]
+        assert row()["last_checked_at"]==saved_checked
+        from app import web
+        prior_engine=web.engine;web.engine=e
+        try:
+            visible=next(r for r in web.source_snapshot() if r["chat"]==chat)
+            assert visible["last_checked_at"]==e.archive_checked[chat][1]
+        finally:web.engine=prior_engine
+        old_utcnow=db.utcnow
+        db.utcnow=lambda:(datetime.fromisoformat(saved_checked)+timedelta(minutes=6)).isoformat()
+        try:
+            assert (await e._catchup_source(row()))["ok"]
+            assert row()["last_checked_at"]!=saved_checked
+        finally:db.utcnow=old_utcnow
         assert count()==1
         await e.on_user(NS(message=message(3),chat_id=int(chat),chat=NS(noforwards=False)))
         assert count()==2 and "来源已恢复" in logtext()

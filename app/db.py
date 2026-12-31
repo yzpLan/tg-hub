@@ -19,12 +19,34 @@ def conn():
     c.row_factory=sqlite3.Row
     c.execute("PRAGMA busy_timeout=10000")
     c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA synchronous=FULL")
     try:
         yield c
         c.commit()
     except BaseException:
         c.rollback();raise
     finally:c.close()
+
+@contextmanager
+def runtime_wal():
+    """Keep an idle WAL connection alive for the worker lifespan.
+
+    All operations retain their own connection/transaction and FULL sync.
+    SQLite normally checkpoints and deletes the WAL at the last close;
+    especially on copy-on-write filesystems repeated close/open cycles
+    amplify small writes. The idle anchor never holds a read transaction.
+    Automatic WAL checkpoints remain enabled and close performs final cleanup.
+    """
+    c=sqlite3.connect(DB,timeout=10)
+    try:
+        c.execute("PRAGMA busy_timeout=10000")
+        c.execute("PRAGMA synchronous=FULL")
+        if c.execute("PRAGMA journal_mode").fetchone()[0].lower()!="wal":
+            raise RuntimeError("Workspace database is not in WAL mode")
+        c.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        yield
+    finally:
+        c.close()
 
 def init(storage=True, lazy_unbound=False):
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
