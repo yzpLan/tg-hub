@@ -7,7 +7,7 @@ import qrcode
 import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors, functions
-from . import db, archive_store, link_download, link_tasks, download_queue
+from . import db, archive_store, link_download, link_tasks, download_queue, automation_store
 from .version import VERSION
 from app import workspaces as registry
 
@@ -128,7 +128,7 @@ class Engine:
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
         self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0
-        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
+        self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.reply_retry_at=0;self.reply_wakeup=asyncio.Event()
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_catchup_loop()),asyncio.create_task(self.reply_loop())]
     async def stop(self):
@@ -516,6 +516,10 @@ class Engine:
         if cfg["forward_enabled"]:
             for r in db.rows("SELECT * FROM rules WHERE source=? AND enabled=1",(chat,)):
                 try:
+                    # A preceding rule may have awaited Telegram while another
+                    # configuration was edited, paused or deleted.
+                    current=db.rows("SELECT * FROM rules WHERE id=? AND enabled=1",(r["id"],))
+                    if not current or current[0]!=r or not db.settings()["forward_enabled"]:continue
                     body=msg.raw_text or ""
                     if not regex_match(r["include"],body) or (r["exclude"] and regex_match(r["exclude"],body)):continue
                     key=f'fwd:{r["id"]}:{chat}:{msg.id}'
@@ -730,7 +734,15 @@ class Engine:
                 if cfg["schedule_enabled"] and self.user_status=="已连接" and self.last_minute!=minute:
                     self.last_minute=minute
                     for row in db.rows("SELECT * FROM schedules WHERE enabled=1"):
+                        try:automation_store.validate_cron(row["cron"])
+                        except ValueError:
+                            if self.invalid_schedule_warned.get(row["id"])!=row["cron"]:
+                                self.invalid_schedule_warned[row["id"]]=row["cron"];db.log("schedule","任务计划不符合五分钟间隔或 Cron 格式，已跳过执行","warning")
+                            continue
+                        self.invalid_schedule_warned.pop(row["id"],None)
                         if not croniter.match(row["cron"],now):continue
+                        current=db.rows("SELECT * FROM schedules WHERE id=? AND enabled=1",(row["id"],))
+                        if not current or current[0]!=row or not db.settings()["schedule_enabled"]:continue
                         key=f'sched:{row["id"]}:{minute}'
                         if not db.reserve(key,"schedule"):continue
                         try:

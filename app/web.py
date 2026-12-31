@@ -9,11 +9,11 @@ from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse, JSO
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from croniter import croniter
-from . import db, archive_store, download_queue
+from . import db, archive_store, download_queue, automation_store
 from app import db as shared_db
 from app import workspaces as registry
 from .version import VERSION
-from .engine import Engine, UserError, KINDS, peer_ref, parse_link, regex_match
+from .engine import Engine, UserError, KINDS, peer_ref, source_ref, parse_link, regex_match
 
 engine=Engine(); attempts={}; history_active={}; inspect_cache={}
 COOKIE_SECURE=os.getenv("TG_HUB_SECURE_COOKIE","0")=="1"
@@ -542,11 +542,15 @@ async def job_action(jid:str,body:JobAction,csrf=Depends(auth)):
 class Rule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);source:str;target:str;include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);prefix:str=Field(default="",max_length=300);enabled:bool=False
 @app.get("/api/rules")
-async def rules(csrf=Depends(auth)):return db.rows("SELECT * FROM rules ORDER BY name")
+async def rules(page:int|None=None,page_size:int|None=None,state:str="",q:str="",csrf=Depends(auth)):
+    if page is None and page_size is None:return db.rows("SELECT * FROM rules ORDER BY name,id")
+    return automation_store.page("forward",page or 1,page_size or 20,state,q,engine.user_status=="已连接")
 @app.post("/api/rules")
 async def rule_save(body:Rule,csrf=Depends(auth)):
-    peer_ref(body.source);peer_ref(body.target)
-    if body.source.lstrip("@").lower()==body.target.lstrip("@").lower():raise UserError("来源与目标不能相同")
+    source_ref(body.source);source_ref(body.target)
+    if not body.name.strip():raise UserError("请填写规则名称")
+    if body.id and not db.rows("SELECT id FROM rules WHERE id=?",(body.id,)):raise UserError("规则不存在，请重新打开列表")
+    if body.source.strip().lstrip("@").lower()==body.target.strip().lstrip("@").lower():raise UserError("来源与目标不能相同")
     for p in [body.include,body.exclude]:
         try:re.compile(p)
         except re.error:raise UserError("正则表达式格式错误")
@@ -554,7 +558,7 @@ async def rule_save(body:Rule,csrf=Depends(auth)):
     dest=await engine.resolve(body.target)
     if source["chat"]==dest["chat"]:raise UserError("来源与目标不能相同")
     rid=body.id or secrets.token_hex(8)
-    db.write("INSERT INTO rules(id,name,source,target,include,exclude,prefix,enabled) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=excluded.source,target=excluded.target,include=excluded.include,exclude=excluded.exclude,prefix=excluded.prefix,enabled=excluded.enabled",(rid,body.name,source["chat"],dest["chat"],body.include,body.exclude,body.prefix,int(body.enabled)))
+    db.write("INSERT INTO rules(id,name,source,target,include,exclude,prefix,enabled,source_title,target_title) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=excluded.source,target=excluded.target,include=excluded.include,exclude=excluded.exclude,prefix=excluded.prefix,enabled=excluded.enabled,source_title=excluded.source_title,target_title=excluded.target_title",(rid,body.name.strip(),source["chat"],dest["chat"],body.include,body.exclude,body.prefix,int(body.enabled),source["title"],dest["title"]))
     return {"id":rid}
 class RuleTest(BaseModel):include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);text:str=Field(max_length=20000)
 @app.post("/api/rules/test")
@@ -563,40 +567,57 @@ async def rule_test(body:RuleTest,csrf=Depends(auth)):
     except re.error:raise UserError("正则表达式格式错误")
 @app.post("/api/rules/{rid}/toggle")
 async def rule_toggle(rid:str,body:Toggle,csrf=Depends(auth)):
+    r=db.rows("SELECT * FROM rules WHERE id=?",(rid,))
+    if not r:raise UserError("规则不存在")
     if body.enabled:
-        r=db.rows("SELECT * FROM rules WHERE id=?",(rid,))
-        if not r:raise UserError("规则不存在")
         a=await engine.resolve(r[0]["source"]);b=await engine.resolve(r[0]["target"])
         if a["chat"]==b["chat"]:raise UserError("来源与目标相同")
-        db.write("UPDATE rules SET source=?,target=? WHERE id=?",(a["chat"],b["chat"],rid))
+        db.write("UPDATE rules SET source=?,target=?,source_title=?,target_title=? WHERE id=?",(a["chat"],b["chat"],a["title"],b["title"],rid))
     db.write("UPDATE rules SET enabled=? WHERE id=?",(int(body.enabled),rid));return {"ok":True}
+@app.post("/api/rules/{rid}/delete")
+async def rule_delete(rid:str,csrf=Depends(auth)):
+    try:automation_store.delete("forward",rid)
+    except ValueError as e:raise UserError(str(e))
+    return {"ok":True}
 class Schedule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);target:str;message:str=Field(min_length=1,max_length=4096);cron:str;enabled:bool=False
 @app.get("/api/schedules")
-async def schedules(csrf=Depends(auth)):
-    tz=ZoneInfo(db.settings()["timezone"]);now=datetime.now(tz)
-    out=db.rows("SELECT * FROM schedules ORDER BY name")
-    for row in out:row["next"]=croniter(row["cron"],now).get_next(datetime).isoformat() if row["enabled"] and db.settings()["schedule_enabled"] else None
-    return out
+async def schedules(page:int|None=None,page_size:int|None=None,state:str="",q:str="",csrf=Depends(auth)):
+    if page is None and page_size is None:return automation_store.decorate("schedule",db.rows("SELECT * FROM schedules ORDER BY name,id"),db.settings(),engine.user_status=="已连接")
+    return automation_store.page("schedule",page or 1,page_size or 20,state,q,engine.user_status=="已连接")
+class CronPreview(BaseModel):cron:str=Field(min_length=1,max_length=128)
+@app.post("/api/schedules/preview")
+async def schedule_preview(body:CronPreview,csrf=Depends(auth)):
+    tz=db.settings()["timezone"]
+    try:return {"times":automation_store.next_runs(body.cron,tz),"timezone":tz}
+    except ValueError as e:raise UserError(str(e))
 @app.post("/api/schedules")
 async def schedule_save(body:Schedule,csrf=Depends(auth)):
-    peer_ref(body.target)
-    if len(body.cron.split())!=5 or not croniter.is_valid(body.cron):raise UserError("请输入五段 Cron 表达式")
-    # Limit to no more than one automatic message every five minutes per rule.
-    cron=croniter(body.cron,datetime.now())
-    a=cron.get_next(datetime);b=cron.get_next(datetime)
-    if (b-a).total_seconds()<300:raise UserError("定时发送间隔不得少于五分钟")
+    source_ref(body.target)
+    if not body.name.strip() or not body.message.strip():raise UserError("请填写任务名称和发送内容")
+    if body.id and not db.rows("SELECT id FROM schedules WHERE id=?",(body.id,)):raise UserError("任务不存在，请重新打开列表")
+    try:
+        cron=automation_store.validate_cron(body.cron)
+        automation_store.next_runs(cron,db.settings()["timezone"],1)
+    except ValueError as e:raise UserError(str(e))
     dest=await engine.resolve(body.target);sid=body.id or secrets.token_hex(8)
-    db.write("INSERT INTO schedules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,target=excluded.target,message=excluded.message,cron=excluded.cron,enabled=excluded.enabled",(sid,body.name,dest["chat"],body.message,body.cron,int(body.enabled)))
+    db.write("INSERT INTO schedules(id,name,target,message,cron,enabled,target_title) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,target=excluded.target,message=excluded.message,cron=excluded.cron,enabled=excluded.enabled,target_title=excluded.target_title",(sid,body.name.strip(),dest["chat"],body.message,cron,int(body.enabled),dest["title"]))
     return {"id":sid}
 @app.post("/api/schedules/{sid}/toggle")
 async def schedule_toggle(sid:str,body:Toggle,csrf=Depends(auth)):
+    r=db.rows("SELECT * FROM schedules WHERE id=?",(sid,))
+    if not r:raise UserError("任务不存在")
     if body.enabled:
-        r=db.rows("SELECT * FROM schedules WHERE id=?",(sid,))
-        if not r:raise UserError("任务不存在")
+        try:automation_store.next_runs(r[0]["cron"],db.settings()["timezone"],1)
+        except ValueError as e:raise UserError(str(e))
         dest=await engine.resolve(r[0]["target"])
-        db.write("UPDATE schedules SET target=? WHERE id=?",(dest["chat"],sid))
+        db.write("UPDATE schedules SET target=?,target_title=? WHERE id=?",(dest["chat"],dest["title"],sid))
     db.write("UPDATE schedules SET enabled=? WHERE id=?",(int(body.enabled),sid));return {"ok":True}
+@app.post("/api/schedules/{sid}/delete")
+async def schedule_delete(sid:str,csrf=Depends(auth)):
+    try:automation_store.delete("schedule",sid)
+    except ValueError as e:raise UserError(str(e))
+    return {"ok":True}
 @app.get("/api/events")
 async def events(csrf=Depends(auth)):
     return {"events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 200"),"dispatch":db.rows("SELECT * FROM dispatch ORDER BY created DESC LIMIT 100")}

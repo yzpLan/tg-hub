@@ -46,6 +46,11 @@ def init(storage=True):
         CREATE TABLE IF NOT EXISTS dispatch(key TEXT PRIMARY KEY,kind TEXT NOT NULL,created TEXT NOT NULL,status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,date TEXT NOT NULL,level TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
         """)
+        # Add display titles without changing existing IDs, switches or rules.
+        for table,fields in (("rules",("source_title","target_title")),("schedules",("target_title",))):
+            cols={r["name"] for r in c.execute("PRAGMA table_info("+table+")")}
+            for field in fields:
+                if field not in cols:c.execute("ALTER TABLE "+table+" ADD COLUMN "+field+" TEXT NOT NULL DEFAULT ''")
         if WORKSPACE_ID=="main":
             from app.workspaces import init_registry
             init_registry(c)

@@ -3,7 +3,7 @@ from croniter import croniter
 from datetime import datetime
 import yaml
 from .engine import UserError, peer_ref, source_ref
-from . import db, archive_store
+from . import db, archive_store, automation_store
 
 def stable_id(kind,value):
     return hashlib.sha256((kind+json.dumps(value,sort_keys=True,ensure_ascii=True)).encode()).hexdigest()[:20]
@@ -15,11 +15,8 @@ def cron_time(v):
         h,m=map(int,v.split(":"))
         if not 0<=h<=23 or not 0<=m<=59:raise UserError("时间无效")
         v=f"{m} {h} * * *"
-    if len(v.split())!=5 or not croniter.is_valid(v):raise UserError("Cron 无效")
-    c=croniter(v,datetime.now())
-    a=c.get_next(datetime);b=c.get_next(datetime)
-    if (b-a).total_seconds()<300:raise UserError("定时发送间隔不得少于五分钟")
-    return v
+    try:return automation_store.validate_cron(v)
+    except ValueError as e:raise UserError(str(e))
 def parse(raw):
     if not isinstance(raw,str) or not 1<=len(raw.encode())<=120000:raise UserError("配置文件大小应小于 120 KB")
     try:
