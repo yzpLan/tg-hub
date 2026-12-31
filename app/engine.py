@@ -337,7 +337,11 @@ class Engine:
             # not the broadcast channel. Scope the lookup to the parent post.
             if getattr(ent,"noforwards",False):raise UserError("频道限制保存")
             try:
-                replies=await cli(functions.messages.GetRepliesRequest(peer=ent,msg_id=mid,offset_id=0,offset_date=None,add_offset=0,limit=1,max_id=comment+1 if comment<2147483647 else 0,min_id=comment-1,hash=0))
+                # getReplies uses an exclusive offset_id; offset=0 with a
+                # narrow ID range can return an empty result even when the
+                # requested comment exists. Start immediately after its ID.
+                after=comment+1 if comment<2147483647 else 0
+                replies=await cli(functions.messages.GetRepliesRequest(peer=ent,msg_id=mid,offset_id=after,offset_date=None,add_offset=0,limit=1,max_id=after,min_id=comment-1 if after else 0,hash=0))
                 found=[m for m in replies.messages if m.id==comment and isinstance(getattr(m,"peer_id",None),types.PeerChannel) and utils.get_peer_id(m.peer_id)!=utils.get_peer_id(ent)]
                 if len(found)!=1:raise UserError("此评论不存在或无法访问，请确认评论链接")
                 linked_id=utils.get_peer_id(found[0].peer_id)

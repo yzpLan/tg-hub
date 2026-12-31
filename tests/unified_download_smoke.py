@@ -33,7 +33,7 @@ async def main():
  class FakeUser:
   async def get_entity(self,peer):return channel if peer=="qa_release" else group
   async def __call__(self,req):
-   assert req.msg_id==120 and req.min_id==451 and req.max_id==453
+   assert req.msg_id==120 and req.offset_id==453 and req.min_id==451 and req.max_id==453
    return N(messages=[msg],chats=[group])
   async def get_messages(self,ent,ids):
    assert ent is group and ids==452
