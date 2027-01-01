@@ -31,6 +31,14 @@ class ArchiveSearch(Page):
     end:str=Field(default="",max_length=10)
     scope:Literal["all","live","history"]="all"
     sort:Literal["asc","desc"]="desc"
+class ArchiveSummaryPage(Args):
+    names:list[str]=Field(default_factory=list,max_length=300,description="Exact local archive conversation names or numeric IDs; multiple names allowed.")
+    all_sources:bool=False
+    start:str=Field(default="",max_length=10,description="Local YYYY-MM-DD start; omit for recent days.")
+    end:str=Field(default="",max_length=10,description="Local YYYY-MM-DD inclusive end.")
+    days:int=Field(default=1,ge=1,le=365,description="Recent days including today, when no explicit dates are supplied.")
+    limit:int=Field(default=50,ge=1,le=100)
+    offset:int=Field(default=0,ge=0,le=10000000)
 class ChatList(Page):
     query:str=Field(default="",max_length=100)
 class TelegramSearch(Args):
@@ -204,6 +212,12 @@ def local_page(ctx,chat="",q="",start="",end="",scope="all",sort="desc",limit=20
 @tool("archive_search","archive_read",ArchiveSearch,"Search local archived messages (including not-yet-persisted updates). No Telegram network call.")
 async def archive_search(ctx,a):
     return local_page(ctx,a.chat,a.query,a.start,a.end,a.scope,a.sort,a.limit,a.offset)
+
+@tool("archive_summary_page","archive_read",ArchiveSummaryPage,"Read full local archived messages for one or multiple named conversations or all archive groups; default today, days for recent dates. No Telegram history/network fetch. Includes all records (no sampling), total and next_offset; continue until complete or summarize with explicit coverage.")
+async def archive_summary_page(ctx,a):
+    from app import archive_summary
+    p=archive_summary.plan(ctx,names=a.names,all_sources=a.all_sources,start=a.start,end=a.end,days=a.days)
+    return await asyncio.to_thread(archive_summary.page,ctx,p,a.offset,a.limit)
 
 @tool("archive_get_message","archive_read",Message,"Get one exact local archived message and reply context.")
 async def archive_get_message(ctx,a):

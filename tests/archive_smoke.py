@@ -12,12 +12,22 @@ from app.web import query_messages,query_message_page
 assert not db.DB.exists(),"isolated fixture required"
 db.init()
 assert source_ref("https://t.me/demo_channel/123")== "demo_channel"
+assert store.message_link("-1000000000123",6)=="https://t.me/c/123/6"
+assert store.message_link("-100123",6)==""
+assert store.message_link("123",6)==""
+assert store.message_link("-1000000000123",0)==""
+assert store.record_link({"chat":"-1000000000123","mid":6,"link":""})=="https://t.me/c/123/6"
+assert store.record_link({"chat":"-1000000000123","mid":6,"link":"https://t.me/demo_channel/6"})=="https://t.me/demo_channel/6"
+assert store.record_link({"chat":"-1000000000123","mid":6,"link":"https://t.me/c/999/6"})=="https://t.me/c/123/6"
+assert store.record_link({"chat":"-1000000000123","mid":6,"link":"https://t.me/demo_channel/7"})=="https://t.me/c/123/6"
+assert store.record_link({"chat":"-100123","mid":6,"link":"https://t.me/c/123/6"})==""
+assert store.record_link({"chat":"123","mid":6,"link":"javascript:alert(1)"})==""
 assert source_ref("https://t.me/c/123456/78")==-100123456
 assert source_ref("https://t.me/c/123456/1/78?single")==-100123456
 try:source_ref("https://t.me/+invite")
 except UserError:pass
 else:raise AssertionError("invite link accepted")
-chat="-100123"
+chat="-1000000000123"
 db.write("INSERT INTO sources(chat,title,enabled,keyword,retention_days,archive_started_at) VALUES(?,?,?,?,?,?)",(chat,"测试频道",0,"alpha",7,""))
 def msg(mid,stamp,body,restricted=False):
     return SimpleNamespace(id=mid,date=datetime.fromisoformat(stamp),raw_text=body,sender_id=123,noforwards=restricted)
@@ -52,6 +62,8 @@ async def main():
     assert "alpha end" in data and "alpha start" in data and "alpha protected" not in data and "https://t.me/c/123/6" in data
     items=query_messages(chat,"","2026-12-30","2026-12-30")
     assert {m["mid"] for m in items}=={3,6}
+    db.write("UPDATE archive_records SET link='' WHERE scope='history' AND chat=?",(chat,))
+    assert {x["link"] for x in query_message_page(chat,scope="history",task=task["id"])["items"]}=={"https://t.me/c/123/3","https://t.me/c/123/6"}
     asc=query_messages(chat,scope="history",sort="asc");assert [m["mid"] for m in asc]==[3,6]
     repeat=await e.backfill(task);assert repeat["new"]==0 and repeat["existing"]==2
     another=store.create_task(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
@@ -84,7 +96,7 @@ async def main():
     assert query_message_page(chat,scope="live")["total"]==1
     # Both directions must be inserted directly by the event handler. Outgoing
     # messages never trigger a forwarding rule even when it would match.
-    event_chat="-100555"
+    event_chat="-1000000000555"
     db.write("INSERT INTO sources(chat,title,enabled,retention_days,archive_started_at) VALUES(?,?,1,7,?)",(event_chat,"事件测试",gen))
     db.save_settings({"forward_enabled":True})
     db.write("INSERT INTO rules(id,name,source,target,include,exclude,prefix,enabled) VALUES(?,?,?,?,?,?,?,1)",("fake-forward","测试",event_chat,"-100999","","",""))

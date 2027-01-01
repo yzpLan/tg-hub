@@ -172,7 +172,8 @@ async def main():
             db.write("UPDATE settings SET value='[]' WHERE key='allowed_ids'")
             e=Event("/ai botquery");await web.engine.on_bot(e);assert not e.replies
             # Model loop is bounded, no persisted chat.
-            await request("/api/ai/chat",{"question":"repeat"},status=400)
+            repeat=await request("/api/ai/chat",{"question":"repeat"})
+            assert repeat["answer"] and repeat["tool_calls"]<=2
             assert len(calls)<25
             from app import workspaces
             from telethon import types

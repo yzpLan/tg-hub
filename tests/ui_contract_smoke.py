@@ -35,6 +35,11 @@ async def main():
     assert "清除已保存的 API 密钥" not in system_js and "查询模型" in system_js
     assert "本次明确请求发送" not in system_js and "权限设置</button>" not in system_js
     assert "s.display_name" in system_js and "function aiMarkdown" in system_js and "request_id:requestId" in system_js
+    assert 'class="ai-entry-options"' in system_js and 'compositionstart' in system_js and 'compositionend' in system_js and 'e.repeat' in system_js and 'f.requestSubmit(submit)' in system_js
+    assert 'api("/ai/progress")' in system_js and 'stopProgress()' in system_js
+    assert 'listBatchToggle("job-batch-toggle")' in system_js and 'listBatchToggle(prefix+"-batch-toggle")' in system_js
+    assert 'listBatchToggle("source-batch-toggle")' in archive_js and 'id="archive-flush-now" class="primary"' in archive_js
+    assert 'source-actions list-action-grid' in archive_js and '无可用链接' in archive_js
     import os
     original=os.environ.get("TZ")
     os.environ["TZ"]="UTC"

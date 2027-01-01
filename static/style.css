@@ -239,7 +239,7 @@ label.field,label.block,label:not(.check):not(.switch){display:block;color:var(-
 .list-page-number{min-width:90px;text-align:center;font-variant-numeric:tabular-nums;white-space:nowrap}
 .automation-overview{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}.automation-overview>div:first-child{min-width:0;flex:1}.automation-overview .hint{margin:8px 0 0}.automation-metrics{display:flex;gap:10px;flex-wrap:wrap}.automation-metrics>div{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:10px 14px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;min-width:100px}.automation-metrics strong{font-size:1.05rem;font-variant-numeric:tabular-nums}
 .automation-toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:0 0 12px}.automation-toolbar input{width: min(290px,100%)}.automation-toolbar select{width:auto;min-width:125px}.automation-toolbar button{min-height:42px;white-space:nowrap}.automation-table{overflow:auto}.automation-table table{table-layout:auto;white-space:normal}.automation-table td{min-width:100px;max-width:260px;overflow-wrap:anywhere;vertical-align:top}.automation-table td:last-child{min-width:170px}.automation-actions{gap:6px;flex-wrap:wrap}.automation-snippet{white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;font-size:.79rem}.automation-editor{width:min(700px,calc(100vw - 28px))}.automation-dialog-toolbar{margin:8px 0}.automation-peer>label:first-child{margin-top:0}.automation-peer .hint{margin-top:0}.automation-test{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:12px 0}.automation-test summary{cursor:pointer;color:var(--accent)}.automation-next-times{white-space:normal;line-height:1.7}
-@media(max-width:820px){.automation-overview{display:block}.automation-metrics{margin-top:12px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.automation-metrics>div{min-width:0;padding:8px;gap:4px;flex-wrap:wrap}.automation-toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.automation-toolbar input{width:100%;grid-column:1/-1}.automation-toolbar select{width:100%;min-width:0}.automation-toolbar .spacer{display:none}.automation-toolbar button{width:100%}.automation-table td:first-child{grid-column:1/-1;border-bottom:1px solid var(--line)!important;padding-bottom:8px!important}.automation-table td:last-child>.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.automation-editor .two{grid-template-columns:1fr;gap:6px}}
+@media(max-width:820px){.automation-overview{display:block}.automation-metrics{margin-top:12px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.automation-metrics>div{min-width:0;padding:8px;gap:4px;flex-wrap:wrap}.automation-toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.automation-toolbar input{width:100%;grid-column:1/-1}.automation-toolbar select{width:100%;min-width:0}.automation-toolbar .spacer{display:none}.automation-toolbar button{width:100%}.automation-table td:first-child{grid-column:1/-1;border-bottom:1px solid var(--line)!important;padding-bottom:8px!important}.automation-table td:last-child>.row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.automation-editor .two{grid-template-columns:1fr;gap:6px}}
 
 /* TG Hub unified controls: the real select remains a form value, its options
    are shown in a viewport-aware accessible menu rather than the OS popup. */
@@ -324,3 +324,26 @@ label.square-check:not(.check):not(.switch),label.batch-select-all:not(.check):n
 #ai-chat-list{display:flex;flex-direction:column;gap:14px;margin:16px 0} .ai-chat-bubble{padding:14px 16px;max-width:min(90%,56rem);border:1px solid var(--border);border-radius:14px;overflow-wrap:anywhere} .ai-chat-bubble p{white-space:pre-wrap;margin:8px 0 0} .ai-user{align-self:flex-end;background:rgba(124,85,231,.13)} .ai-assistant{align-self:flex-start;background:rgba(125,135,160,.10)} #ai-settings .info-strip{margin:12px 0} #ai-settings details .square-check{margin:10px 0}
 
 .ai-chat-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:nowrap}.ai-chat-toolbar #ai-busy{flex:1;text-align:center;min-width:0}.ai-chat-toolbar button{flex-shrink:0}.ai-chat-text{margin-top:8px;min-width:0;overflow-wrap:anywhere}.ai-user .ai-chat-text{white-space:pre-wrap}.ai-chat-text p,.ai-chat-text ul,.ai-chat-text ol,.ai-chat-text h3,.ai-chat-text h4,.ai-chat-text h5,.ai-chat-text h6{margin:8px 0}.ai-chat-text li+li{margin-top:4px}.ai-chat-text ul,.ai-chat-text ol{padding-left:24px}.ai-chat-text pre{white-space:pre-wrap;overflow:auto;max-width:100%;padding:10px;border-radius:8px;background:rgba(125,135,160,.15)}.ai-chat-text code{font-family:monospace;white-space:pre-wrap}.ai-chat-text a{overflow-wrap:anywhere}
+
+
+/* List headers and action rows share the same controls at every viewport. */
+.card-heading-title{display:flex;align-items:center;gap:9px;min-width:0}
+.card-heading-title h2{margin:0;white-space:nowrap}
+.card-heading-title .batch-mode-toggle{width:40px;min-width:40px;height:40px;min-height:40px;padding:8px}
+.card-heading-actions .archive-source-actions{justify-content:flex-end;gap:8px}
+.ai-entry-options{display:grid;grid-template-columns:minmax(0,1fr);gap:3px;margin:12px 0}
+.ai-entry-options>label.square-check{display:flex;align-items:center;margin:0;min-height:38px}
+.ai-keyboard-hint{margin:-3px 0 9px}
+.source-table td .list-action-grid,.history-table td .list-action-grid,.download-table td .list-action-grid,.automation-table td .list-action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:1fr;align-items:stretch;gap:7px;width:100%;max-width:230px;flex-wrap:nowrap}
+.table-wrap td .list-action-grid>button{align-self:stretch;width:100%;min-width:0;min-height:36px;padding:6px 5px;font-size:.78rem;white-space:normal!important;line-height:1.3;text-align:center}
+@media(min-width:821px){
+ .source-table td:last-child{min-width:172px}
+ .automation-table td:last-child{min-width:168px}
+ .download-table td:last-child{min-width:154px}
+}
+@media(max-width:820px){
+ .card-heading{flex-wrap:wrap;gap:8px}.card-heading-actions{margin-left:auto;max-width:100%}
+ .source-table td .list-action-grid,.history-table td .list-action-grid,.download-table td .list-action-grid,.automation-table td .list-action-grid{max-width:none;width:100%}
+ .table-wrap td .list-action-grid>button{min-height:44px;padding:8px}
+ .card-heading-actions .archive-source-actions{flex-wrap:wrap}
+}

@@ -444,15 +444,38 @@ def flush(*,durable=True):
         db.flush_pending(durable=durable)
         return messages
 
+def _channel_number(chat):
+    # Telethon marks channels/supergroups as -(10**12 + channel_id).
+    # A mere string prefix "-100" also matches small ordinary group IDs.
+    # Without a verified channel peer there is no reliable t.me/c link.
+    value=str(chat)
+    if not re.fullmatch(r"-[1-9][0-9]{0,18}",value):return None
+    number=-int(value)-10**12
+    return number if 0<number<2**63-10**12 else None
+
+def _message_number(mid):
+    value=str(mid)
+    if not re.fullmatch(r"[1-9][0-9]{0,9}",value):return None
+    number=int(value)
+    return number if number<2**31 else None
+
 def message_link(chat,mid,username=""):
-    if str(chat).startswith("-100") and str(chat)[4:].isdigit():
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}",username or ""):return f"https://t.me/{username}/{mid}"
-        return f"https://t.me/c/{str(chat)[4:]}/{mid}"
-    return ""
+    channel,number=_channel_number(chat),_message_number(mid)
+    if channel is None or number is None:return ""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}",username or ""):return f"https://t.me/{username}/{number}"
+    return f"https://t.me/c/{channel}/{number}"
 
 def record_link(m):
-    link=m.get("link","")
-    if re.fullmatch(r"https://t\.me/(?:c/[0-9]+|[A-Za-z][A-Za-z0-9_]{3,31})/[0-9]+",link):return link
+    # Stored canonical public links remain intact when the message ID agrees.
+    # A private link additionally needs to match the known marked channel.
+    # Missing/invalid links on older rows fall back without fetching Telegram.
+    link=m.get("link","") or ""
+    number=_message_number(m["mid"])
+    if number is not None and isinstance(link,str):
+        private=re.fullmatch(r"https://t\.me/c/([1-9][0-9]*)/([1-9][0-9]*)",link)
+        public=re.fullmatch(r"https://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/([1-9][0-9]*)",link)
+        if private and private.group(1)==str(_channel_number(m["chat"])) and private.group(2)==str(number):return link
+        if public and public.group(2)==str(number):return link
     return message_link(m["chat"],m["mid"])
 
 def message_body(m):

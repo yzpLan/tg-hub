@@ -50,10 +50,14 @@ async def main():
  assert m.download_kinds(N(raw_text="web",media=t.MessageMediaWebPage(webpage=t.WebPageEmpty(id=1)),photo=True))==[]
  sent=[]
  class Bot:
-  async def send_message(self,*a,**k):sent.append((a,k))
- e.bot=Bot();e.bot_status="已连接";db.save_settings({"allowed_ids":[123],"bot_enabled":True})
+  async def send_message(self,*a,**k):sent.append((a,k));return N(id=88)
+ from app import workspaces
+ bot_token="70001:"+"x"*30
+ db.save_settings({"allowed_ids":[123],"bot_enabled":True,"bot_token":bot_token,"api_id":12345,"api_hash":"a"*32})
+ workspaces.claim_bot(db.WORKSPACE_ID,bot_token)
+ e.bot=Bot();e.bot_status="已连接";e.bot_identity={"id":"70001"};e.bot_key=(12345,"a"*32,"",True,bot_token)
  class Event:
-  sender_id=123;is_private=True;grouped_id=None;raw_text="hello";media=None
+  sender_id=123;chat_id=123;client=e.bot;message_id=88;is_private=True;grouped_id=None;raw_text="hello";media=None
   message=N(raw_text="hello",id=1)
   async def reply(self,*a,**k):sent.append((a,k))
   async def edit(self,*a,**k):sent.append((a,k))
@@ -62,7 +66,8 @@ async def main():
  a.raw_text="Download: https://example.org/dl/another.apk";await e.on_bot(a)
  bid=next(iter(e.batches));assert len(sent[-1][1]["buttons"])==1 and len(sent[-1][1]["buttons"][0])==2
  assert len(e.batches[bid]["items"])==1 and e.batches[bid]["mask"]!=0
- a.data=(bid+":go").encode();await e.on_callback(a)
+ a.data=(bid+":go").encode();a.message_id=89;await e.on_callback(a);assert bid in e.batches
+ a.message_id=88;await e.on_callback(a);await e.on_callback(a)
  q=db.rows("select * from jobs where account='link' and status='queued'");assert len(q)==1
  await web.job_action(q[0]["id"],web.JobAction(action="cancel"))
  v=await web.inspect_link(web.Link(url="https://example.org/dl/another.apk"))

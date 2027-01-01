@@ -2,7 +2,7 @@
 
 把 Telegram 聊天归档、附件下载、自动转发和定时任务集中到一个本地 Web 管理界面。支持多账号独立工作空间，不需要外部数据库、AI API 或共享 Telegram 会话。
 
-> **1.1.2 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
+> **1.1.3 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
 
 ## 主要功能
 
@@ -32,7 +32,7 @@ docker compose -f compose.release.yml pull
 docker compose -f compose.release.yml up -d
 ~~~
 
-预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.1.2`。`:beta` 为独立测试通道，不建议日常使用。
+预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.1.3`。`:beta` 为独立测试通道，不建议日常使用。
 
 **Portainer / NAS**：新建 Stack，将 release Compose 内容填入；根据本机路径设置环境变量。建议使用绝对宿主机目录路径，确保 PUID/PGID 有写入权限。默认只绑定 `127.0.0.1:8786`，要在可信局域网直接访问，可将 `TG_HUB_BIND` 设为 NAS 私有 IP；不建议直接对公网暴露端口。
 
@@ -77,8 +77,8 @@ TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置
 ~~~sh
 docker compose build
 docker compose up -d
-sh tools/run_smoke_tests.sh tg-hub:1.1.2
-sh tools/compose_smoke.sh tg-hub:1.1.2
+sh tools/run_smoke_tests.sh tg-hub:1.1.3
+sh tools/compose_smoke.sh tg-hub:1.1.3
 ~~~
 
 - [更新日志](CHANGELOG.md)
@@ -104,3 +104,7 @@ Copyright © 2026 yzpLan。TG Hub 使用 [AGPL-3.0 许可证](LICENSE)，核心�
 可在当前工作空间配置 OpenAI 兼容模型，独立启用网页 AI 和现有 Telegram Bot 的 /ai 命令。两入口共用同一权限及工具，默认关闭，不新增模型容器。详见 [AI 接入与数据说明](docs/AI.md)。
 
 升级 1.1.1：旧消息发送权限不会自动扩大，需管理员重新授予；旧 AI 两入口取共同权限范围。原操作账本保留，待审批不自动执行。
+
+## 机器人管理与 AI 摘要
+
+Telegram 机器人菜单第一项为 /ai，并提供归档来源、定时任务、转发规则、下载、历史同步及状态日志等常用操作。仅当前工作空间已授权私聊用户可操作；明确发消息的任务运行需在机器人确认目标和内容。管理密码和登录凭证不在机器人输入。AI 可用自然语言查询今日、最近数日、指定时间范围、多会话及全部归档群；按本地消息完整分批总结，返回实际处理数/总数，遇到模型限流或安全预算上限清楚说明部分结果，不自动补采 Telegram 历史。

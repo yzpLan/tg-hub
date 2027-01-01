@@ -1091,6 +1091,10 @@ async def ai_test(body:AIProviderDraft|None=None,csrf=Depends(auth)):
 async def ai_chat_history(request:Request,csrf=Depends(auth)):
     return ai_service.history(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
 
+@app.get("/api/ai/progress")
+async def ai_progress(request:Request,csrf=Depends(auth)):
+    return ai_service.progress(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
+
 @app.post("/api/ai/chat")
 async def ai_chat(body:AIQuestion,request:Request,csrf=Depends(auth)):
     import sys

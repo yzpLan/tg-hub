@@ -255,6 +255,8 @@ class Engine:
         self.archive_live_since=None;self.archive_transport=None
         self.archive_verified={}
         self.archive_projection_lock=asyncio.Lock();self.archive_projection_last=None;self.archive_projection_retry_at=None
+        from .bot_menu import BotMenu
+        self.bot_menu=BotMenu(self)
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop())]
     async def stop(self):
@@ -405,10 +407,13 @@ class Engine:
                                 self.bot.add_event_handler(self.on_bot,events.NewMessage(incoming=True))
                                 self.bot.add_event_handler(self.on_album,events.Album())
                                 self.bot.add_event_handler(self.on_callback,events.CallbackQuery())
-                            if not self.bot.is_connected():await asyncio.wait_for(self.bot.start(bot_token=cfg["bot_token"]),25)
+                            if not self.bot.is_connected():
+                                self.bot_menu.registration_key=None
+                                await asyncio.wait_for(self.bot.start(bot_token=cfg["bot_token"]),25)
                             bot=await asyncio.wait_for(self.bot.get_me(),12)
                             if not bot or not bot.bot or str(bot.id)!=cfg["bot_token"].split(":")[0]:raise UserError("Bot 会话不匹配")
                             self.bot_identity=self.identity(bot);self.bot_status="已连接"
+                            await self.bot_menu.register()
                         except Exception as e:
                             self.bot_status="连接失败："+(str(e) if isinstance(e,(UserError,registry.WorkspaceError)) else type(e).__name__)
                             if self.bot:await self.bot.disconnect()
@@ -1020,8 +1025,6 @@ class Engine:
         return bool(self.bot_status=="已连接" and event.is_private and event.sender_id in cfg["allowed_ids"] and cfg["bot_enabled"])
     async def on_bot(self,event):
         if not self.allowed(event) or event.grouped_id:return
-        if event.raw_text=="/start":
-            await event.reply("TG Hub 已连接。发送文件、图片、视频、音频，或粘贴下载链接。确认后保存到 NAS。");return
         if restricted(event.message):return
         if not download_kinds(event.message):
 
@@ -1053,20 +1056,25 @@ class Engine:
                         if not self.allowed(event) or not ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject):break
                         await event.reply(answer[pos:pos+3500],parse_mode=None,link_preview=False)
                 return
+            if await self.bot_menu.handle_message(event):return
             links=link_tasks.extract_links(event.raw_text or "")
             links=list(dict.fromkeys(links+[x.url for x in (getattr(event.message,"entities",None) or []) if isinstance(x,types.MessageEntityTextUrl) and isinstance(x.url,str)]))
             if not links:return
+            origin=self.bot_menu.binding(event)
+            if origin is None:return
             if len(links)>1:
                 await event.reply("请一次发送一个下载链接。",parse_mode=None);return
             try:
                 v=await self.inspect_download(links[0],via="机器人")
+                if self.bot_menu.binding(event)!=origin:return
                 items=[(v.get("peer",""),v.get("mid",0),x["kind"],x["name"],x["size"]) for x in v["items"]]
                 await self.make_batch(event.sender_id,items,"user",external=v if v.get("external") else None)
-            except Exception as e:await event.reply("无法读取链接："+(str(e) if isinstance(e,UserError) else type(e).__name__),parse_mode=None,link_preview=False)
+            except Exception as e:
+                if self.bot_menu.binding(event)==origin:await event.reply("无法读取链接："+(str(e) if isinstance(e,UserError) else type(e).__name__),parse_mode=None,link_preview=False)
             return
-        await self.bot_batch(event.sender_id,[event.message])
+        if self.bot_menu.binding(event):await self.bot_batch(event.sender_id,[event.message])
     async def on_album(self,event):
-        if self.allowed(event):await self.bot_batch(event.sender_id,event.messages)
+        if self.bot_menu.binding(event):await self.bot_batch(event.sender_id,event.messages)
     async def bot_batch(self,owner,msgs):
         items=[]
         for m in msgs:
@@ -1083,9 +1091,17 @@ class Engine:
         for key,b in list(self.batches.items()):
             if now-b["time"]>3600:self.batches.pop(key,None)
         if len(self.cache)>1000:self.cache.clear()
-        bid=secrets.token_hex(8);self.batches[bid]={"owner":owner,"items":items,"account":account,"mask":MASK[items[0][2]] if len(items)==1 else 0,"time":now,"external":external}
+        binding=self.bot_menu.owner_binding(owner)
+        if binding is None:return
+        bid=secrets.token_hex(8);self.batches[bid]={"owner":owner,"binding":binding,"message":None,"items":items,"account":account,"mask":MASK[items[0][2]] if len(items)==1 else 0,"time":now,"external":external}
         text,buttons=self.batch_ui(bid)
-        await self.bot.send_message(owner,text,buttons=buttons,parse_mode=None,link_preview=False)
+        try:
+            sent=await self.bot.send_message(owner,text,buttons=buttons,parse_mode=None,link_preview=False)
+            mid=getattr(sent,"id",None)
+            if mid:self.batches[bid]["message"]=mid
+            else:self.batches.pop(bid,None)
+        except BaseException:
+            self.batches.pop(bid,None);raise
     def batch_ui(self,bid):
         b=self.batches[bid];items=[x for x in b["items"] if x[2] in KINDS]
         if len(items)==1:
@@ -1101,19 +1117,26 @@ class Engine:
         return text,buttons
     async def on_callback(self,event):
         if not self.allowed(event):return
+        if event.data.startswith(b"bm:"):
+            await self.bot_menu.callback(event);return
         try:bid,action=event.data.decode().split(":",1)
         except ValueError:return
         b=self.batches.get(bid)
-        if not b or b["owner"]!=event.sender_id or time.time()-b["time"]>3600:await event.answer("选择已过期，请重新发送",alert=True);return
+        binding=self.bot_menu.binding(event)
+        if not b or binding is None or b.get("binding")!=binding or b.get("message")!=getattr(event,"message_id",None) or time.time()-b["time"]>3600:await event.answer("选择已过期，请重新发送",alert=True);return
         if action=="cancel":self.batches.pop(bid);await event.edit("已取消。");return
         if action=="go":
             selected=[i for i in b["items"] if i[2] in MASK and b["mask"]&MASK[i[2]]]
             if not selected:await event.answer("请先选择类型",alert=True);return
-            if b.get("external"):await self.queue_preview(b["external"],{i[2] for i in selected},owner=event.sender_id)
-            else:
-                for p,mid,k,name,size in selected:
-                    j=db.enqueue(b["account"],p,mid,k,name,size);download_queue.job_log_submission(j,"机器人")
-            self.batches.pop(bid);await event.edit(f"✅ 已加入下载队列（{len(selected)} 项）",parse_mode=None);return
+            self.batches.pop(bid,None)
+            try:
+                if b.get("external"):await self.queue_preview(b["external"],{i[2] for i in selected},owner=event.sender_id)
+                else:
+                    for p,mid,k,name,size in selected:
+                        j=db.enqueue(b["account"],p,mid,k,name,size);download_queue.job_log_submission(j,"机器人")
+            except Exception:
+                await event.edit("未确认全部加入队列，请先检查下载任务，再重新提交。",parse_mode=None);return
+            await event.edit(f"✅ 已加入下载队列（{len(selected)} 项）",parse_mode=None);return
         if len(b["items"])==1:return
         if action=="all":b["mask"]=sum(MASK[k] for k in {i[2] for i in b["items"]})
         elif action in MASK:b["mask"]^=MASK[action]
