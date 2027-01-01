@@ -4,7 +4,9 @@ All operations use the current workspace's services; callbacks are short,
 single-use, expiring capabilities bound to the exact bot, sender and message.
 """
 import asyncio, hashlib, re, secrets, sys, time
-from telethon import Button, functions, types, utils
+from datetime import datetime,timezone
+from zoneinfo import ZoneInfo
+from telethon import Button, functions, types, utils, errors
 from app import mcp_tools as tools, mcp_store, workspaces
 
 COMMANDS=[
@@ -14,20 +16,22 @@ COMMANDS=[
     ("cancel","取消当前操作"),
 ]
 TTL=300
+TEMP_IDLE=60
 PAGE=6
+LOG_PAGE=2
 MAX_TOKENS=512
 MAX_FORMS=32
 GROUP=re.compile(r"-[1-9]\d{0,18}")
 PEER=re.compile(r"-?[1-9]\d{0,18}")
-NAV={"home","page","detail","ai"}
+NAV={"home","page","detail","ai","long_log"}
 MENUS={"sources":"采集来源","schedules":"定时任务","forwarding":"转发规则","downloads":"下载任务","history":"历史同步","status":"运行状态","logs":"运行日志"}
 
 class MenuError(Exception):pass
 
 class BotMenu:
     def __init__(self,engine):
-        self.engine=engine;self.tokens={};self.forms={};self.ai_prompts={};self.registration_key=None
-        self.temporary={};self.temp_task=None
+        self.engine=engine;self.tokens={};self.forms={};self.ai_waiting={};self.registration_key=None
+        self.temporary={};self.temp_task=None;self.temp_groups={};self.temp_retries={};self.temp_wakeup=asyncio.Event();self.stopping=False
 
     @property
     def module(self):
@@ -67,44 +71,126 @@ class BotMenu:
 
     def prune(self):
         now=time.monotonic()
-        for table in (self.tokens,self.forms,self.ai_prompts):
+        for table in (self.tokens,self.forms):
             for key,value in list(table.items()):
                 if value["expires"]<=now:table.pop(key,None)
 
+    def _wake_cleanup(self):
+        if self.stopping:return
+        self.temp_wakeup.set()
+        if self.temp_task is None or self.temp_task.done():self.temp_task=asyncio.create_task(self._temp_loop())
+
+    def touch(self,binding):
+        group=self.temp_groups.get(binding)
+        if not group:return
+        deadline=time.monotonic()+TEMP_IDLE
+        group["deadline"]=deadline
+        for key in list(self.temporary):
+            if key[0]==binding:self.temporary[key]=deadline
+
     def track_temp(self,binding,mid):
         if type(mid) is not int or mid<=0:return
-        self.temporary[(binding,mid)]=time.monotonic()+TTL
-        while len(self.temporary)>256:self.temporary.pop(next(iter(self.temporary)))
-        if self.temp_task is None or self.temp_task.done():self.temp_task=asyncio.create_task(self._temp_loop())
+        if binding not in self.temp_groups:self.temp_groups[binding]={"feature":"other","epoch":secrets.token_hex(8),"deadline":time.monotonic()+TEMP_IDLE}
+        self.touch(binding)
+        self.temporary[(binding,mid)]=self.temp_groups[binding]["deadline"]
+        while len(self.temporary)>256:
+            key=next(iter(self.temporary));self.temporary.pop(key,None)
+            self.temp_retries[key]=time.monotonic()
+        while len(self.temp_retries)>256:self.temp_retries.pop(next(iter(self.temp_retries)))
+        self._wake_cleanup()
 
     def track_command(self,event,binding):
         mid=getattr(event,"id",None) or getattr(event.message,"id",None)
         self.track_temp(binding,mid)
 
+    def _detach_group(self,binding):
+        self.cancel(binding);self.temp_groups.pop(binding,None)
+        ids=[]
+        for key in list(self.temporary):
+            if key[0]==binding:ids.append(key[1]);self.temporary.pop(key,None)
+        for token,value in list(self.tokens.items()):
+            if value["binding"]==binding and value["message"] in ids:self.tokens.pop(token,None)
+        return ids
+
+    async def _delete_temp(self,binding,ids,*,retry=True):
+        if not ids:return False
+        try:
+            if self.owner_binding(binding[1])!=binding:return False
+        except Exception:return False
+        # Never delete a message adopted by a newer active group while an old
+        # cleanup was waiting. Only previously tracked private Bot UI IDs.
+        ids=[mid for mid in dict.fromkeys(ids) if (binding,mid) not in self.temporary]
+        if not ids:return False
+        cli=self.engine.bot
+        try:await asyncio.wait_for(cli.delete_messages(binding[1],ids,revoke=True),5)
+        except asyncio.CancelledError:raise
+        except Exception:
+            if retry:
+                try:valid=self.owner_binding(binding[1])==binding
+                except Exception:valid=False
+                if valid:
+                    for mid in ids:self.temp_retries[(binding,mid)]=time.monotonic()+2
+                    while len(self.temp_retries)>256:self.temp_retries.pop(next(iter(self.temp_retries)))
+                    self._wake_cleanup()
+            return False
+        return True
+
+    async def switch(self,binding,feature,*,force=False,command_event=None):
+        group=self.temp_groups.get(binding)
+        if group and group["feature"]==feature and not force:
+            self.touch(binding);return group["epoch"]
+        # All ordinary management features share one primary frame.
+        # A feature/command transition revokes old controls and clears
+        # independent form/confirmation parts, but keeps this exact frame.
+        frame=group.get("menu") if group and group["feature"]!="ai" and feature!="ai" else None
+        if (binding,frame) not in self.temporary:frame=None
+        ids=self._detach_group(binding)
+        self.temp_groups[binding]={"feature":feature,"epoch":secrets.token_hex(8),"deadline":time.monotonic()+TEMP_IDLE}
+        active=self.temp_groups[binding];epoch=active["epoch"]
+        if frame:
+            active["menu"]=frame
+            self.temporary[(binding,frame)]=active["deadline"]
+            ids=[mid for mid in ids if mid!=frame]
+        if command_event is not None:
+            self.track_command(command_event,binding)
+            active["command"]=getattr(command_event,"id",None) or getattr(command_event.message,"id",None)
+        others=[]
+        while len(self.temp_groups)>MAX_FORMS:
+            victim=next(iter(self.temp_groups));others.append((victim,self._detach_group(victim)))
+        self._wake_cleanup()
+        await self._delete_temp(binding,ids)
+        for victim,victim_ids in others:await self._delete_temp(victim,victim_ids)
+        return epoch
+
     async def expire_temp(self,now=None):
-        now=time.monotonic() if now is None else now;groups={}
-        for key,expires in list(self.temporary.items()):
-            if expires<=now:
-                self.temporary.pop(key,None);binding,mid=key
-                groups.setdefault(binding,[]).append(mid)
-        for binding,ids in groups.items():
-            if self.owner_binding(binding[1])!=binding:continue
-            cli=self.engine.bot
-            try:await asyncio.wait_for(cli.delete_messages(binding[1],ids,revoke=True),12)
-            except asyncio.CancelledError:raise
-            except Exception:pass
+        now=time.monotonic() if now is None else now
+        for binding,group in list(self.temp_groups.items()):
+            # Re-check live object after a previous group's network await.
+            if self.temp_groups.get(binding) is group and group["deadline"]<=now:
+                ids=self._detach_group(binding)
+                await self._delete_temp(binding,ids)
+        retries={}
+        for key,due in list(self.temp_retries.items()):
+            if due<=now:
+                self.temp_retries.pop(key,None);binding,mid=key;retries.setdefault(binding,[]).append(mid)
+        for binding,ids in retries.items():await self._delete_temp(binding,ids,retry=False)
 
     async def _temp_loop(self):
         try:
-            while self.temporary:
-                await asyncio.sleep(max(0,min(self.temporary.values())-time.monotonic()))
-                await self.expire_temp()
+            while not self.stopping and (self.temp_groups or self.temp_retries):
+                deadlines=[g["deadline"] for g in self.temp_groups.values()]+list(self.temp_retries.values())
+                self.temp_wakeup.clear()
+                try:await asyncio.wait_for(self.temp_wakeup.wait(),max(0,min(deadlines)-time.monotonic()))
+                except asyncio.TimeoutError:await self.expire_temp()
         finally:self.temp_task=None
 
     async def stop(self):
-        if self.temp_task:
-            self.temp_task.cancel();await asyncio.gather(self.temp_task,return_exceptions=True)
-        self.temporary.clear()
+        self.stopping=True;task=self.temp_task
+        # A simultaneous Event wake and wait_for cancellation can swallow
+        # cancellation on Python 3.11. Clear state and signal explicit stop.
+        self.temporary.clear();self.temp_groups.clear();self.temp_retries.clear();self.ai_waiting.clear()
+        self.temp_wakeup.set()
+        if task:task.cancel();await asyncio.gather(task,return_exceptions=True)
 
     async def register(self,*,explicit=False):
         """At connection/config transition, not per incoming message/tick."""
@@ -113,7 +199,7 @@ class BotMenu:
         key=(id(e.bot),str(identity["id"]),tuple(sorted(cfg["allowed_ids"])),tuple(COMMANDS))
         if self.registration_key==key:return
         if self.registration_key is not None:
-            self.tokens.clear();self.forms.clear();self.ai_prompts.clear()
+            self.tokens.clear();self.forms.clear();self.ai_waiting.clear()
         self.registration_key=key # /start may retry a prior registration failure
         try:
             await asyncio.wait_for(e.bot(functions.bots.SetBotCommandsRequest(scope=types.BotCommandScopeDefault(),lang_code="",commands=[types.BotCommand(command=c,description=d) for c,d in COMMANDS])),12)
@@ -123,9 +209,16 @@ class BotMenu:
             self.registration_failed=True
         else:self.registration_failed=False
 
-    async def reply(self,event,binding,text,choices=None,*,force=False,temporary=False):
+    async def reply(self,event,binding,text,choices=None,*,force=False,temporary=False,unquoted=False,temporary_part=False):
         self.guard(event,binding);self.prune()
+        if temporary or force or temporary_part:
+            if binding not in self.temp_groups:await self.switch(binding,"other")
+            self.touch(binding)
+        epoch=self.temp_groups.get(binding,{}).get("epoch")
         ids=[];buttons=None
+        # Only the single ordinary frame may carry our inline keyboard.
+        # Action acknowledgements/errors are independent plain messages.
+        if choices and not temporary:choices=None
         if choices:
             buttons=[]
             for line in choices:
@@ -142,62 +235,146 @@ class BotMenu:
             prior=getattr(event,"message_id",None) if callback else None
             edit=getattr(event,"edit",None)
             mid=None
-            if temporary and not force and edit and (binding,prior) in self.temporary:
+            group=self.temp_groups.get(binding)
+            menu=group.get("menu") if group and temporary and not force else None
+            if menu and (binding,menu) in self.temporary:
                 try:
-                    await edit(text,buttons=buttons,parse_mode=None,link_preview=False)
-                    mid=prior
-                except Exception:pass
+                    if edit and prior==menu:
+                        await edit(text,buttons=buttons,parse_mode=None,link_preview=False)
+                    else:
+                        await self.engine.bot.edit_message(binding[1],menu,text,buttons=buttons,parse_mode=None,link_preview=False)
+                    mid=menu
+                except errors.MessageNotModifiedError:mid=menu
+                except Exception:
+                    # The old page may have been deleted externally. Revoke
+                    # its buttons before replacing it; never edit a result.
+                    if self.temp_groups.get(binding,{}).get("epoch")!=epoch:
+                        for token in ids:self.tokens.pop(token,None)
+                        return None
+                    self.temporary.pop((binding,menu),None);group.pop("menu",None)
+                    for token,value in list(self.tokens.items()):
+                        if value["binding"]==binding and value["message"]==menu:self.tokens.pop(token,None)
+                    await self._delete_temp(binding,[menu])
+                    if self.temp_groups.get(binding,{}).get("epoch")!=epoch:
+                        for token in ids:self.tokens.pop(token,None)
+                        return None
             if mid is None:
-                send=getattr(event,"respond",None) if callback else None
-                send=send or event.reply
-                message=await send(text,buttons=buttons,parse_mode=None,link_preview=False)
+                self.guard(event,binding)
+                send=getattr(event,"respond",None) if callback or unquoted else None
+                kwargs={"buttons":buttons,"parse_mode":None,"link_preview":False}
+                if unquoted and send is None:kwargs["reply_to"]=None
+                message=await (send or event.reply)(text,**kwargs)
                 mid=getattr(message,"id",None)
-            if mid and (temporary or force):self.track_temp(binding,mid)
+            if mid and (temporary or force or temporary_part):
+                if self.temp_groups.get(binding,{}).get("epoch")!=epoch or self.binding(event)!=binding:
+                    for token in ids:self.tokens.pop(token,None)
+                    await self._delete_temp(binding,[mid]);return None
+                self.track_temp(binding,mid)
+                if temporary and not force:
+                    active=self.temp_groups[binding]
+                    active["menu"]=mid;active["frame_revision"]=active.get("frame_revision",0)+1
+                    # Preserve repeatable read-only navigation but invalidate
+                    # all old mutation controls on the replaced frame.
+                    for token,value in list(self.tokens.items()):
+                        if token not in ids and value["binding"]==binding and value["message"]==mid and value["action"] not in NAV:self.tokens.pop(token,None)
             if not mid:
                 for token in ids:self.tokens.pop(token,None)
                 return None
             for token in ids:
-                if token in self.tokens:self.tokens[token]["message"]=mid
+                if token in self.tokens:
+                    self.tokens[token]["message"]=mid
+                    self.tokens[token]["frame_revision"]=self.temp_groups.get(binding,{}).get("frame_revision")
+            if temporary and not force:
+                active=self.temp_groups.get(binding)
+                if active and active["epoch"]==epoch and active["feature"]!="ai":
+                    cmd_mid=active.pop("command",None)
+                    if cmd_mid!=mid and (binding,cmd_mid) in self.temporary:
+                        self.temporary.pop((binding,cmd_mid),None)
+                        await self._delete_temp(binding,[cmd_mid])
             return mid
         except BaseException:
             for token in ids:self.tokens.pop(token,None)
             raise
 
-    async def text(self,event,binding,text):
+    async def text(self,event,binding,text,*,temporary_part=False):
         # Split the exact confirmed outgoing text when needed. No formatting,
         # link previews or arbitrary executable command interpretation.
-        for start in range(0,len(text),1800):await self.reply(event,binding,text[start:start+1800])
+        for start in range(0,len(text),1800):await self.reply(event,binding,text[start:start+1800],temporary_part=temporary_part)
 
     def button(self,label,verb,**args):return (label,verb,args)
     def home_button(self):return [self.button("主菜单","home")]
 
     def cancel(self,binding):
-        self.forms.pop(binding,None);self.ai_prompts.pop(binding,None)
+        self.forms.pop(binding,None)
         for k,v in list(self.tokens.items()):
             if v["binding"]==binding and v["action"] not in NAV:self.tokens.pop(k,None)
 
-    async def ai_intro(self,event,binding):
-        from app import ai_store
-        self.cancel(binding)
-        if not ai_store.actor(self.db.WORKSPACE_ID,"bot_ai",str(binding[1])):
-            await self.reply(event,binding,"此工作空间未启用机器人 AI。",[self.home_button()]);return
-        while len(self.ai_prompts)>=MAX_FORMS:self.ai_prompts.pop(next(iter(self.ai_prompts)))
-        mid=await self.reply(event,binding,"请输入 AI 问题（回复本条消息）。查询结果可能发送给本账号配置的模型 API。/cancel 取消。",force=True)
-        if mid and self.binding(event)==binding:self.ai_prompts[binding]={"message":mid,"expires":time.monotonic()+TTL}
+    def _detach_ai(self,binding):
+        waiting=self.ai_waiting.pop(binding,None)
+        if not waiting:return []
+        return [mid for mid in (waiting.get("message"),waiting.get("command")) if type(mid) is int and mid>0]
 
-    def take_ai_reply(self,event):
+    async def cancel_ai(self,binding):
+        # AI ForceReply has its own lifecycle, independent of ordinary menu
+        # idle timers and wizard forms. Only explicit cancel/retrigger/reply
+        # removes the exact stored AI message and optional pure command.
+        await self._delete_temp(binding,self._detach_ai(binding))
+
+    async def ai_intro(self,event,binding,*,command=False):
+        from app import ai_store
+        self.guard(event,binding)
+        enabled=bool(ai_store.actor(self.db.WORKSPACE_ID,"bot_ai",str(binding[1])))
+        old=self._detach_ai(binding)
+        cmd_mid=(getattr(event,"id",None) or getattr(event.message,"id",None)) if command else None
+        waiting={"message":None,"command":cmd_mid}
+        self.ai_waiting[binding]=waiting
+        evicted=[]
+        while len(self.ai_waiting)>MAX_FORMS:
+            victim=next(iter(self.ai_waiting));evicted.append((victim,self._detach_ai(victim)))
+        await self._delete_temp(binding,old)
+        for victim,ids in evicted:await self._delete_temp(victim,ids)
+        if self.binding(event)!=binding or self.ai_waiting.get(binding) is not waiting:return
+        if not enabled:
+            await self.cancel_ai(binding)
+            if self.binding(event)==binding:await self.reply(event,binding,"此工作空间未启用机器人 AI。")
+            return
+        try:
+            # Native unquoted ForceReply opens the Telegram input, but is not
+            # part of any ordinary menu group and creates no expiry timer.
+            send=getattr(event,"respond",None)
+            kwargs={"buttons":Button.force_reply(),"parse_mode":None,"link_preview":False}
+            if send is None:kwargs["reply_to"]=None
+            result=await (send or event.reply)("AI 问答",**kwargs)
+            mid=getattr(result,"id",None)
+        except BaseException:
+            if self.ai_waiting.get(binding) is waiting:await self.cancel_ai(binding)
+            raise
+        if type(mid) is not int or mid<=0:
+            if self.ai_waiting.get(binding) is waiting:await self.cancel_ai(binding)
+            return
+        if self.binding(event)!=binding or self.ai_waiting.get(binding) is not waiting:
+            await self._delete_temp(binding,[mid]);return
+        waiting["message"]=mid
+        # Hide only the bare command after the prompt is acknowledged. Keep
+        # the actual question text and the reply target visible indefinitely.
+        command_id=waiting.pop("command",None)
+        if type(command_id) is int and command_id>0 and command_id!=mid:
+            await self._delete_temp(binding,[command_id])
+
+    def take_ai_question(self,event):
         self.prune();binding=self.binding(event)
-        if not binding or binding in self.forms:return None
-        prompt=self.ai_prompts.get(binding)
-        replyid=getattr(event,"reply_to_msg_id",None) or getattr(event.message,"reply_to_msg_id",None)
+        if not binding:return None
+        waiting=self.ai_waiting.get(binding)
         text=(event.raw_text or "").strip()
-        if not prompt or not replyid or prompt["message"]!=replyid or not text or text.startswith("/"):return None
-        self.ai_prompts.pop(binding,None)
-        return text
+        replyid=getattr(event,"reply_to_msg_id",None) or getattr(event.message,"reply_to_msg_id",None)
+        if not waiting or not replyid or replyid!=waiting.get("message") or not text or text.startswith("/"):return None
+        # Consume atomically before network cleanup. Ordinary menu/form state
+        # is untouched, and non-reply text never becomes an AI question.
+        return text,binding,self._detach_ai(binding)
 
     async def home(self,event,binding):
         self.cancel(binding)
-        rows=[[self.button("AI 问答","ai")]]
+        rows=[]
         keys=list(MENUS)
         for i in range(0,len(keys),2):rows.append([self.button(MENUS[k],"page",section=k,offset=0) for k in keys[i:i+2]])
         await self.reply(event,binding,"TG Hub 已连接。点击菜单管理当前工作空间，或直接发送文件、图片、视频、音频或下载链接。已配置会话的手动操作受 Telegram 权限与内容保护限制。",rows,temporary=True)
@@ -216,7 +393,11 @@ class BotMenu:
             return cmd in MENUS or cmd in ("start","menu","cancel","input")
         self.prune()
         try:
-            if cmd in ("start","menu","cancel",*MENUS) and text=="/"+cmd:self.track_command(event,binding)
+            if cmd in ("start","menu","cancel",*MENUS):
+                cancelled_ai=self._detach_ai(binding) if cmd=="cancel" else []
+                epoch=await self.switch(binding,"home" if cmd in ("start","menu") else cmd,force=True,command_event=event if match and not (match[3] or "").strip() else None)
+                await self._delete_temp(binding,cancelled_ai)
+                if self.temp_groups.get(binding,{}).get("epoch")!=epoch:return True
             if cmd in ("start","menu"):
                 if cmd=="start":
                     if getattr(self,"registration_failed",False):self.registration_key=None
@@ -230,17 +411,17 @@ class BotMenu:
             form=self.forms.get(binding)
             replyid=getattr(event,"reply_to_msg_id",None) or getattr(event.message,"reply_to_msg_id",None)
             if cmd=="input" or (form and replyid is not None and replyid==form.get("message")):
-                if not form:await self.reply(event,binding,"没有待输入操作，请先打开菜单。",[self.home_button()]);return True
+                if not form:await self.reply(event,binding,"没有待输入操作，请先打开菜单。");return True
                 value=(match[3] or "") if cmd=="input" else (event.raw_text or "")
-                await self.input(event,binding,form,value);return True
+                self.touch(binding);await self.input(event,binding,form,value);return True
             if cmd:self.cancel(binding)
             return False
         except (MenuError,tools.ToolError) as ex:
-            if self.binding(event)==binding:await self.reply(event,binding,str(ex),[self.home_button()])
+            if self.binding(event)==binding:await self.reply(event,binding,str(ex))
             return True
         except asyncio.CancelledError:raise
         except Exception:
-            if self.binding(event)==binding:await self.reply(event,binding,"操作未完成，请检查连接或配置。目前未确认的发送不会自动重试。",[self.home_button()])
+            if self.binding(event)==binding:await self.reply(event,binding,"操作未完成，请检查连接或配置。目前未确认的发送不会自动重试。")
             return True
 
     async def callback(self,event):
@@ -252,16 +433,26 @@ class BotMenu:
         entry=self.tokens.get(token)
         if not entry or entry["binding"]!=binding or entry["message"]!=getattr(event,"message_id",None):
             await event.answer("选择已过期或不属于当前会话，请发送 /start 打开新菜单",alert=True);return
-        if entry["action"] not in NAV:self.tokens.pop(token,None) # mutate one time only
+        group=self.temp_groups.get(binding)
+        revision=group.get("frame_revision") if group else None
+        mutation=entry["action"] not in NAV
+        if mutation:
+            if not group or entry["frame_revision"]!=revision:
+                self.tokens.pop(token,None);await event.answer("选择已过期，请重新打开菜单",alert=True);return
+            self.tokens.pop(token,None) # mutate one time only
+        epoch=group["epoch"] if group else None
         await event.answer()
         try:
             self.guard(event,binding)
+            current=self.temp_groups.get(binding,{})
+            if current.get("epoch")!=epoch or (mutation and current.get("frame_revision")!=revision):return
+            self.touch(binding)
             await self.dispatch(event,binding,entry["action"],entry["args"],token)
         except (MenuError,tools.ToolError) as ex:
-            if self.binding(event)==binding:await self.reply(event,binding,str(ex),[self.home_button()])
+            if self.binding(event)==binding:await self.reply(event,binding,str(ex))
         except asyncio.CancelledError:raise
         except Exception:
-            if self.binding(event)==binding:await self.reply(event,binding,"操作未完成，请检查连接或配置。未确认的发送不会自动重试。",[self.home_button()])
+            if self.binding(event)==binding:await self.reply(event,binding,"操作未完成，请检查连接或配置。未确认的发送不会自动重试。")
 
     async def execute(self,event,binding,tool_name,**args):
         return await tools.execute(self.context(event,binding),tool_name,args)
@@ -360,16 +551,71 @@ class BotMenu:
             await self.peer_entity(ctx,cli,row["chat"],"archive_manage");ctx.guard("archive_manage")
             return await self.module.history_retry(key)
 
+    @staticmethod
+    def log_safe(value,limit=1200):
+        from .engine import diagnostic_label
+        raw=str(value or "")
+        # Redact before truncating; never expose a clipped credential prefix.
+        size=max(1,len(raw))
+        text=diagnostic_label(tools.safe_text(raw,size),size)
+        text=re.sub(r"(?:/data|/downloads|/archives|/vol[^/\s]*)/[^\s<>]+","[路径已隐藏]",text)
+        return text[:limit]+("（内容较长，已截断）" if len(text)>limit else "")
+
+    def format_log(self,row,tz):
+        kinds={"account":"账号连接","auth":"账号认证","archive":"聊天归档","download":"下载中心","forward":"自动转发","schedule":"定时任务","system":"系统运行","maintenance":"存储维护","workspace":"工作空间","config":"配置管理","bot":"机器人","telegram":"Telegram","ai":"AI 问答","mcp":"MCP"}
+        levels={"info":"信息","warning":"警告","error":"错误"}
+        states={"sent":"成功","uncertain":"结果待确认","sending":"执行中","failed":"失败"}
+        stamp=str(row.get("date") or "")
+        try:
+            parsed=datetime.fromisoformat(stamp.replace("Z","+00:00"))
+            if parsed.tzinfo is None:parsed=parsed.replace(tzinfo=timezone.utc)
+            local=parsed.astimezone(ZoneInfo(tz))
+            stamp=local.strftime("%Y/%m/%d %H:%M:%S")+("."+f"{local.microsecond//1000:03d}" if "." in stamp else "")
+        except (ValueError,TypeError,KeyError):stamp="—"
+        kind=kinds.get(row.get("kind"),"系统运行")
+        level=levels.get(row.get("level"),"信息")
+        state=states.get(row.get("status"))
+        text=f"{stamp} · {kind} · {level}"+(f"（{state}）" if state else "")
+        # Structured runtime task context is safe for this authorized manual
+        # menu, but always sanitize values (including private/Bot peer names).
+        if row.get("task_id"):text+="\n任务："+self.log_safe(row.get("name") or row["task_id"],120)
+        for label,key in (("来源","source"),("目标","target")):
+            if row.get(key) or row.get(key+"_title"):
+                text+="\n"+label+"："+self.log_safe(row.get(key+"_title") or row.get(key),120)
+                if row.get(key+"_title") and row.get(key):text+=" ("+self.log_safe(row[key],40)+")"
+        if row.get("detail"):text+="\n"+self.log_safe(row["detail"])
+        return text
+
+    async def log_long_page(self,event,binding,offset):
+        if type(offset) is not int or offset<0:raise MenuError("无效日志页")
+        result=self.module.log_maintenance.unified_page(kind="all",page=offset+1,page_size=1)
+        offset=result["page"]-1
+        body=self.format_log(result["items"][0],result["timezone"]) if result["items"] else "暂无记录"
+        choices=[]
+        if offset>0:choices.append(self.button("上一条","long_log",offset=offset-1))
+        if offset+1<result["total"]:choices.append(self.button("下一条","long_log",offset=offset+1))
+        await self.reply(event,binding,"最近运行日志\n"+body+"\n共 "+str(result["total"])+" 项；当前 "+str(offset+1),([choices] if choices else [])+[self.home_button()],temporary=True)
+
+    async def refresh(self,event,binding,section,key=None,epoch=None):
+        group=self.temp_groups.get(binding)
+        if not group or group["feature"]!=section or (epoch is not None and group["epoch"]!=epoch):return
+        if key is None:await self.page(event,binding,section)
+        else:await self.detail(event,binding,section,key,temporary=True)
+
     async def page(self,event,binding,section,offset=0):
-        if section not in MENUS or not 0<=offset<=5000:raise MenuError("无效菜单")
+        if section not in MENUS or type(offset) is not int or offset<0 or (section!="logs" and offset>5000):raise MenuError("无效菜单")
         choices=[];ctx=self.context(event,binding)
+        epoch=self.temp_groups.get(binding,{}).get("epoch")
         if section=="status":
             result=await tools.execute(ctx,"system_status",{})
+            if self.temp_groups.get(binding,{}).get("epoch")!=epoch:return
             text="运行状态\n版本："+str(result["version"])+"\n个人账号："+("已连接" if result["personal_connected"] else "未连接")+"\n机器人："+("已连接" if result["bot_connected"] else "未连接")+"\n待归档："+str(result["pending_archive_messages"])+" 条\n消息归档间隔："+str(result["archive_interval_minutes"])+" 分钟\n采集来源："+str(self.db.rows("SELECT count(*) n FROM sources")[0]["n"])+"\n待下载："+str(result["waiting_downloads"])+"\n转发总开关："+("开启" if result["forward_master"] else "关闭")+"\n定时总开关："+("开启" if result["schedule_master"] else "关闭")
             await self.reply(event,binding,text,[self.home_button()],temporary=True);return
+        step=LOG_PAGE if section=="logs" else PAGE
         if section=="logs":
-            result=await tools.execute(ctx,"logs_search",{"limit":PAGE,"offset":offset})
-            items=result["items"];text="最近运行日志\n"+"\n".join(f"{x['date']} · {x['kind']} · {x['level']}\n{self.safe(x['detail'],180)}" for x in items)
+            result=self.module.log_maintenance.unified_page(kind="all",page=offset//step+1,page_size=step)
+            items=result["items"];text="最近运行日志\n"+"\n\n".join(self.format_log(x,result["timezone"]) for x in items)
+            offset=(result["page"]-1)*step
         elif section=="sources":
             rows=self.module.source_snapshot();result={"total":len(rows)};items=rows[offset:offset+PAGE];text="实时采集来源"
         elif section in ("schedules","forwarding"):
@@ -394,12 +640,17 @@ class BotMenu:
         total=result["total"];text+="\n共 "+str(total)+" 项；当前 "+str(offset+1 if items else 0)+"–"+str(offset+len(items))
         if not items:text+="\n暂无记录"
         nav=[]
-        if offset>0:nav.append(self.button("上一页","page",section=section,offset=max(0,offset-PAGE)))
-        if offset+PAGE<total and offset+PAGE<=5000:nav.append(self.button("下一页","page",section=section,offset=offset+PAGE))
+        if offset>0:nav.append(self.button("上一页","page",section=section,offset=max(0,offset-step)))
+        if offset+step<total and (section=="logs" or offset+step<=5000):nav.append(self.button("下一页","page",section=section,offset=offset+step))
         if nav:choices.append(nav)
-        choices.append(self.home_button());await self.reply(event,binding,text,choices,temporary=True)
+        choices.append(self.home_button())
+        if section=="logs" and len(text.encode("utf-16-le"))//2>3600:
+            # Both entries remain reachable without Telegram truncation.
+            # Use a single-entry page for the current offset and following pages.
+            return await self.log_long_page(event,binding,offset)
+        await self.reply(event,binding,text,choices,temporary=True)
 
-    async def detail(self,event,binding,section,key,*,temporary=False):
+    async def detail(self,event,binding,section,key,*,temporary=True):
         self.guard(event,binding);buttons=[]
         if section=="downloads":
             row=self.job_row(key,binding);safe=tools.safe_job(row)
@@ -466,8 +717,9 @@ class BotMenu:
         if len(form["values"])<len(form["fields"]):await self.prompt(event,binding,form);return
         self.forms.pop(binding,None)
         section=form["section"];key=form["key"];values=form["values"]
+        epoch=self.temp_groups.get(binding,{}).get("epoch")
         if section=="history":
-            await self.reply(event,binding,f"确认手动历史同步？\n来源：{values['chat']}\n日期：{values['start']} 至 {values['end']}\n扫描上限：{values['limit']} 条",[[self.button("确认同步","history_start",values=values),self.button("取消","home")]])
+            await self.reply(event,binding,f"确认手动历史同步？\n来源：{values['chat']}\n日期：{values['start']} 至 {values['end']}\n扫描上限：{values['limit']} 条",[[self.button("确认同步","history_start",values=values),self.button("取消","home")]],temporary=True)
             return
         if key:
             current=self.group_row(section,key)
@@ -480,16 +732,17 @@ class BotMenu:
         else:
             await self.save_automation(event,binding,section,key,values)
             message="任务已保存为暂停状态。请在详情中明确确认启用。"
-        await self.reply(event,binding,message,[[self.button("返回列表","page",section=section,offset=0)],self.home_button()])
+        await self.reply(event,binding,message)
+        await self.refresh(event,binding,section,key,epoch)
 
     async def confirm_automation(self,event,binding,section,key,action):
-        row=self.group_row(section,key)
+        row=self.group_row(section,key);epoch=self.temp_groups.get(binding,{}).get("epoch")
         if action=="pause":
             self.guard(event,binding)
             table="schedules" if section=="schedules" else "rules"
             self.db.write("UPDATE "+table+" SET enabled=0 WHERE id=?",(key,))
             self.db.log("schedule" if section=="schedules" else "forward","机器人暂停任务："+key)
-            await self.detail(event,binding,section,key);return
+            await self.reply(event,binding,"任务已暂停。");await self.refresh(event,binding,section,key,epoch);return
         if action not in ("run","enable") or (action=="run" and section!="schedules"):raise MenuError("无效操作")
         text="真实立即发送（不改变任务开关）" if action=="run" else "启用自动发送任务（总开关不变）"
         text+=f"\n任务：{self.safe(row['name'])}\n目标：{self.safe(row.get('target_title'))} ({row['target']})"
@@ -498,11 +751,11 @@ class BotMenu:
             if self.safe(message,len(message))!=message:raise MenuError("消息包含疑似凭据，请通过网页查看并确认操作")
             text+="\n计划："+self.safe(row["cron"])+"\n实际发送内容：\n"+message
         else:text+="\n来源："+self.safe(row.get("source_title"))+" ("+row["source"]+")\n包含："+self.safe(row["include"])+"\n排除："+self.safe(row["exclude"])+"\n前缀："+self.safe(row["prefix"])
-        await self.text(event,binding,text)
-        await self.reply(event,binding,"确认以上完整目标与内容？",[[self.button("确认实际发送" if action=="run" else "确认启用","automation",section=section,key=key,action=action,snapshot=row),self.button("取消","home")]])
+        await self.text(event,binding,text,temporary_part=True)
+        await self.reply(event,binding,"确认以上完整目标与内容？",[[self.button("确认实际发送" if action=="run" else "确认启用","automation",section=section,key=key,action=action,snapshot=row),self.button("取消","home")]],temporary=True)
 
     async def automation(self,event,binding,section,key,action,snapshot,token):
-        row=self.group_row(section,key);ctx=self.context(event,binding)
+        row=self.group_row(section,key);ctx=self.context(event,binding);epoch=self.temp_groups.get(binding,{}).get("epoch")
         if row!=snapshot:raise MenuError("任务配置已变化，请重新打开预览")
         kind="schedule" if section=="schedules" else "forward"
         async with tools.tg_scope(ctx,"message_send") as cli:
@@ -537,42 +790,58 @@ class BotMenu:
                     self.db.finish(dispatch_key,"sent");self.db.log("schedule","机器人手动定时任务发送成功："+key)
                     answer="已真实发送，Telegram 确认消息 #"+str(msg.id)
             else:raise MenuError("无效操作")
-        await self.reply(event,binding,answer,[[self.button("返回列表","page",section=section,offset=0)],self.home_button()])
+        await self.reply(event,binding,answer)
+        await self.refresh(event,binding,section,key,epoch)
 
     async def dispatch(self,event,binding,action,args,token):
         self.guard(event,binding)
-        if action=="home":await self.home(event,binding)
+        epoch=self.temp_groups.get(binding,{}).get("epoch")
+        if action=="home":
+            epoch=await self.switch(binding,"home")
+            if self.temp_groups.get(binding,{}).get("epoch")==epoch:await self.home(event,binding)
         elif action=="ai":await self.ai_intro(event,binding)
         elif action=="page":
-            self.cancel(binding);await self.page(event,binding,**args)
+            epoch=await self.switch(binding,args["section"])
+            if self.temp_groups.get(binding,{}).get("epoch")==epoch:self.cancel(binding);await self.page(event,binding,**args)
         elif action=="detail":
-            self.cancel(binding);await self.detail(event,binding,**args,temporary=True)
-        elif action=="form":await self.form(event,binding,**args)
+            epoch=await self.switch(binding,args["section"])
+            if self.temp_groups.get(binding,{}).get("epoch")==epoch:self.cancel(binding);await self.detail(event,binding,**args,temporary=True)
+        elif action=="long_log":
+            epoch=await self.switch(binding,"logs")
+            if self.temp_groups.get(binding,{}).get("epoch")==epoch:await self.log_long_page(event,binding,**args)
+        elif action=="form":
+            epoch=await self.switch(binding,args["section"])
+            if self.temp_groups.get(binding,{}).get("epoch")==epoch:self.cancel(binding);await self.form(event,binding,**args)
         elif action=="source_toggle":
             await self.toggle_source(event,binding,args["key"],args["enabled"])
-            await self.detail(event,binding,"sources",args["key"])
+            await self.reply(event,binding,"来源已开启。" if args["enabled"] else "来源已暂停。")
+            await self.refresh(event,binding,"sources",args["key"],epoch)
         elif action=="confirm_remove":
             row=self.group_row("sources",args["key"]);snapshot={k:row[k] for k in ("chat","title","keyword","retention_days","enabled","archive_started_at")}
-            await self.reply(event,binding,f"确认移除 {self.safe(row['title'])} ({row['chat']})？仅停止采集并移除来源，保留全部归档。",[[self.button("确认移除","remove",key=args["key"],snapshot=snapshot),self.button("取消","home")]])
+            await self.reply(event,binding,f"确认移除 {self.safe(row['title'])} ({row['chat']})？仅停止采集并移除来源，保留全部归档。",[[self.button("确认移除","remove",key=args["key"],snapshot=snapshot),self.button("取消","home")]],temporary=True)
         elif action=="remove":
             row=self.group_row("sources",args["key"])
             if any(row[k]!=v for k,v in args["snapshot"].items()):raise MenuError("来源配置已变化，请重新确认")
             self.guard(event,binding);await self.module.source_remove(args["key"],self.module.RemoveSource(erase=False))
-            await self.reply(event,binding,"已移除来源，已有归档保留。",[self.home_button()])
+            await self.reply(event,binding,"已移除来源，已有归档保留。")
+            await self.refresh(event,binding,"sources",epoch=epoch)
         elif action=="job":
             row=self.job_row(args["key"],binding)
             if row["status"]!=args["status"]:raise MenuError("任务状态已变化，请重新查看")
             self.guard(event,binding);await self.module.job_action(row["id"],self.module.JobAction(action=args["action"]))
-            await self.detail(event,binding,"downloads",row["id"])
+            await self.reply(event,binding,"下载任务操作已提交。")
+            await self.refresh(event,binding,"downloads",row["id"],epoch)
         elif action=="history_start":
             result=await self.history_start(event,binding,args["values"])
-            await self.reply(event,binding,"历史同步任务已"+("存在" if result.get("reused") else "创建")+"："+str(result["id"]),[self.home_button()])
+            await self.reply(event,binding,"历史同步任务已"+("存在" if result.get("reused") else "创建")+"："+str(result["id"]))
+            await self.refresh(event,binding,"history",epoch=epoch)
         elif action=="confirm_history_retry":
             row=self.group_row("history",args["key"])
-            await self.reply(event,binding,f"确认重新同步 {self.safe(row['title'])} ({row['chat']}) 的 {row['start']} 至 {row['end']}？",[[self.button("确认同步","history_retry",key=row["id"]),self.button("取消","home")]])
+            await self.reply(event,binding,f"确认重新同步 {self.safe(row['title'])} ({row['chat']}) 的 {row['start']} 至 {row['end']}？",[[self.button("确认同步","history_retry",key=row["id"]),self.button("取消","home")]],temporary=True)
         elif action=="history_retry":
             result=await self.history_retry(event,binding,args["key"])
-            await self.reply(event,binding,"已重新提交历史同步："+str(result["id"]),[self.home_button()])
+            await self.reply(event,binding,"已重新提交历史同步："+str(result["id"]))
+            await self.refresh(event,binding,"history",epoch=epoch)
         elif action=="confirm_automation":await self.confirm_automation(event,binding,**args)
         elif action=="automation":await self.automation(event,binding,**args,token=token)
         else:raise MenuError("无效操作")

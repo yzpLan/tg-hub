@@ -31,12 +31,44 @@ async def main():
     assert "archive_low_write" not in system_js and "archive_projection_seconds" not in system_js
     cards=[system_js.index('card("'+title+'"') for title in ("聊天归档设置","AI 设置","MCP 设置","配置备份与迁移","数据清理","关于")]
     assert cards==sorted(cards)
-    assert "查询 + 任务管理 + 消息发送" in system_js and "允许操作：" in system_js
+    assert "查询＋任务管理＋消息发送" in system_js and "保存后按所选档位生效" in system_js
     assert "清除已保存的 API 密钥" not in system_js and "查询模型" in system_js
     assert "本次明确请求发送" not in system_js and "权限设置</button>" not in system_js
-    assert "s.display_name" in system_js and "function aiMarkdown" in system_js and "request_id:requestId" in system_js
+    assert "s.display_name" in system_js and "function aiMarkdown" in system_js and "request_id:id" in system_js
     assert 'class="ai-entry-options"' in system_js and 'compositionstart' in system_js and 'compositionend' in system_js and 'e.repeat' in system_js and 'f.requestSubmit(submit)' in system_js
-    assert 'api("/ai/progress")' in system_js and 'stopProgress()' in system_js
+    assert 'api("/ai/progress?"+new URLSearchParams({request_id:record.id}))' in system_js and 'r.request_id===record.id' in system_js and 'stopAiView()' in system_js
+    assert 'ai-history-more' in system_js and 'before:cursor,limit:PAGE_SIZE' in system_js and 'mergeMessages(r.messages,true)' in system_js
+    assert 'r.next_before>=cursor' in system_js and 'active_request_id' in system_js and 'aiRetry={id,question:text}' in system_js
+    assert 'function routeReader(n)' in system_js and 'AbortController' in system_js and 'ROUTE_READ_TIMEOUT_MS' in system_js
+    assert 'if(body!==undefined)return api(url,body)' in system_js and 'routeController.abort()' in system_js
+    assert 'routeShell(p)' in system_js and 'loadArchiveSettings();loadAI();loadMCP()' in system_js
+    assert 'const dialogPrefetch=settledRead(api("/dialogs"))' in archive_js and 'const initialList=settledRead(api("/backfill/list?"' in archive_js
+    assert 'search().catch(e=>toast(e.message));reloadSources();reloadTasks();reloadConfig()' in archive_js and 'config||api("/settings")' in archive_js
+    assert 'cancelSearch()' in archive_js and 'controller.signal' in archive_js and 'sourceOptions()' in archive_js
+    assert '/ai/history-state' in system_js and 'clear_telegram_revision' in system_js and 'telegram_scope' in system_js
+    assert 'm.source!=="telegram"' in system_js and 'files_calculating' in system_js and 'history_saved===false' in system_js
+    assert 'ai-progress-title' in system_js and 'ai-pending' in system_js
+    assert 'capability-grid' not in system_js and '自定义能力' not in system_js
+    assert 'const mcpRoles={read:"查询",manage:"查询＋任务管理",send:"查询＋任务管理＋消息发送"}' in system_js
+    assert 'const selection=()=>[...mcpPreset[select.value]]' in system_js
+    assert '"message_send","private_read","private_send"' in system_js and '保存后按所选档位生效' in system_js
+    assert 'roleFields(s.role,s.capabilities,"ai-shared",{inlinePassword:false})' in system_js
+    assert 'id="ai-settings-form" autocomplete="off"' in system_js and 'name="base_url" type="url" autocomplete="off"' in system_js
+    assert 'function authorizeAiSettings' in system_js and 'name="admin_password" autocomplete="current-password"' in system_js
+    assert 'restoreAuthorizationDraft()' in system_js and 'workspaceId!==wid' in system_js
+    assert 'capability-grid' not in (static/"style.css").read_text()
+    layout=(static/"index.html").read_text()
+    sidebar=layout[layout.index('<aside'):layout.index('</aside>')]
+    assert 'id="workspace-name"' in sidebar and 'id="workspace-detail"' in sidebar and 'id="workspace-avatar"' in sidebar and 'id="workspace-select"' not in sidebar
+    assert 'class="profile-workspace"' in layout and 'id="workspace-add-shortcut"' in layout and 'id="workspace-select"' in layout
+    assert 'id="profile-workspace-detail"' not in layout and 'id="profile-workspace-name"' not in layout
+    assert 'profile-workspace-detail' not in system_js and 'profile-workspace-name' not in system_js
+    assert 'mobile-workspace' not in layout and 'mobile-account-bar' not in layout
+    assert 'mobile-workspace' not in system_js and 'mobile-account-bar' not in system_js
+    assert 'mobile-account-bar' not in (static/"style.css").read_text()
+    menu=layout[layout.index('id="profile-menu"'):layout.index('</header>')]
+    positions=[menu.index('id="'+control+'"') for control in ("open-profile","open-settings","theme-select","workspace-select","workspace-manage","workspace-add-shortcut","open-about","logout")]
+    assert positions==sorted(positions)
     assert 'listBatchToggle("job-batch-toggle")' in system_js and 'listBatchToggle(prefix+"-batch-toggle")' in system_js
     assert 'listBatchToggle("source-batch-toggle")' in archive_js and 'id="archive-flush-now" class="primary"' in archive_js
     assert 'source-actions list-action-grid' in archive_js and '无可用链接' in archive_js

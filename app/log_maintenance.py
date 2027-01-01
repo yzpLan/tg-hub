@@ -346,8 +346,7 @@ def unified_page(kind="", start="", end="", status="", task="", page=1, page_siz
     if task:
         where.append("task_id=?");args.append(task)
     clause = " WHERE " + " AND ".join(where) if where else ""
-    with db.conn(visible=True) as c:
-        c.execute("BEGIN")
+    with db.read_snapshot(visible=True) as c:
         # Include only the necessary partitions when filtered, with one
         # transaction and global database ordering/pagination for mixed logs.
         ctes, sources, base_args = [], [], []

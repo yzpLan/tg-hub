@@ -100,6 +100,34 @@ def conn(*,replayable=False,visible=False,barrier=False):
         finally:c.close()
 
 @contextmanager
+def read_snapshot(*,visible=False):
+    """Pin a read-only WAL snapshot together with the exact in-memory overlay.
+
+    Copy TEMP rows and pin the durable snapshot while holding BUFFER_LOCK;
+    subsequent SELECTs may run without that lock. A concurrent flush cannot
+    appear twice (the earlier durable snapshot plus its matching TEMP rows stay
+    frozen), and new messages are available on the next fresh request.
+    """
+    c=None
+    try:
+        with BUFFER_LOCK:
+            c=sqlite3.connect(DB,timeout=10)
+            c.row_factory=sqlite3.Row
+            c.execute("PRAGMA busy_timeout=10000")
+            c.execute("PRAGMA foreign_keys=ON")
+            if visible:
+                _visible(c)
+                c.commit()
+            c.execute("PRAGMA query_only=ON")
+            c.execute("BEGIN")
+            c.execute("SELECT count(*) FROM main.sqlite_master").fetchone()
+        yield c
+    finally:
+        if c is not None:
+            c.rollback()
+            c.close()
+
+@contextmanager
 def runtime_wal():
     """Keep an idle WAL connection alive for the worker lifespan.
 
@@ -160,6 +188,8 @@ def init(storage=True, lazy_unbound=False):
                 if field not in cols:c.execute("ALTER TABLE "+table+" ADD COLUMN "+field+" TEXT NOT NULL DEFAULT ''")
         from . import log_maintenance
         log_maintenance.init(c)
+        from app import ai_history
+        ai_history.init(c)
         if WORKSPACE_ID=="main":
             from app.workspaces import init_registry
             init_registry(c)

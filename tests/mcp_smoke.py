@@ -36,7 +36,7 @@ try:
         except OSError:time.sleep(.1)
     else:raise AssertionError("server unavailable")
     csrf=req("/api/login",{"username":"root","password":"admin"})["csrf"]
-    assert req("/api/mcp/settings")=={"enabled":False,"keys":[]}
+    assert req("/api/mcp/settings")=={"enabled":False,"requests_per_minute":0,"keys":[]}
     key=req("/api/mcp/keys",{"name":"client","role":"read"})
     token=key["token"];kid=key["id"]
     assert token not in json.dumps(req("/api/mcp/settings"))

@@ -83,13 +83,12 @@ def save(wid,body,*,authorized_highest=False):
         c.execute("BEGIN IMMEDIATE");mcp_store._active(c,wid)
         old=_cfg(c,wid);new_key=key_for(old,base,key) if base else ""
         current={kind:_entry(c,wid,kind) for kind in entries}
-        # Privilege changes and entry activation are checked atomically against
-        # the latest stored policy, not against client-provided former settings.
-        expands=role=="send" and (old["role"]!="send" or bool(set(caps)-set(_caps(old))) or any(
-            enabled and (not current[kind] or not current[kind]["enabled"] or current[kind]["role"]!="send" or
-                current[kind]["reauthorize_required"] or bool(set(caps)-set(mcp_store.resolved_caps(current[kind]))))
-            for kind,enabled in entries.items()))
-        if expands and not authorized_highest:raise mcp_store.AdminPasswordRequired("新增最高权限需要管理员密码")
+        # The administrator explicitly saves one of three cumulative AI
+        # roles. Only a true transition from a lower role into send requires
+        # password verification; saving a role already authorized as send is
+        # not a new role grant. External MCP keys keep their stricter gates.
+        elevates=role=="send" and old["role"]!="send"
+        if elevates and not authorized_highest:raise mcp_store.AdminPasswordRequired("新增最高权限需要管理员密码")
         max_tokens=body.get("max_output_tokens",old["max_output_tokens"]);timeout=body.get("question_timeout_seconds",old["question_timeout_seconds"])
         if type(max_tokens) is not int or not (max_tokens==0 or 256<=max_tokens<=MAX_OUTPUT_TOKENS):raise mcp_store.AccessError("最大输出 Token 请输入 0（自动）或 256–16384")
         if type(timeout) is not int or not 30<=timeout<=900:raise mcp_store.AccessError("问答超时请输入 30–900 秒")
@@ -106,7 +105,7 @@ def save(wid,body,*,authorized_highest=False):
                 kid=secrets.token_hex(8);now=db.utcnow()
                 c.execute("INSERT INTO mcp_keys(id,workspace,name,role,key_hash,caps,enabled,created,updated,actor_kind) VALUES(?,?,?,?,?,?,?,?,?,?)",(kid,wid,"网页 AI" if kind=="web_ai" else "Telegram Bot AI",role,secrets.token_hex(32),json.dumps(caps),int(enabled),now,now,kind))
             elif provider_changed or policy_changed or (int(enabled),role,caps)!=(row["enabled"],row["role"],mcp_store.resolved_caps(row)) or row["reauthorize_required"]:
-                c.execute("UPDATE mcp_keys SET enabled=?,role=?,caps=?,standing_targets='[]',reauthorize_required=CASE WHEN ?=1 THEN 0 ELSE reauthorize_required END,revision=revision+1,updated=? WHERE id=?",(int(enabled),role,json.dumps(caps),int(role!="send" or authorized_highest),db.utcnow(),row["id"]))
+                c.execute("UPDATE mcp_keys SET enabled=?,role=?,caps=?,standing_targets='[]',reauthorize_required=CASE WHEN ?=1 THEN 0 ELSE reauthorize_required END,revision=revision+1,updated=? WHERE id=?",(int(enabled),role,json.dumps(caps),int(role!="send" or old["role"]=="send" or authorized_highest),db.utcnow(),row["id"]))
                 mcp_store._revoke(c,wid,row["id"])
     return settings(wid)
 

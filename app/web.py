@@ -207,24 +207,76 @@ def dashboard_file_bytes(root):
         return total
     except OSError:return None
 
-@app.get("/api/dashboard")
-async def dashboard(csrf=Depends(auth)):
-    stats={k:db.rows(q)[0]["n"] for k,q in {
+# Limit parallel heavyweight reads for this workspace; the ordinary archive
+# overlay lock still guarantees a consistent view and all write paths are unchanged.
+_nav_slots=asyncio.Semaphore(3)
+_nav_heavy_slots=asyncio.Semaphore(1)
+async def _nav_read(fn,*args,heavy=False,request=None):
+    slots=_nav_heavy_slots if heavy else _nav_slots
+    if request is None:await slots.acquire()
+    else:
+        # Only queued reads check their own disconnect. No background timer:
+        # an abandoned page is not worth starting another large DB query.
+        while True:
+            if await request.is_disconnected():raise HTTPException(499,"页面已切换")
+            try:
+                await asyncio.wait_for(slots.acquire(),.1)
+                break
+            except asyncio.TimeoutError:continue
+        try:
+            if await request.is_disconnected():raise HTTPException(499,"页面已切换")
+        except BaseException:
+            slots.release()
+            raise
+    # A disconnected browser cannot interrupt an in-flight SQLite query. Hold
+    # its slot until the worker really finishes; queued callers can cancel.
+    task=asyncio.create_task(asyncio.to_thread(fn,*args))
+    def finished(done):
+        slots.release()
+        if not done.cancelled():done.exception()
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+def _dashboard_stats():
+    queries={
         "messages":"SELECT count(*) n FROM (SELECT DISTINCT chat,mid FROM archive_records WHERE NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid))","sources":"SELECT count(*) n FROM sources",
         "queued":"SELECT count(*) n FROM jobs WHERE status IN ('queued','running','finalizing','paused')",
         "completed":"SELECT count(*) n FROM jobs WHERE status='complete'","failed":"SELECT count(*) n FROM jobs WHERE status='failed'",
         "rules":"SELECT count(*) n FROM rules WHERE enabled=1","schedules":"SELECT count(*) n FROM schedules WHERE enabled=1",
-        "bytes":"SELECT COALESCE(sum(bytes),0) n FROM jobs WHERE status='complete'"}.items()}
+        "bytes":"SELECT COALESCE(sum(bytes),0) n FROM jobs WHERE status='complete'"}
+    with db.read_snapshot(visible=True) as c:
+        return {key:c.execute(query).fetchone()["n"] for key,query in queries.items()}
+
+_dashboard_file_task=None
+async def _refresh_dashboard_files(root):
+    global _dashboard_file_task
+    try:
+        try:value=await asyncio.to_thread(dashboard_file_bytes,root)
+        except Exception:value=None
+        if db.DOWNLOADS==root:
+            _dashboard_file_cache.clear()
+            _dashboard_file_cache[str(root)]=(time.monotonic(),value)
+    finally:_dashboard_file_task=None
+
+def _dashboard_read(root):
     import shutil
-    root=db.DOWNLOADS;now=time.monotonic();cached=_dashboard_file_cache.get(str(root))
-    if cached is None or now-cached[0]>=30:
-        value=await asyncio.to_thread(dashboard_file_bytes,root)
-        _dashboard_file_cache.clear();_dashboard_file_cache[str(root)]=(now,value)
-    stats["files_bytes"]=_dashboard_file_cache[str(root)][1]
+    stats=_dashboard_stats()
     try:disk=shutil.disk_usage(root)
     except OSError:disk=shutil.disk_usage(registry.download_root())
-    return {"stats":stats,"engine":engine.state(),"config":public_config(),"disk":{"free":disk.free,"total":disk.total},
-            "events":log_maintenance.recent_activity()}
+    return stats,disk,engine.state(),public_config(),log_maintenance.recent_activity()
+
+@app.get("/api/dashboard")
+async def dashboard(request:Request,csrf=Depends(auth)):
+    global _dashboard_file_task
+    root=db.DOWNLOADS
+    stats,disk,state,config,events=await _nav_read(_dashboard_read,root,request=request)
+    now=time.monotonic();cached=_dashboard_file_cache.get(str(root))
+    if cached is None or now-cached[0]>=30:
+        if _dashboard_file_task is None or _dashboard_file_task.done():
+            _dashboard_file_task=asyncio.create_task(_refresh_dashboard_files(root))
+    stats["files_bytes"]=cached[1] if cached else None
+    stats["files_calculating"]=bool(_dashboard_file_task and not _dashboard_file_task.done())
+    return {"stats":stats,"engine":state,"config":config,"disk":{"free":disk.free,"total":disk.total},"events":events}
 @app.post("/api/dashboard/activity/clear")
 async def clear_dashboard_activity(csrf=Depends(auth)):
     return {"cleared":log_maintenance.clear_recent_activity()}
@@ -237,7 +289,7 @@ class Settings(BaseModel):
     user_enabled:bool|None=None;bot_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
     timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);archive_projection_minutes:int|None=Field(default=None,ge=1,le=60,strict=True)
 @app.get("/api/settings")
-async def get_settings(csrf=Depends(auth)):return public_config()
+async def get_settings(csrf=Depends(auth)):return await _nav_read(public_config)
 @app.post("/api/settings")
 async def save_settings(body:Settings,csrf=Depends(auth)):
     data=body.model_dump(exclude_none=True);old=db.settings()
@@ -283,7 +335,7 @@ async def account_2fa(body:Code,csrf=Depends(auth)):
     except UserError:raise
     except Exception:raise UserError("两步验证失败")
 @app.get("/api/account/state")
-async def account_state(csrf=Depends(auth)):return engine.state()
+async def account_state(csrf=Depends(auth)):return await _nav_read(engine.state)
 @app.post("/api/account/test-user")
 async def test_user_connection(csrf=Depends(auth)):return await engine.test_user_connection()
 class TestBot(BaseModel):
@@ -339,14 +391,30 @@ def source_snapshot():
         r["status"]="已暂停" if not r["enabled"] else "账号未连接" if engine.user_status!="已连接" else "采集异常" if r["last_error"] else ("实时采集中" if r["live_count"] else "等待新消息")
     return rows
 @app.get("/api/sources")
-async def sources(csrf=Depends(auth)):return source_snapshot()
+async def sources(request:Request,csrf=Depends(auth)):return await _nav_read(source_snapshot,heavy=True,request=request)
 @app.get("/api/archive/source-state")
-async def archive_source_state(check:bool=False,csrf=Depends(auth),q:str="",status:str="",limit:int|None=None,offset:int=0):
-    meta=await archive_info(check,csrf)
-    rows=source_snapshot()
+async def archive_source_state(request:Request,check:bool=False,csrf=Depends(auth),q:str="",status:str="",limit:int|None=None,offset:int=0):
+    rows,meta=await _nav_read(_source_payload,heavy=True,request=request)
     if limit is None:return {"sources":rows,"meta":meta}
     try:return {**archive_lists.source_page(rows,q,status,limit,offset),"meta":meta}
     except ValueError as e:raise UserError(str(e))
+def _source_payload():
+    return source_snapshot(),archive_metadata()
+
+# Only active SSE subscribers share a sub-second snapshot. Ordinary GET
+# reads remain freshly queried, and no worker or polling survives idle clients.
+_source_stream_lock=asyncio.Lock()
+_source_stream_cache=(0,None)
+async def _stream_payload():
+    global _source_stream_cache
+    async with _source_stream_lock:
+        now=time.monotonic()
+        stamp,value=_source_stream_cache
+        if value is None or now-stamp>=.8:
+            value=await _nav_read(_source_payload,heavy=True)
+            _source_stream_cache=(time.monotonic(),value)
+        return value
+
 @app.get("/api/archive/source-events")
 async def source_events(request:Request,csrf=Depends(auth),q:str="",status:str="",limit:int|None=None,offset:int=0):
     if limit is not None:
@@ -356,15 +424,15 @@ async def source_events(request:Request,csrf=Depends(auth),q:str="",status:str="
     async def stream():
         previous="";heartbeat=0;session_check=0
         while not await request.is_disconnected():
-            row=registry.get(db.WORKSPACE_ID)
+            row=await asyncio.to_thread(registry.get,db.WORKSPACE_ID)
             if not row or row["state"]!="active":break
             now=time.monotonic()
             if now>=session_check:
-                if not shared_db.session(token):break
+                if not await asyncio.to_thread(shared_db.session,token):break
                 session_check=now+15
-            rows=source_snapshot()
+            rows,meta=await _stream_payload()
             payload={"sources":rows} if limit is None else archive_lists.source_page(rows,q,status,limit,offset)
-            message=json.dumps({**payload,"meta":archive_metadata()},ensure_ascii=False,separators=(",",":"))
+            message=json.dumps({**payload,"meta":meta},ensure_ascii=False,separators=(",",":"))
             if message!=previous:
                 previous=message;heartbeat=now+10
                 yield "event: sources\ndata: "+message+"\n\n"
@@ -373,7 +441,7 @@ async def source_events(request:Request,csrf=Depends(auth),q:str="",status:str="
             await asyncio.sleep(1)
     return StreamingResponse(stream(),media_type="text/event-stream",headers={"X-Accel-Buffering":"no","Cache-Control":"no-store"})
 @app.get("/api/archive/sources")
-async def archived_sources(csrf=Depends(auth)):return archive_store.available_sources()
+async def archived_sources(csrf=Depends(auth)):return await _nav_read(archive_store.available_sources)
 @app.post("/api/sources/resolve")
 async def source_resolve(body:ResolveSource,csrf=Depends(auth)):return await engine.resolve(body.ref)
 @app.post("/api/sources")
@@ -478,26 +546,56 @@ def message_filters(chat="",q="",start="",end="",scope="all",sender="",task=""):
 def query_message_page(chat="",q="",start="",end="",limit=100,offset=0,scope="all",sender="",task="",sort="desc"):
     where,args=message_filters(chat,q,start,end,scope,sender,task)
     direction="ASC" if sort=="asc" else "DESC"
-    cte="""WITH filtered AS (SELECT * FROM archive_records"""+where+"""), ranked AS (
-      SELECT *,ROW_NUMBER() OVER(PARTITION BY chat,mid ORDER BY CASE scope WHEN 'live' THEN 0 ELSE 1 END,batch DESC) AS rn,
-      MAX(CASE WHEN scope='live' THEN 1 ELSE 0 END) OVER(PARTITION BY chat,mid) AS has_live,
-      MAX(CASE WHEN scope='history' THEN 1 ELSE 0 END) OVER(PARTITION BY chat,mid) AS has_history
-      FROM filtered) """
-    with db.conn(visible=True) as c:
-        c.execute("BEGIN")
-        total=c.execute(cte+"SELECT count(*) FROM ranked WHERE rn=1",args).fetchone()[0]
-        rows=[dict(x) for x in c.execute(cte+"SELECT * FROM ranked WHERE rn=1 ORDER BY date "+direction+",chat "+direction+",mid "+direction+" LIMIT ? OFFSET ?",(*args,limit,offset))]
-    for row in rows:
-        row.pop("rn",None);row["link"]=archive_store.record_link(row)
+    order="date "+direction+",chat "+direction+",mid "+direction
+    # Rank only the winner keys (never message bodies). All flags use the
+    # same filtered partition and ordering; filter-before-dedup is unchanged.
+    cte="""WITH filtered AS (SELECT scope,batch,chat,mid,date FROM archive_records"""+where+"""), ranked AS (
+      SELECT scope,batch,chat,mid,date,ROW_NUMBER() OVER w AS rn,
+      MAX(scope='live') OVER w AS has_live, MAX(scope='history') OVER w AS has_history
+      FROM filtered WINDOW w AS (PARTITION BY chat,mid ORDER BY CASE scope WHEN 'live' THEN 0 ELSE 1 END,batch DESC
+      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) """
+    with db.read_snapshot(visible=True) as c:
+        # The TEMP overlay is connection-private. Capture its bounded rows
+        # once, so body lookups do not consult mutable global pending state.
+        buffered={}
+        if c.execute("SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='buffered_records'").fetchone():
+            buffered={tuple(r)[:4]:dict(r) for r in c.execute("SELECT * FROM temp.buffered_records")}
+        # A history task selects one scope/batch, unique by the primary key.
+        # Ordinary live rows use batch=''; prove no legacy live batch and, for
+        # all-scope, no history rows in the same snapshot before bypassing rank.
+        single=scope=="history" and bool(task)
+        live_only=scope=="live" or (scope=="all" and not any(k[0]=="history" for k in buffered)
+            and not c.execute("SELECT 1 FROM main.archive_records WHERE scope='history' LIMIT 1").fetchone())
+        if live_only and not any(k[0]=="live" and k[1] for k in buffered):
+            single=not c.execute("SELECT 1 FROM main.archive_records WHERE scope='live' AND batch>'' LIMIT 1").fetchone()
+        if single:
+            total=c.execute("SELECT count(*) FROM archive_records"+where,args).fetchone()[0]
+            flags="1 has_live,0 has_history" if live_only else "0 has_live,1 has_history"
+            keys=c.execute("SELECT scope,batch,chat,mid,"+flags+" FROM archive_records"+where+" ORDER BY "+order+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
+        else:
+            total=c.execute("SELECT count(*) FROM (SELECT chat,mid FROM archive_records"+where+" GROUP BY chat,mid)",args).fetchone()[0]
+            keys=c.execute(cte+"SELECT scope,batch,chat,mid,has_live,has_history FROM ranked WHERE rn=1 ORDER BY "+order+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
+        # The visible TEMP overlay and pinned main SQLite read transaction
+        # are one coherent snapshot, including edits/deletes and reply state.
+        # Full values can therefore be loaded by indexed point lookups.
+        rows=[]
+        for key in keys:
+            identity=tuple(key)[:4]
+            pending=buffered.get(identity)
+            if pending is not None:row=pending.copy()
+            else:row=dict(c.execute("SELECT * FROM main.archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",identity).fetchone())
+            row["has_live"]=key["has_live"];row["has_history"]=key["has_history"]
+            rows.append(row)
+    for row in rows:row["link"]=archive_store.record_link(row)
     return {"items":rows,"total":total}
 def query_messages(chat="",q="",start="",end="",limit=100,offset=0,scope="all",sender="",task="",sort="desc"):
     return query_message_page(chat,q,start,end,limit,offset,scope,sender,task,sort)["items"]
 @app.get("/api/messages")
-async def messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
-    return query_messages(chat,q,start,end,max(1,min(200,limit)),max(0,offset),scope,sender,task,sort)
+async def messages(request:Request,chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
+    return await _nav_read(query_messages,chat,q,start,end,max(1,min(200,limit)),max(0,offset),scope,sender,task,sort,heavy=True,request=request)
 @app.get("/api/messages/search")
-async def search_messages(chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
-    return query_message_page(chat,q,start,end,max(1,min(200,limit)),max(0,offset),scope,sender,task,sort)
+async def search_messages(request:Request,chat:str="",q:str="",start:str="",end:str="",limit:int=100,offset:int=0,scope:str="all",sender:str="",task:str="",sort:str="desc",csrf=Depends(auth)):
+    return await _nav_read(query_message_page,chat,q,start,end,max(1,min(200,limit)),max(0,offset),scope,sender,task,sort,heavy=True,request=request)
 @app.get("/api/messages/senders")
 async def message_senders(chat:str="",scope:str="all",task:str="",q:str="",csrf=Depends(auth)):
     where,args=message_filters(chat=chat,scope=scope,task=task)
@@ -553,8 +651,7 @@ async def backfill(body:Backfill,csrf=Depends(auth)):
         return {"id":task["id"],"reused":True}
     history_active[task["id"]]=asyncio.create_task(launch_history(task))
     return {"id":task["id"],"reused":False}
-@app.get("/api/backfill")
-async def backfill_status(csrf=Depends(auth),include_task:str=""):
+def _backfill_status(include_task):
     rows=archive_store.tasks()
     if include_task and not any(r["id"]==include_task for r in rows):
         task=archive_store.task(include_task)
@@ -563,9 +660,12 @@ async def backfill_status(csrf=Depends(auth),include_task:str=""):
     for row in rows:
         row["stored_count"]=stored.get(row["id"],0)
     return rows
+@app.get("/api/backfill")
+async def backfill_status(request:Request,csrf=Depends(auth),include_task:str=""):
+    return await _nav_read(_backfill_status,include_task,heavy=True,request=request)
 @app.get("/api/backfill/list")
-async def backfill_list(chat:str="",start:str="",end:str="",status:str="",limit:int=30,offset:int=0,csrf=Depends(auth)):
-    try:return archive_lists.history_page(chat,start,end,status,limit,offset)
+async def backfill_list(request:Request,chat:str="",start:str="",end:str="",status:str="",limit:int=30,offset:int=0,csrf=Depends(auth)):
+    try:return await _nav_read(archive_lists.history_page,chat,start,end,status,limit,offset,heavy=True,request=request)
     except ValueError as e:raise UserError(str(e))
 @app.post("/api/backfill/{jid}/retry")
 async def history_retry(jid:str,csrf=Depends(auth)):
@@ -606,11 +706,11 @@ async def queue(body:DownloadRequest,csrf=Depends(auth)):
     return {"jobs":jobs}
 @app.get("/api/jobs")
 async def jobs(status:str="",page:int|None=None,page_size:int|None=None,csrf=Depends(auth)):
-    if page is None and page_size is None:return download_queue.list_jobs(status,engine.busy)
-    return download_queue.page_jobs(status,engine.busy,page or 1,page_size or 20)
+    if page is None and page_size is None:return await _nav_read(download_queue.list_jobs,status,engine.busy)
+    return await _nav_read(download_queue.page_jobs,status,engine.busy,page or 1,page_size or 20)
 @app.get("/api/download/info")
 async def download_info(csrf=Depends(auth)):
-    return download_queue.info(engine.busy)
+    return await _nav_read(download_queue.info,engine.busy)
 @app.get("/api/jobs/clear-preview")
 async def preview_clear_jobs(scope:str="terminal",csrf=Depends(auth)):
     # Freeze the list displayed in the confirmation dialog, so a download
@@ -676,8 +776,8 @@ class Rule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);source:str;target:str;include:str=Field(default="",max_length=200);exclude:str=Field(default="",max_length=200);prefix:str=Field(default="",max_length=300);enabled:bool=False
 @app.get("/api/rules")
 async def rules(page:int|None=None,page_size:int|None=None,state:str="",q:str="",csrf=Depends(auth)):
-    if page is None and page_size is None:return db.rows("SELECT * FROM rules ORDER BY name,id")
-    return automation_store.page("forward",page or 1,page_size or 20,state,q,engine.user_status=="已连接")
+    if page is None and page_size is None:return await _nav_read(db.rows,"SELECT * FROM rules ORDER BY name,id")
+    return await _nav_read(automation_store.page,"forward",page or 1,page_size or 20,state,q,engine.user_status=="已连接")
 @app.post("/api/rules")
 async def rule_save(body:Rule,csrf=Depends(auth)):
     source_ref(body.source);source_ref(body.target)
@@ -738,8 +838,10 @@ class Schedule(BaseModel):
     id:str|None=None;name:str=Field(min_length=1,max_length=100);target:str;message:str=Field(min_length=1,max_length=4096);cron:str;enabled:bool=False
 @app.get("/api/schedules")
 async def schedules(page:int|None=None,page_size:int|None=None,state:str="",q:str="",csrf=Depends(auth)):
-    if page is None and page_size is None:return automation_store.decorate("schedule",db.rows("SELECT * FROM schedules ORDER BY name,id"),db.settings(),engine.user_status=="已连接")
-    return automation_store.page("schedule",page or 1,page_size or 20,state,q,engine.user_status=="已连接")
+    if page is None and page_size is None:
+        connected=engine.user_status=="已连接"
+        return await _nav_read(lambda:automation_store.decorate("schedule",db.rows("SELECT * FROM schedules ORDER BY name,id"),db.settings(),connected))
+    return await _nav_read(automation_store.page,"schedule",page or 1,page_size or 20,state,q,engine.user_status=="已连接")
 class CronPreview(BaseModel):cron:str=Field(min_length=1,max_length=128)
 @app.post("/api/schedules/preview")
 async def schedule_preview(body:CronPreview,csrf=Depends(auth)):
@@ -795,14 +897,14 @@ async def schedule_delete(sid:str,csrf=Depends(auth)):
 async def events(csrf=Depends(auth)):
     return {"events":db.rows("SELECT * FROM events ORDER BY id DESC LIMIT 200"),"dispatch":db.rows("SELECT * FROM dispatch ORDER BY created DESC LIMIT 100")}
 @app.get("/api/logs")
-async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",kind:str|None=None,live:bool=False,event_after:int|None=None,dispatch_after:int|None=None,csrf=Depends(auth)):
+async def logs_page(request:Request=None,tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",kind:str|None=None,live:bool=False,event_after:int|None=None,dispatch_after:int|None=None,csrf=Depends(auth)):
     try:
-        data=log_maintenance.unified_page(kind,start,end,status,task,page,page_size,live,event_after,dispatch_after) if kind is not None else log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
+        data=await _nav_read(log_maintenance.unified_page,kind,start,end,status,task,page,page_size,live,event_after,dispatch_after,heavy=True,request=request) if kind is not None else await _nav_read(log_maintenance.event_page,tab,start,end,status,task,page,page_size,module,heavy=True,request=request)
         return data
     except ValueError as e:raise UserError(str(e))
 @app.get("/api/logs/cursor")
 async def logs_cursor(csrf=Depends(auth)):
-    return log_maintenance.live_cursor()
+    return await _nav_read(log_maintenance.live_cursor)
 class LogPrune(BaseModel):
     tab:str="all"
     days:int=Field(default=30,ge=0,le=3650)
@@ -985,7 +1087,8 @@ from app import mcp_store
 from pydantic import ConfigDict
 class MCPEnabled(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    enabled:bool
+    enabled:bool|None=None
+    requests_per_minute:int|None=Field(default=None,ge=0,le=mcp_store.MAX_REQUESTS_PER_MINUTE)
 class MCPKeyInput(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     name:str=Field(min_length=1,max_length=60)
@@ -1009,7 +1112,9 @@ async def mcp_settings(csrf=Depends(auth)):
 
 @app.post("/api/mcp/settings")
 async def mcp_set_enabled(body:MCPEnabled,csrf=Depends(auth)):
-    return mcp_admin(mcp_store.set_enabled,db.WORKSPACE_ID,body.enabled)
+    if not body.model_fields_set or any(getattr(body,k) is None for k in body.model_fields_set):
+        raise HTTPException(422,"MCP 请求内容无效")
+    return mcp_admin(mcp_store.set_service,db.WORKSPACE_ID,body.enabled,body.requests_per_minute)
 
 @app.post("/api/mcp/keys")
 async def mcp_create(body:MCPKeyInput,request:Request,csrf=Depends(auth)):
@@ -1090,22 +1195,31 @@ async def ai_test(body:AIProviderDraft|None=None,csrf=Depends(auth)):
         raise HTTPException(400,str(e) or "模型测试超时") from None
 
 @app.get("/api/ai/chat")
-async def ai_chat_history(request:Request,csrf=Depends(auth)):
-    return ai_service.history(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
+async def ai_chat_history(request:Request,before:int|None=Query(default=None,ge=1),limit:int=Query(default=30,ge=1,le=100),csrf=Depends(auth)):
+    try:return await _nav_read(ai_service.history,db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),db,before,limit)
+    except ai_service.AIError as e:raise HTTPException(400,str(e)) from None
+
+@app.get("/api/ai/history-state")
+async def ai_history_state(request:Request,csrf=Depends(auth)):
+    try:return await _nav_read(ai_service.history_state,db.WORKSPACE_ID,ai_store.web_subject(request.cookies.get("tghub_session","")),db)
+    except ai_service.AIError as e:raise HTTPException(400,str(e)) from None
 
 @app.get("/api/ai/progress")
-async def ai_progress(request:Request,csrf=Depends(auth)):
-    return ai_service.progress(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
+async def ai_progress(request:Request,request_id:str|None=None,csrf=Depends(auth)):
+    if request_id is not None and not re.fullmatch(r"(?:[A-Za-z0-9_-]{16,64}|telegram:[0-9a-f]{48})",request_id):raise HTTPException(422,"请求标识无效")
+    return ai_service.progress(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),request_id)
 
 @app.post("/api/ai/chat")
 async def ai_chat(body:AIQuestion,request:Request,csrf=Depends(auth)):
     import sys
-    try:return await ai_service.ask(sys.modules[__name__],"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),body.question,request_id=body.request_id)
+    try:
+        response=await ai_service.ask(sys.modules[__name__],"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),body.question,request_id=body.request_id)
+        return {**response,"request_id":body.request_id}
     except (ai_service.AIError,mcp_store.AccessError) as e:raise HTTPException(400,str(e)) from None
 
 @app.post("/api/ai/clear")
 async def ai_chat_clear(request:Request,csrf=Depends(auth)):
-    try:return ai_service.reset(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
+    try:return ai_service.reset(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),db)
     except ai_service.AIError as e:raise HTTPException(400,str(e)) from None
 
 app.mount("/static",StaticFiles(directory=Path(__file__).resolve().parent.parent/"static"),name="static")

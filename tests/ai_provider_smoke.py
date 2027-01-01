@@ -33,3 +33,15 @@ assert frame["reasoning_content"]=="fake in-flight reasoning"
 assert "length" in a._response_problem({"choices":[{"finish_reason":"length"}]},"",[])[0]
 assert not a._response_problem({"choices":[{"finish_reason":"content_filter"}]},"",[])[1]
 print("PASS scoped DeepSeek non-thinking transport, generic provider parameters unchanged, increased budget, response status classification")
+
+# Structured tool fields only: never rewrite original message text, date-only
+# range values, IDs or explicit local timestamps. Different Compose TZ works.
+cfg={"_local_timezone":"America/New_York","_local_now":"2027-01-02T00:30:00-05:00","api_key":""}
+raw={"date":"2027-01-02T05:15:00Z","text":"2027-01-02T05:15:00Z","start":"2027-01-02","times":["2027-01-02T14:00:00+09:00"],"items":[{"created":"2027-01-02T05:20:00+00:00"}]}
+converted=a._local_tool_data(raw,cfg)
+assert converted["date"]=="2027-01-02T00:15:00-05:00"
+assert converted["text"]==raw["text"] and converted["start"]==raw["start"]
+assert converted["times"]==["2027-01-02T00:00:00-05:00"]
+assert converted["items"][0]["created"]=="2027-01-02T00:20:00-05:00" and raw["date"].endswith("Z")
+assert "America/New_York" in a._system(cfg) and "2027-01-02T00:30:00-05:00" in a._system(cfg)
+print("PASS local timezone conversion of structured evidence only, explicit date-only and message text preserved")

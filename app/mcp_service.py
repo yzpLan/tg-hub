@@ -1,11 +1,13 @@
 """Stateless JSON Streamable HTTP transport. No background polling or session ACL cache."""
-import asyncio,json,time,ipaddress
+import asyncio,json,time,ipaddress,math
 from collections import deque
 from starlette.requests import Request
 from starlette.responses import JSONResponse,Response
 from app import mcp_store,mcp_tools
+from app.version import VERSION
 VERSIONS=("2025-03-26","2025-06-18","2025-11-25")
 WINDOWS={}
+HTTP_WINDOWS={}
 ACTIVE={}
 MAX_BODY=65536
 HEADERS={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}
@@ -21,14 +23,33 @@ def json_pairs(pairs):
 
 def json_constant(v):raise ValueError("invalid number")
 
-def admit(key,network=False):
+def admit(key,network=True):
     now=time.monotonic()
     for k,q in list(WINDOWS.items()):
         while q and q[0]<=now-60:q.popleft()
         if not q:WINDOWS.pop(k,None)
     q=WINDOWS.setdefault((key,network),deque())
-    if len(q)>=(15 if network else 60):return False
+    if len(q)>=15:return False
     q.append(now);return True
+
+def http_retry_after(actor):
+    """Per-key rolling minute; zero is untracked. A changed rate starts a new window."""
+    limit=actor["requests_per_minute"]
+    key=(actor["workspace"],actor["id"])
+    if not limit:
+        HTTP_WINDOWS.pop(key,None)
+        return 0
+    now=time.monotonic();revision=actor["rate_revision"]
+    for k,(r,q) in list(HTTP_WINDOWS.items()):
+        while q and q[0]<=now-60:q.popleft()
+        if not q:HTTP_WINDOWS.pop(k,None)
+    existing=HTTP_WINDOWS.get(key)
+    if existing is None or existing[0]!=revision:
+        existing=(revision,deque());HTTP_WINDOWS[key]=existing
+    q=existing[1]
+    if len(q)>=limit:return max(1,math.ceil(q[0]+60-now))
+    q.append(now)
+    return 0
 
 async def rpc(req,ctx,actor):
     data=bytearray()
@@ -49,7 +70,7 @@ async def rpc(req,ctx,actor):
         if method=="initialize":
             v=p.get("protocolVersion")
             if not isinstance(v,str):return error(-32602,"Invalid protocol version")
-            result={"protocolVersion":v if v in VERSIONS else VERSIONS[-1],"serverInfo":{"name":"tg-hub","version":"1.1.1"},"capabilities":{"tools":{"listChanged":False}},"instructions":mcp_tools.UNTRUSTED}
+            result={"protocolVersion":v if v in VERSIONS else VERSIONS[-1],"serverInfo":{"name":"tg-hub","version":VERSION},"capabilities":{"tools":{"listChanged":False}},"instructions":mcp_tools.UNTRUSTED}
         elif method=="ping":result={}
         elif method=="tools/list":result={"tools":mcp_tools.definitions(ctx.guard())}
         elif method=="tools/call":
@@ -109,13 +130,16 @@ async def handle(scope,receive,send,instances,inflight,deleting,primary):
     use_sse="text/event-stream" in accept and "application/json" not in accept and "*/*" not in accept
     if not use_sse and "application/json" not in accept and "*/*" not in accept:
         await respond({"detail":"Unsupported Accept"},406)(scope,receive,send);return
-    if not admit(kid) or ACTIVE.get(kid,0)>=3:
-        await respond({"detail":"Rate limit"},429,{"Retry-After":"60"})(scope,receive,send);return
+    if ACTIVE.get(kid,0)>=3:
+        await respond({"detail":"Concurrency limit"},429,{"Retry-After":"1"})(scope,receive,send);return
+    retry_after=http_retry_after(actor)
+    if retry_after:
+        await respond({"detail":"Rate limit"},429,{"Retry-After":str(retry_after)})(scope,receive,send);return
     token=bearer[7:];module=instances[wid]
     def authorize():
         if wid in deleting or instances.get(wid) is not module:return None
         return mcp_store.authenticate(token)
-    ctx=mcp_tools.Context(module,authorize,direct_send=True)
+    ctx=mcp_tools.Context(module,authorize,direct_send=True,private_send_explicit=True)
     ACTIVE[kid]=ACTIVE.get(kid,0)+1;inflight[wid]=inflight.get(wid,0)+1
     try:
         try:result=await rpc(req,ctx,actor)

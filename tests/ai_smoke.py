@@ -26,6 +26,8 @@ class Model(BaseHTTPRequestHandler):
         assert d["model"]=="test-model" and d["stream"] is False
         assert 1<=d["max_tokens"]<=16384 and "thinking" not in d # custom generic provider gets no DeepSeek extension
         messages=d["messages"];last=messages[-1]
+        if q_clock:=messages[0].get("content"):
+            if d.get("tools") or "local timezone" in q_clock:assert "local timezone is Asia/Shanghai" in q_clock
         q=next((m["content"] for m in messages[::-1] if m["role"]=="user"),"")
         tools={t["function"]["name"] for t in d.get("tools",[])}
         text="OK"
@@ -38,6 +40,7 @@ class Model(BaseHTTPRequestHandler):
             assert any(m.get("reasoning_content")=="synthetic-reasoning-private" for m in messages if m["role"]=="assistant")
             out["content"]="archive result"
         elif q=="botquery":
+            assert "local timezone is Asia/Shanghai" in messages[0]["content"]
             assert "archive_source_add" in tools and "send_message" not in tools
             out["content"]="bot result"
         elif q=="denied" and last["role"]=="user":
@@ -104,6 +107,13 @@ async def main():
             assert not calls
             await request("/api/ai/settings",dict(cfg(),api_key=APIKEY),status=403,auth=False)
             s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
+            # A password manager inserting a username into the model API URL
+            # must never replace the stored endpoint or discard its credential.
+            await request("/api/ai/settings",dict(cfg(web_role="send"),base_url="qa-browser-user",password="admin"),status=400)
+            assert ai_store.provider("main")["api_key"]==APIKEY
+            assert (await request("/api/ai/settings"))["base_url"]==cfg()["base_url"]
+            await request("/api/ai/settings",dict(cfg(web_role="send"),password="wrong"),status=403)
+            assert ai_store.provider("main")["api_key"]==APIKEY
             assert s["has_key"] and APIKEY not in json.dumps(s) and s["role"]=="read" and s["web_enabled"] and s["bot_enabled"]
             # Explicit advanced settings persist; an older client does not reset them.
             s=await request("/api/ai/settings",dict(cfg(),max_output_tokens=8192,question_timeout_seconds=600))
@@ -144,8 +154,11 @@ async def main():
 
             wal=Path(str(db.DB)+"-wal");before=wal.stat().st_size
             assert (await request("/api/ai/chat",{"question":"toolquery"}))["answer"]=="archive result"
-            assert wal.stat().st_size==before
+            stored=db.rows("SELECT question,answer,status FROM ai_web_history")
+            assert stored==[{"question":"toolquery","answer":"archive result","status":"completed"}]
+            after=wal.stat().st_size
             history=await request("/api/ai/chat");assert len(history["messages"])==2 and "synthetic-reasoning-private" not in json.dumps(history)
+            assert wal.stat().st_size==after # reading history is read-only; accepted question + final answer intentionally persist
             assert (await request("/api/ai/chat",{"question":"denied"}))["answer"]=="denied safely"
             assert (await request("/api/ai/chat",{"question":"leak"}))["answer"]=="echo [凭据已隐藏]"
             assert (await request("/api/ai/clear",{}))["ok"]
@@ -161,10 +174,15 @@ async def main():
             assert ai_store.provider(wid)["max_output_tokens"]==0 and ai_store.provider(wid)["question_timeout_seconds"]==300
             assert (await request("/api/ai/chat"))["display_name"]=="我"
             # Disable during outstanding model response; result must not escape.
-            pending=asyncio.create_task(request("/api/ai/chat",{"question":"slow"},status=400))
+            rid="revoked_request_123456"
+            pending=asyncio.create_task(request("/api/ai/chat",{"question":"slow","request_id":rid},status=400))
             await asyncio.sleep(.2)
+            progress=await request("/api/ai/progress?request_id="+rid)
+            assert progress["active"] and progress["request_id"]==rid and progress["stage"]=="等待模型响应"
             await request("/api/ai/settings",cfg(web_enabled=False))
+            assert not (await request("/api/ai/progress?request_id="+rid))["active"]
             await pending
+            assert not any(v.get("request_id")==rid for v in ai_service.PROGRESS.values())
             assert not (await request("/api/ai/chat"))["enabled"]
             await request("/api/ai/settings",cfg())
             # Shared role and independent Bot entry; existing /start behavior.
@@ -186,7 +204,7 @@ async def main():
             # Revoking allowed IDs prevents AI and all old commands.
             db.write("UPDATE settings SET value='[]' WHERE key='allowed_ids'")
             e=Event("/ai botquery");await web.engine.on_bot(e);assert not e.replies
-            # Model loop is bounded, no persisted chat.
+            # Model loop remains bounded independently of persisted visible chat.
             repeat=await request("/api/ai/chat",{"question":"repeat"})
             assert repeat["answer"] and repeat["tool_calls"]<=2
             assert len(calls)<25
@@ -210,6 +228,15 @@ async def main():
             await request("/api/ai/chat",{"question":"给-123发消息：approved","request_id":"same_request_for_approval"})
             assert fake.sent==["approved"]
             assert APIKEY not in json.dumps(await request("/api/ai/settings"))
+            # A failed history-finalization must not obscure an actual
+            # confirmed answer or cause the model/action to be repeated.
+            from app import ai_history
+            before_calls=len(calls)
+            with patch.object(ai_history,"finish",side_effect=OSError("synthetic storage failure")):
+                result=await request("/api/ai/chat",{"question":"history write failure","request_id":"history_failure_1234"})
+            assert result["answer"]=="OK" and not result["history_saved"] and len(calls)==before_calls+1
+            state=await request("/api/ai/chat")
+            assert not state["active"] and state["messages"][-1]["status"]=="interrupted"
             print("AI HTTP, provider, Web/Bot permission, no idle writes, revocation and bounds passed")
         finally:
             server.should_exit=True;await task

@@ -14,6 +14,7 @@ class Model(BaseHTTPRequestHandler):
         assert self.path=="/v1/chat/completions" and self.headers.get("Authorization")=="Bearer synthetic-key"
         body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m=body["messages"];sys=m[0]["content"];tools=body.get("tools",[])
+        assert "local timezone is Asia/Shanghai" in sys and "current local date and time" in sys
         q=next((x["content"] for x in m[::-1] if x["role"]=="user"),"")
         try:data=json.loads(q)
         except Exception:data={}
@@ -24,6 +25,12 @@ class Model(BaseHTTPRequestHandler):
         if "Summarize ALL supplied" in sys:
             assert not tools
             records=data["records"]
+            assert all(r["date"].endswith("+08:00") for r in records)
+            if "边界私聊" in question:
+                assert {r["message_id"] for r in records}=={9202,9203}
+                assert all(r["date"].startswith("2027-01-02T00:") for r in records)
+                assert "2027-01-02T00:30" in sys
+                assert "2027-01-01T16:00:00+00:00" in records[0]["text"] # quoted text unchanged
             with lock:
                 seq=stages.setdefault(question,[]);seq.append("batch")
                 count=seq.count("batch")
@@ -61,6 +68,16 @@ class Model(BaseHTTPRequestHandler):
             if m[-1]["role"]=="user":
                 assert tools;out={"tool_calls":[{"id":"search1","type":"function","function":{"name":"archive_search","arguments":json.dumps({"limit":1})}}]}
             else:out={"content":"普通搜索完成"}
+        elif question=="普通时间查询":
+            if m[-1]["role"]=="user":
+                out={"tool_calls":[{"id":"time1","type":"function","function":{"name":"archive_search","arguments":json.dumps({"chat":"778899","start":"2027-01-02","end":"2027-01-02"})}}]}
+            else:
+                result=json.loads(m[-1]["content"])
+                assert result["total"]==2
+                assert {r["message_id"] for r in result["items"]}=={9202,9203}
+                assert all(r["date"].startswith("2027-01-02T00:") and r["date"].endswith("+08:00") for r in result["items"])
+                assert "2027-01-02T00:30" in sys
+                out={"content":"本地日期边界正确"}
         elif question=="截断工具参数":
             if body["max_tokens"]<8192:
                 raw=json.dumps({"choices":[{"finish_reason":"length","message":{"content":None,"tool_calls":[{"invalid":"truncated"}]}}]}).encode()
@@ -141,14 +158,19 @@ async def main():
             assert not db.rows("SELECT mid FROM archive_records WHERE mid=9004",visible=False) # read summary never drains the pending buffer
             assert "46/46" in first["answer"] and "https://t.me/c/9999999999/2" not in first["answer"]
             q="总结最近三天 4K影视群 和 XP Chat 有哪些更新"
-            ai_service.RECENT.clear();pending=asyncio.create_task(req("/api/ai/chat",{"question":q}))
+            rid="summary_request_123456"
+            ai_service.RECENT.clear();pending=asyncio.create_task(req("/api/ai/chat",{"question":q,"request_id":rid}))
             progress_seen=False
             while not pending.done():
-                pr=await req("/api/ai/progress")
-                if pr.get("active") and pr.get("total")==271:progress_seen=True
+                pr=await req("/api/ai/progress?request_id="+rid)
+                if pr.get("active"):
+                    assert pr["request_id"]==rid and pr["elapsed_seconds"]>=0
+                    assert 0<=pr["processed"]<=pr["total"]
+                    if pr["total"]==271:progress_seen=True
+                    assert not (await req("/api/ai/progress?request_id=wrong_request_123456"))["active"]
                 await asyncio.sleep(.04)
             multiresult=await pending
-            assert progress_seen and not (await req("/api/ai/progress"))["active"]
+            assert progress_seen and multiresult["request_id"]==rid and not (await req("/api/ai/progress"))["active"]
             assert multiresult["coverage"]["processed"]==271==multiresult["coverage"]["total"]
             assert len(seen[q])==271==len(set(seen[q])) and "merge" in stages[q]
             q="总结最近3天全部归档群有什么值得关注"
@@ -165,7 +187,30 @@ async def main():
             with patch.object(ai_service,"SUMMARY_MAX_CALLS",4):
                 r=await ask(q)
             assert 0<r["coverage"]["processed"]<271 and "部分结果" in r["answer"] and r["coverage"]["model_calls"]<=4
-            assert (await ask("普通搜索"))["answer"]=="普通搜索完成"
+            # A slow real async tool leaves HTTP progress independently responsive.
+            original_execute=mcp_tools.execute
+            entered=asyncio.Event();release=asyncio.Event()
+            async def slow_execute(ctx,name,args):
+                entered.set();await release.wait()
+                return await original_execute(ctx,name,args)
+            rid="ordinary_request_123456"
+            ai_service.RECENT.clear()
+            with patch.object(mcp_tools,"execute",side_effect=slow_execute):
+                pending=asyncio.create_task(req("/api/ai/chat",{"question":"普通搜索","request_id":rid}))
+                try:
+                    await asyncio.wait_for(entered.wait(),5)
+                    pr=await req("/api/ai/progress?request_id="+rid)
+                    assert pr=={"active":True,"request_id":rid,"elapsed_seconds":pr["elapsed_seconds"],"stage":"执行工具查询","processed":0,"total":0}
+                    assert not (await req("/api/ai/progress?request_id=wrong_request_123456"))["active"]
+                    # The route is scoped to the current authenticated workspace.
+                    wid_check=(await req("/api/workspaces",{"label":"progress check"}))["id"]
+                    await req("/w/"+wid_check+"/api/ai/settings",config())
+                    assert not (await req("/w/"+wid_check+"/api/ai/progress?request_id="+rid))["active"]
+                    assert not pending.done()
+                finally:release.set()
+                answer=await pending
+                assert answer["answer"]=="普通搜索完成" and answer["request_id"]==rid
+                assert not (await req("/api/ai/progress?request_id="+rid))["active"]
             r=await ask("循环查询");assert r["tool_calls"]==2 and "forced" in stages["循环查询"]
             r=await ask("预算耗尽");assert 16<r["tool_calls"]<=ai_service.MAX_CALLS and "forced" in stages["预算耗尽"]
             for q in ("总结今天4K影视群思考截断","总结今天4K影视群正文截断"):
@@ -213,13 +258,114 @@ async def main():
             assert (datetime.fromisoformat(r["end"])-datetime.fromisoformat(r["start"])).total_seconds()==10800
             r=archive_summary.natural_range(ctx,"昨天到今天")
             assert (datetime.fromisoformat(r["end"])-datetime.fromisoformat(r["start"])).total_seconds()==172800
+            # Compose TZ other than Shanghai and DST: local day is 23h,
+            # "last three hours" is three elapsed hours even across spring shift.
+            import os
+            with patch.dict(os.environ,{"TZ":"America/New_York"}):
+                fixed=datetime(2027,3,14,7,30,tzinfo=timezone.utc)
+                day=archive_summary.natural_range(ctx,"今天",fixed)
+                assert day["range"]=="2027-03-14"
+                assert (datetime.fromisoformat(day["end"])-datetime.fromisoformat(day["start"])).total_seconds()==23*3600
+                hours=archive_summary.natural_range(ctx,"最近3小时",fixed)
+                assert (datetime.fromisoformat(hours["end"])-datetime.fromisoformat(hours["start"])).total_seconds()==10800
             r=archive_summary.recognize(ctx,"看看4K影视群有什么更新")
-            assert "默认今天" in r["range"] and r["refs"]==[chat1]
+            assert "默认最近24小时" in r["range"] and r["refs"]==[chat1] and not r["aggregate_groups"]
+            assert archive_summary.recognize(ctx,"看下不存在的群里有啥好玩的") is None
+            direct=archive_summary.recognize(ctx,"看今天的",today,("4K影视群",))
+            assert direct["refs"]==[chat1] and direct["range"]==today.date().isoformat()
+            changed=archive_summary.recognize(ctx,"那XP Chat呢",today,("4K影视群","看今天的"))
+            assert changed["refs"]==[chat2] and changed["range"]==today.date().isoformat()
+            assert archive_summary.recognize(ctx,"另一个群呢",today,("4K影视群","看今天的")) is None
             # A separate workspace with a like-named source returns only its own record.
             wid=(await req("/api/workspaces",{"label":"other QA"}))["id"];other=multi.instances[wid]
             await req("/w/"+wid+"/api/ai/settings",config());seed(other,[(chat1,"4K影视群")],1,1)
             q="看下 今天 4K影视群 有什么新消息";r=await ask(q,"/w/"+wid)
             assert r["coverage"]["processed"]==1==r["coverage"]["total"] and len(seen[q])==1
+            # Real HTTP private-chat summary at local midnight while UTC is
+            # still the previous day, and ordinary archive tool date filters.
+            from app import mcp_store
+            caps=sorted(set(mcp_store.default_caps("read"))|{"private_read"})
+            await req("/w/"+wid+"/api/ai/settings",dict(config(),capabilities=caps))
+            other.db.write("INSERT INTO sources(chat,title,retention_days) VALUES('778899','边界私聊',0)")
+            for mid,stamp in ((9201,"2027-01-01T15:59:59+00:00"),(9202,"2027-01-01T16:00:00+00:00"),(9203,"2027-01-01T16:20:00+00:00"),(9204,"2027-01-02T16:00:00+00:00")):
+                assert other.archive_store.put("live","","778899","边界私聊",mid,datetime.fromisoformat(stamp),"QA","MSG_quoted 2027-01-01T16:00:00+00:00","texts")
+            class FixedDatetime(datetime):
+                @classmethod
+                def now(cls,tz=None):
+                    return datetime(2027,1,1,16,30,tzinfo=timezone.utc).astimezone(tz)
+            with patch.object(ai_service,"datetime",FixedDatetime):
+                q="看下今天边界私聊有什么好玩的"
+                r=await ask(q,"/w/"+wid)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==2 and "2027-01-02" in r["answer"]
+                r=await ask("普通时间查询","/w/"+wid)
+                assert r["answer"]=="本地日期边界正确"
+            saved=other.db.rows("SELECT date FROM archive_records WHERE mid=9202",visible=False)
+            assert saved[0]["date"]=="2027-01-01T16:00:00+00:00" # UTC persisted unchanged
+            # Real generic aggregate query at a fixed local midnight. An
+            # explicitly authorized private source named “群里” must not
+            # hijack or enter an unspecified-group digest.
+            agg_id=(await req("/api/workspaces",{"label":"aggregate QA"}))["id"];agg=multi.instances[agg_id]
+            path="/w/"+agg_id
+            await req(path+"/api/ai/settings",dict(config(),capabilities=caps))
+            groups=(("-1001234567801","技术甲群"),("-1001234567802","技术乙频道"))
+            for ref,title in (*groups,("778801","群里"),("-1001234567803","受保护群")):
+                agg.db.write("INSERT INTO sources(chat,title,retention_days,last_error) VALUES(?,?,0,?)",(ref,title,"会话已开启内容保护，无法采集；解除限制后再重试" if ref=="-1001234567803" else ""))
+            fixtures=(
+                (groups[0],9301,"2026-12-31T16:29:59+00:00","MSG_before"),
+                (groups[0],9302,"2026-12-31T16:30:00+00:00","MSG_lower"),
+                (groups[0],9303,"2027-01-01T16:00:00+00:00","MSG_midnight"),
+                (groups[1],9401,"2027-01-01T04:00:00+00:00","MSG_midday"),
+                (groups[1],9402,"2027-01-01T16:29:59+00:00","MSG_latest"),
+                (groups[1],9403,"2027-01-01T16:30:00+00:00","MSG_exact_end"),
+                (("778801","群里"),9501,"2027-01-01T04:00:00+00:00","SECRET_PRIVATE"),
+                (("-1001234567803","受保护群"),9502,"2027-01-01T04:00:00+00:00","SECRET_PROTECTED"),
+                (groups[0],9503,"2027-01-01T04:00:00+00:00","SECRET_HIDDEN"),
+            )
+            for (ref,title),mid,stamp,text in fixtures:
+                assert agg.archive_store.put("live","",ref,title,mid,datetime.fromisoformat(stamp),"QA",text,"texts")
+            agg.db.write("INSERT INTO archive_hidden VALUES('live','',?,9503)",(groups[0][0],))
+            with patch.object(ai_service,"datetime",FixedDatetime):
+                q="看下群里有啥好玩的";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==4
+                assert {mid for _,mid in seen[q]}=={9302,9303,9401,9402}
+                assert {ref for ref,_ in seen[q]}=={x[0] for x in groups}
+                assert "默认最近24小时" in r["answer"] and "2027-01-01 00:30 至 2027-01-02 00:30" in r["answer"]
+                q="看看今天群里的新消息";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==3 and {mid for _,mid in seen[q]}=={9303,9402,9403}
+                q="最近3天群里有什么值得关注的动态";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==6 and {mid for _,mid in seen[q]}=={9301,9302,9303,9401,9402,9403}
+                q="看看技术甲群最近有什么更新";r=await ask(q,path)
+                assert r["coverage"]["processed"]==2 and {mid for _,mid in seen[q]}=={9302,9303}
+            # Real actor conversation: a generic digest, bare exact group
+            # name, then date-only continuation must scan all 194 records
+            # (not a first-page/sample of model-selected messages).
+            focus="-1001234567804"
+            agg.db.write("INSERT INTO sources(chat,title,retention_days) VALUES(?,'4K影视群',0)",(focus,))
+            for i in range(194):
+                stamp=datetime(2027,1,1,16,0,tzinfo=timezone.utc)+timedelta(seconds=i*8)
+                assert agg.archive_store.put("live","",focus,"4K影视群",9600+i,stamp,"QA","MSG_exact "+str(i),"texts")
+            assert agg.archive_store.put("live","",focus,"4K影视群",9999,datetime(2027,1,1,4,0,tzinfo=timezone.utc),"QA","MSG_yesterday","texts")
+            with patch.object(ai_service,"datetime",FixedDatetime):
+                q="看看群里最近有啥值得关注";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==199
+                q="4K影视群";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==195 and {ref for ref,_ in seen[q]}=={focus}
+                q="看今天的";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==194
+                assert {mid for _,mid in seen[q]}==set(range(9600,9794)) and "194/194" in r["answer"]
+                q="昨天呢";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==1 and seen[q]==[(focus,9999)]
+                q="那技术乙频道呢";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==1 and seen[q]==[(groups[1][0],9401)]
+                await ask("普通问题",path)
+                r=await ask("看今天的",path);assert "coverage" not in r
+            class LaterDatetime(datetime):
+                @classmethod
+                def now(cls,tz=None):
+                    return datetime(2027,1,5,16,30,tzinfo=timezone.utc).astimezone(tz)
+            with patch.object(ai_service,"datetime",LaterDatetime):
+                q="看看群里有啥新消息";r=await ask(q,path)
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==0 and q not in calls and "没有可读取" in r["answer"]
             print("PASS exact user query, 271 complete multi-group 3-day records, hierarchical merge, all groups, date/time, live overlay dedup, hidden/private/protected, partial/429, duplicate/round budget fallback, progress, MCP pages, workspace isolation")
         finally:server.should_exit=True;await task
 try:asyncio.run(main())

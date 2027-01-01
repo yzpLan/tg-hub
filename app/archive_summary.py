@@ -42,8 +42,8 @@ def named_refs(ctx,names,all_sources=False,available=None):
         if exact[0] not in refs:refs.append(exact[0])
     return refs
 
-def _range(ctx,start=None,end=None,days=1,hours=None):
-    tz=_tz(ctx);today=datetime.now(tz).date()
+def _range(ctx,start=None,end=None,days=1,hours=None,now=None):
+    tz=_tz(ctx);today=(now.astimezone(tz) if now is not None else datetime.now(tz)).date()
     try:
         first=date.fromisoformat(start) if start else today-timedelta(days=days-1)
         last=date.fromisoformat(end) if end else (first if start else today)
@@ -68,13 +68,13 @@ def _cn_number(token):
         if (not a or a in digits) and (not b or b in digits):return digits.get(a,1)*10+digits.get(b,0)
     return None
 
-def natural_range(ctx,question):
-    q=question.casefold();now=datetime.now(_tz(ctx));today=now.date();explicit=[]
+def natural_range(ctx,question,now=None):
+    q=question.casefold();tz=_tz(ctx);now=now.astimezone(tz) if now is not None else datetime.now(tz);today=now.date();explicit=[]
     relative=re.search(r"(?:最近|近|过去)\s*([一二两三四五六七八九十\d]{1,3})\s*小时|last\s+(\d{1,3})\s+hours",q)
     if relative:
         n=_cn_number(next(x for x in relative.groups() if x is not None))
         if not n or n>8760:raise mt.ToolError("请输入有效小时范围")
-        lo=now-timedelta(hours=n)
+        lo=(now.astimezone(timezone.utc)-timedelta(hours=n)).astimezone(tz)
         return {"start":lo.astimezone(timezone.utc).isoformat(),"end":now.astimezone(timezone.utc).isoformat(),"range":lo.strftime("%Y-%m-%d %H:%M")+" 至 "+now.strftime("%Y-%m-%d %H:%M")}
     if re.search(r"昨晚\s*(?:到|至)\s*(?:现在|今早|今天)",q):
         lo=datetime.combine(today-timedelta(days=1),time(18),tzinfo=_tz(ctx))
@@ -109,38 +109,127 @@ def natural_range(ctx,question):
     elif re.search(r"上午|今早|早上",q):hours=(6,0,12,0)
     elif re.search(r"下午",q):hours=(12,0,18,0)
     elif re.search(r"晚上|今晚|昨晚",q):hours=(18,0,24,0)
-    return _range(ctx,a.isoformat(),b.isoformat(),hours=hours)
+    return _range(ctx,a.isoformat(),b.isoformat(),hours=hours,now=now)
 
-def recognize(ctx,question):
+def _rolling_default(ctx,now=None):
+    tz=_tz(ctx);now=now.astimezone(tz) if now is not None else datetime.now(tz)
+    lo=(now.astimezone(timezone.utc)-timedelta(hours=24)).astimezone(tz)
+    return {"start":lo.astimezone(timezone.utc).isoformat(),"end":now.astimezone(timezone.utc).isoformat(),
+            "range":lo.strftime("%Y-%m-%d %H:%M")+" 至 "+now.strftime("%Y-%m-%d %H:%M")+"（未指定日期，默认最近24小时）"}
+
+def _recognize_direct(ctx,question,now=None):
     q=question.casefold()
-    if not re.search(r"总结|摘要|概括|简报|汇总|有什么|聊了什么|聊些什么|值得|重点|好玩|有趣|都在聊|新消息|看下|看一下|看看|查下|查一下|回顾|动态|更新|summari|what.*(?:new|interesting)",q):return None
+    if not re.search(r"总结|摘要|概括|简报|汇总|有什么|有啥|聊了什么|聊些什么|值得|重点|好玩|有趣|都在聊|新消息|看下|看一下|看看|查下|查一下|回顾|动态|更新|summari|what.*(?:new|interesting)",q):return None
     if re.search(r"^(?:请|帮我|麻烦)?\s*(?:发送|转发|删除|清空|启用|暂停|添加|编辑|下载)|帮我(?:转发|发送|下载|删除)|发给|发送到",q):return None
-    period=natural_range(ctx,question)
+    period=natural_range(ctx,question,now)
     if not period:
         if re.search(r"全部历史|所有历史|全部记录|所有记录|全部消息|从开始",q):
-            period=_range(ctx,"1970-01-01",datetime.now(_tz(ctx)).date().isoformat())
-        else:
-            period=_range(ctx);period["range"]+="（未指定日期，默认今天）"
+            period=_range(ctx,"1970-01-01",(now.astimezone(_tz(ctx)) if now is not None else datetime.now(_tz(ctx))).date().isoformat(),now=now)
+        else:period=_rolling_default(ctx,now)
     available=catalog(ctx,period)
     all_sources=bool(re.search(r"(?:全部|所有|每个|各个|所有的)\s*(?:归档|采集)?\s*(?:群(?:组|聊)?|频道|来源|会话)|(?:全部|所有)\s*归档|all\s+(?:archived\s+)?(?:groups|channels|sources)",q))
+    # A generic group digest does not require the user to name every source.
+    # Do not interpret an unrelated singular software/support question as an
+    # archive request; require a group/channel context and the digest gate above.
+    generic_groups=bool(re.search(r"群(?:组|聊)?(?:里|内|中|的|最近|刚刚|现在|今天|昨天|有|都|在|消息|动态|更新|情况|讨论|聊|值得|没)|频道(?:里|内|中|的|最近|有|消息|动态|更新)|各群|各频道|\b(?:groups|channels|group chats)\b",q))
+    # Qualify generic fallback by an unqualified group noun; an unknown
+    # explicit name before "群里" must not silently become all groups.
+    unqualified=bool(re.search(r"^(?:(?:请|麻烦|帮我|我想|想|再|就|只|看下|看一下|看看|看|查下|查一下|查询|总结|摘要|汇总|回顾|有什么|有啥|最近|近期|今天|今日|昨天|昨日|这几天|过去|近|前天|今早|今晚|昨晚|所有|全部|各个|我关注的|我的|归档|采集|[一二两三四五六七八九十\d]+(?:天|小时))\s*)*(?:群(?:组|聊)?(?:里|内|中|的|最近|有|都|消息|动态|更新|情况|讨论|聊)|频道(?:里|内|中|的|最近|有|消息|动态|更新)|各群|各频道)",q)
+                     or re.search(r"\bwhat(?:'s| is| are)?.*\b(?:in|across)\s+(?:the\s+)?(?:groups|channels|group chats)\b",q))
+    aggregate=all_sources
     if all_sources:refs=named_refs(ctx,[],True,available)
     else:
         hits=[]
+        generic_aliases={"群里","群聊","群组","频道","群消息","群动态","归档群","采集群","聊天群","新消息","最近动态"}
         for ref,item in available.items():
             for alias in item["aliases"]:
                 if len(alias)<2:continue
+                quoted=any(left+alias+right in q for left,right in (("「","」"),("『","』"),("“","”"),('"','"')))
+                # Generic group wording must never accidentally resolve a
+                # private conversation, even for an actor with private_read.
+                # An explicit quoted name/ID/private-chat request can still
+                # use the existing authorized named-conversation path.
+                if generic_groups and not quoted:
+                    if alias in generic_aliases:continue
+                    if not ref.startswith("-") and not re.search(r"私聊|私信|个人会话|private chat",q):continue
                 pos=q.find(alias)
                 if pos>=0:hits.append((pos,pos+len(alias),alias,ref))
         chosen=[]
         for hit in sorted(hits,key=lambda x:(-(x[1]-x[0]),x[0])):
             if any(hit[0]<other[1] and hit[1]>other[0] and hit[2]!=other[2] for other in chosen):continue
             if hit not in chosen:chosen.append(hit)
-        if not chosen:return None
-        refs=[]
-        for _,_,alias,ref in sorted(chosen):
-            if len({h[3] for h in chosen if h[2]==alias})>1:raise mt.ToolError("会话名称不唯一，请指定数字会话ID")
-            if ref not in refs:refs.append(ref)
-    return {"refs":refs,"catalog":available,**period}
+        if not chosen:
+            if not generic_groups or not unqualified:return None
+            refs=named_refs(ctx,[],True,available);aggregate=True
+        else:
+            refs=[]
+            for _,_,alias,ref in sorted(chosen):
+                if len({h[3] for h in chosen if h[2]==alias})>1:raise mt.ToolError("会话名称不唯一，请指定数字会话ID")
+                if ref not in refs:refs.append(ref)
+    return {"refs":refs,"catalog":available,"aggregate_groups":aggregate,**period}
+
+# Only clearly date-only follow-ups inherit previous user scope. Do not
+# infer an unrelated question's target from an assistant-generated answer.
+_DATE_FOLLOWUP=re.compile(r"^(?:(?:那|再|就|只|改成|换成|帮我|请|看一下|看下|看看|看|查一下|查下|查询|总结|统计)\s*)*(?:(?:今天|今日|昨天|昨日|前天|昨晚|今早|今晚|上周|本周|这周)|(?:最近|近|过去|前)?[一二两三四五六七八九十\d]{1,3}(?:天|小时)|(?:20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?|\d{1,2}月\d{1,2}日)(?:\s*(?:到|至|[-~～])\s*(?:20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?|\d{1,2}月\d{1,2}日))?)(?:的(?:消息|动态|更新|情况)?|消息|动态|更新|情况|呢|吧|就行|啊|吗)*[？?。！!]*$")
+
+def _period_followup(ctx,q,now):
+    q=q.strip()
+    return natural_range(ctx,q,now) if _DATE_FOLLOWUP.fullmatch(q) else None
+
+_GENERIC_NAMES={"群里","群聊","群组","频道","群消息","群动态","归档群","采集群","聊天群","新消息","最近动态","另一个群"}
+
+def _exact_scope(ctx,text,period,*,allow_generic=False):
+    text=text.casefold().strip().strip("？?。！! ")
+    quoted=any(text.startswith(left) and text.endswith(right) for left,right in (("「","」"),("『","』"),("“","”"),('"','"')))
+    text=text.strip("「」『』“”\"").strip()
+    if not text or (text in _GENERIC_NAMES and not quoted and not allow_generic):return None
+    available=catalog(ctx,period)
+    matches=[ref for ref,item in available.items() if text in item["aliases"]]
+    if len(matches)>1:raise mt.ToolError("会话名称不唯一，请指定数字会话ID")
+    if not matches:return None
+    return {**period,"refs":matches,"catalog":available,"aggregate_groups":False}
+
+def _group_followup(ctx,q,prior):
+    text=q.casefold().strip().strip("？?。！! ")
+    text=re.sub(r"^(?:(?:那|再看一下|再看下|再看看|再看|换成|换个|改成|看一下|看下|看看|看)\s*)+","",text)
+    text=re.sub(r"(?:呢|吧|怎么样|如何)$","",text).strip()
+    # Require an exact catalog alias. Generic "另一个群" or an absent/
+    # ambiguous name never chooses a conversation by guess or by model text.
+    return _exact_scope(ctx,text,prior)
+
+def _continue(ctx,q,prior,now):
+    period=_period_followup(ctx,q,now)
+    if period:
+        available=catalog(ctx,period)
+        refs=named_refs(ctx,[],True,available) if prior.get("aggregate_groups") else [r for r in prior["refs"] if r in available]
+        return {**prior,**period,"refs":refs,"catalog":available}
+    return _group_followup(ctx,q,prior)
+
+def recognize(ctx,question,now=None,previous_questions=()):
+    direct=_recognize_direct(ctx,question,now)
+    if direct is not None:return direct
+    previous=tuple(previous_questions)[-12:]
+    if not previous:return None
+    # Ordinary unrelated questions should never replay catalog lookups or
+    # inherit a prior scope. A continuation must be a date or exact name.
+    if not _period_followup(ctx,question,now):
+        if _group_followup(ctx,question,_rolling_default(ctx,now)) is None:return None
+    # Replay a bounded tail of ONLY real prior user turns. An unrelated turn
+    # clears the chain; bare exact group names can refine an earlier digest.
+    prior=None
+    for old in previous:
+        if not isinstance(old,str):continue
+        try:
+            plan=_recognize_direct(ctx,old,now)
+            if plan is None and prior is not None:plan=_continue(ctx,old,prior,now)
+            # The user may have answered a clarification with simply the exact
+            # group name. It is a valid scope anchor for a later date-only request
+            # even if older context was trimmed; never inferred from AI text.
+            if plan is None:plan=_exact_scope(ctx,old,_rolling_default(ctx,now))
+            prior=plan
+        except mt.ToolError:prior=None
+    return _continue(ctx,question,prior,now) if prior is not None else None
+
 
 def plan(ctx,*,names=(),all_sources=False,start="",end="",days=1):
     period=_range(ctx,start or None,end or None,days);available=catalog(ctx,period);refs=named_refs(ctx,names,all_sources,available)
@@ -164,8 +253,8 @@ def _meta(p,total):
 
 def page(ctx,p,offset=0,limit=50):
     ctx.guard("archive_read");sql,args=_query(ctx,p)
-    with ctx.module.db.conn(visible=True) as c:
-        c.execute("BEGIN");total=c.execute(sql+"SELECT count(*) FROM visible WHERE rn=1",args).fetchone()[0];items=[];used=0
+    with ctx.module.db.read_snapshot(visible=True) as c:
+        total=c.execute(sql+"SELECT count(*) FROM visible WHERE rn=1",args).fetchone()[0];items=[];used=0
         for cur in c.execute(sql+"SELECT * FROM visible WHERE rn=1 ORDER BY date,chat,mid LIMIT ? OFFSET ?",(*args,limit,offset)):
             item=_item(ctx,dict(cur));n=len(json.dumps(item,ensure_ascii=False).encode())
             if items and used+n>PAGE_BYTES:break
@@ -176,8 +265,8 @@ def page(ctx,p,offset=0,limit=50):
 def snapshot(ctx,p):
     ctx.guard("archive_read");sql,args=_query(ctx,p)
     batches=[];batch=[];used=0;size=0;collected=0;partial=""
-    with ctx.module.db.conn(visible=True) as c:
-        c.execute("BEGIN");total=c.execute(sql+"SELECT count(*) FROM visible WHERE rn=1",args).fetchone()[0]
+    with ctx.module.db.read_snapshot(visible=True) as c:
+        total=c.execute(sql+"SELECT count(*) FROM visible WHERE rn=1",args).fetchone()[0]
         for cur in c.execute(sql+"SELECT * FROM visible WHERE rn=1 ORDER BY date,chat,mid",args):
             item=_item(ctx,dict(cur));n=len(json.dumps(item,ensure_ascii=False,separators=(",",":")).encode())
             if used+n>MAX_SNAPSHOT_BYTES:partial="归档范围过大，达到单请求内存保护上限";break

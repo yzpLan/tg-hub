@@ -247,7 +247,7 @@ class ArchiveTelegramClient(TelegramClient):
 class Engine:
     def __init__(self):
         self.user=None;self.bot=None;self.user_key=None;self.bot_key=None
-        self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={}
+        self.qr=None;self.qr_task=None;self.tasks=[];self.batches={};self.cache={};self.bot_ai_seen={}
         self.user_status="未配置";self.bot_status="未配置";self.user_identity=None;self.bot_identity=None;self.lock=asyncio.Lock();self.bot_test_lock=asyncio.Lock();self.bot_test_at=0;self.dialog_cache_lock=asyncio.Lock()
         self.busy=None;self.identity_refresh_at=0;self.folder_retry_at=0;self.last_minute=None;self.invalid_schedule_warned={};self.archive_retry={};self.archive_failures={};self.archive_manual_at={};self.archive_checked={};self.archive_flood_until=0;self.archive_health_lock=asyncio.Lock();self.reply_retry_at=0;self.reply_wakeup=asyncio.Event();self.connection_log_states={}
         # UTC-second fence for the currently ready Telegram transport. Until
@@ -258,6 +258,7 @@ class Engine:
         from .bot_menu import BotMenu
         self.bot_menu=BotMenu(self)
     async def start(self):
+        self.bot_menu.stopping=False
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop())]
     async def stop(self):
         self.archive_live_since=None;self.archive_transport=None
@@ -1030,21 +1031,134 @@ class Engine:
         subject=str(event.sender_id);actor=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
         if not actor:
             await event.reply("此工作空间未启用机器人 AI。",parse_mode=None,link_preview=False);return
+        mid=getattr(event,"id",None) or getattr(event.message,"id",None)
+        ref=(binding[3],mid) if binding is not None and self.bot_menu.binding(event)==binding and type(mid) is int and mid>0 else None
+        if ref:
+            # Durable linked-owner replay rejection happens in ai_service
+            # before on_started. Also suppress duplicate non-owner updates
+            # and concurrent duplicate delivery within this bounded process.
+            now=time.monotonic();key=(binding[0],binding[1],binding[3],mid)
+            for k,stamp in list(self.bot_ai_seen.items()):
+                if stamp<now-3600:self.bot_ai_seen.pop(k,None)
+            if key in self.bot_ai_seen:return
+            self.bot_ai_seen[key]=now
+            while len(self.bot_ai_seen)>1024:self.bot_ai_seen.pop(next(iter(self.bot_ai_seen)))
+        cli=getattr(event,"client",None);status_mid=None;status_task=None;replayed=False;feedback_stop=asyncio.Event();typing=None
+        def valid():
+            try:
+                current=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
+                return self.allowed(event) and current and current["revision"]==actor["revision"] and (binding is None or self.bot_menu.binding(event)==binding)
+            except Exception:return False
+        async def delete_status(*,retry=False):
+            nonlocal status_mid
+            if status_mid is None or binding is None:return False
+            old=status_mid;status_mid=None
+            return await self.bot_menu._delete_temp(binding,[old],retry=retry)
+        async def stop_feedback():
+            # Let an already-sent progress edit settle before the final edit;
+            # simply cancelling an in-flight Telegram RPC can race its update.
+            feedback_stop.set()
+            if status_task is not None:await asyncio.gather(status_task,return_exceptions=True)
+
+        async def progress_feedback(rid):
+            stages={"正在处理":"正在查询…","读取本地归档":"正在读取本地归档…",
+                    "分批总结中":"正在分批总结…","合并总结中":"正在合并总结…",
+                    "正在执行明确请求":"正在执行明确请求…","查询当前工作空间任务":"正在查询工作空间任务…",
+                    "识别查询范围":"正在识别查询范围…","等待模型响应":"正在整理回答…",
+                    "执行工具查询":"正在查询资料…","工具查询完成":"正在整理查询结果…","整理已有结果":"正在整理已有结果…"}
+            last="正在查询…"
+            while status_mid is not None and not feedback_stop.is_set():
+                try:await asyncio.wait_for(feedback_stop.wait(),2);return
+                except asyncio.TimeoutError:pass
+                if not valid() or feedback_stop.is_set():return
+                state=ai_service.progress(db.WORKSPACE_ID,"bot_ai",subject,rid)
+                if not state.get("active"):continue
+                text=stages.get(state.get("stage"),"正在查询…")
+                done,total=state.get("processed"),state.get("total")
+                if type(done) is int and type(total) is int and total>0 and 0<=done<=total:
+                    text+="\n已处理 "+str(done)+"/"+str(total)+" 条"
+                if text==last:continue
+                try:
+                    await asyncio.wait_for(cli.edit_message(event.sender_id,status_mid,text,parse_mode=None,link_preview=False),5)
+                except errors.MessageNotModifiedError:pass
+                except Exception:return # final delivery still tries the same message
+                last=text
+
+        async def started(rid):
+            nonlocal status_mid,status_task,typing
+            if not ref or not valid() or status_mid is not None:return
+            try:
+                sent=await asyncio.wait_for(event.reply("正在查询…",parse_mode=None,link_preview=False),5)
+                sent_id=getattr(sent,"id",None)
+                if type(sent_id) is not int or sent_id<=0:return
+                status_mid=sent_id
+                if not valid():
+                    await delete_status(retry=True);return
+                if callable(getattr(cli,"edit_message",None)):
+                    status_task=asyncio.create_task(progress_feedback(rid))
+            except Exception:pass # feedback failure is not a failed AI operation
+            # Optional native typing is best effort and starts only after
+            # the visible query status has been attempted, never before it.
+            if valid() and callable(getattr(cli,"action",None)):
+                try:
+                    typing=cli.action(event.sender_id,"typing")
+                    await asyncio.wait_for(typing.__aenter__(),2)
+                except Exception:typing=None
+
         try:
             if clear:
-                ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject);answer="已清空 AI 会话。"
+                ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject,db);answer="已清空 AI 会话。"
             else:
-                result=await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct)
-                answer=str(result["answer"])
+                async def query():
+                    return await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct,
+                                                request_id=("telegram_"+hashlib.sha256(f"{db.WORKSPACE_ID}|{subject}|{ref[0]}|{ref[1]}".encode()).hexdigest()[:48] if ref else secrets.token_hex(16)),telegram_ref=ref,on_started=started)
+                try:result=await query()
+                finally:
+                    if typing is not None:
+                        try:await asyncio.wait_for(typing.__aexit__(None,None,None),2)
+                        except Exception:pass
+                replayed=bool(result.get("replayed"))
+                answer=str(result.get("answer") or "AI 未返回可展示内容。")
+                if result.get("history_saved") is False:answer+="\n（本次答复已返回，但网页历史保存失败。）"
+        except asyncio.CancelledError:
+            await stop_feedback()
+            await delete_status(retry=True)
+            raise
         except ai_service.AIError as e:answer=str(e)
         except Exception:answer="AI 问答未完成，请检查配置。"
-        def valid():
-            current=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
-            return self.allowed(event) and current and current["revision"]==actor["revision"] and (binding is None or self.bot_menu.binding(event)==binding)
-        if not valid():return
-        # 1800 code points also fit Telegram's UTF-16 message length for emoji.
-        visible=answer[:20000]
-        for pos in range(0,len(visible),1800):
+        finally:await stop_feedback()
+        if replayed or not valid():
+            await delete_status(retry=True);return
+        # 1800 code points also fit Telegram's UTF-16 length for emoji.
+        visible=answer[:20000];start=0
+        if status_mid is not None:
+            try:
+                await asyncio.wait_for(cli.edit_message(event.sender_id,status_mid,visible[:1800],parse_mode=None,link_preview=False),5)
+                start=1800;status_mid=None
+            except errors.MessageNotModifiedError:
+                start=1800;status_mid=None
+            except asyncio.CancelledError:
+                await delete_status();raise
+            except Exception as exc:
+                # A definitive Telegram RPC rejection did not publish the
+                # answer. For an ambiguous transport failure, delete the
+                # status first; without that acknowledgement a duplicate
+                # actual answer cannot be ruled out, so never blindly resend.
+                missing=False;confirmed=False
+                if valid() and callable(getattr(cli,"get_messages",None)):
+                    try:
+                        existing=await asyncio.wait_for(cli.get_messages(event.sender_id,ids=status_mid),2)
+                        if existing is None:missing=True
+                        elif getattr(existing,"id",None)==status_mid and (getattr(existing,"out",False) or str(getattr(existing,"sender_id",""))==binding[3]):
+                            confirmed=(getattr(existing,"raw_text",None)==visible[:1800])
+                    except Exception:pass
+                if confirmed:
+                    start=1800;status_mid=None
+                else:
+                    if missing:status_mid=None;removed=True
+                    else:removed=await delete_status()
+                    if not removed and not isinstance(exc,errors.RPCError):return
+        for pos in range(start,len(visible),1800):
             if not valid():return
             await event.reply(visible[pos:pos+1800],parse_mode=None,link_preview=False)
         if len(answer)>len(visible) and valid():await event.reply("内容较长，以上未完全展示。可在网页查看或继续查询。",parse_mode=None,link_preview=False)
@@ -1054,30 +1168,36 @@ class Engine:
         if restricted(event.message):return
         if not download_kinds(event.message):
             text=(event.raw_text or "").strip()
-            explicit=re.match(r"^/ai(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$",text,re.S)
+            forwarded=bool(getattr(event.message,"fwd_from",None))
+            explicit=None if forwarded else re.match(r"^/ai(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$",text,re.S)
             if explicit and (not explicit[1] or explicit[1].lower()==str((self.bot_identity or {}).get("username","")).lower()):
                 binding=self.bot_menu.binding(event)
                 if binding is None and (self.bot is not None or getattr(event,"client",None) is not None):return
                 question=(explicit[2] or "").strip()
-                if binding:self.bot_menu.cancel(binding)
                 if not question:
                     if binding:
-                        if text=="/ai":self.bot_menu.track_command(event,binding)
-                        await self.bot_menu.ai_intro(event,binding)
+                        await self.bot_menu.ai_intro(event,binding,command=True)
                     else:await event.reply("使用 /ai 问题 发起问答；/ai clear 清空会话。",parse_mode=None,link_preview=False)
                     return
+                if binding:await self.bot_menu.cancel_ai(binding)
                 direct=question.startswith("send ")
                 await self._bot_ai_question(event,question[5:].strip() if direct else question,direct=direct,clear=question=="clear",binding=binding);return
-            if await self.bot_menu.handle_message(event):return
+            if not forwarded and await self.bot_menu.handle_message(event):return
             links=link_tasks.extract_links(event.raw_text or "")
             links=list(dict.fromkeys(links+[x.url for x in (getattr(event.message,"entities",None) or []) if isinstance(x,types.MessageEntityTextUrl) and isinstance(x.url,str)]))
-            # ForceReply, not a persistent free-text chat. Bare links and
-            # forwarded links retain download behavior even while waiting.
-            bare=bool(getattr(event.message,"fwd_from",None) or (links and text in links))
+            # Only the exact one-time ForceReply consumes an AI wait.
+            # Forwarded content and bare download links keep existing behavior.
+            remainder=text
+            for link in links:remainder=remainder.replace(link,"")
+            bare=bool(forwarded or (links and not remainder.strip()))
             if not bare:
-                question=self.bot_menu.take_ai_reply(event)
-                if question is not None:
-                    await self._bot_ai_question(event,question,binding=self.bot_menu.binding(event));return
+                pending=self.bot_menu.take_ai_question(event)
+                if pending is not None:
+                    question,binding,ids=pending
+                    await self.bot_menu._delete_temp(binding,ids)
+                    if self.bot_menu.binding(event)==binding:
+                        await self._bot_ai_question(event,question,binding=binding)
+                    return
             if not links:return
             origin=self.bot_menu.binding(event)
             if origin is None:return

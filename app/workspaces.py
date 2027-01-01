@@ -337,7 +337,7 @@ def purge(row,delete_downloads):
         for kind in DOWNLOAD_KINDS:
             if delete_downloads:remove(dr,dr/kind)
             else:retain(dr,dr/kind,kind)
-        names=("sources","messages","jobs","rules","schedules","dispatch","events","recent_activity","dialog_cache","archive_folders","archive_records","archive_dirty","archive_file_stats","archive_hidden","archive_suppressed","archive_tasks")
+        names=("sources","messages","jobs","rules","schedules","dispatch","events","recent_activity","dialog_cache","archive_folders","archive_records","archive_dirty","archive_file_stats","archive_hidden","archive_suppressed","archive_tasks","ai_web_history","ai_history_clear_generation")
         keep=(*GLOBAL_KEYS,"admin_username","admin_avatar","password_hash","password_is_default")
         with main_db.conn() as c:
             c.execute("PRAGMA secure_delete=ON")

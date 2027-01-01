@@ -32,6 +32,7 @@ function logCategoryCell(kind){
  return esc(label)+(category==="system"&&kind!=="system"?'<div class="hint log-module">'+esc(logKind(kind))+'</div>':"");
 }
 async function renderLogs(n){
+ const api=routeReader(n);
  const prefix="log",initialKind=LOG_PRIMARY_TYPES.some(([k])=>k===logTab)?logTab:"";
  let size=Math.max(1,Math.min(200,Math.trunc(Number(stateGet("log-page-size",50)))||50));
  let current=1,pages=1,summary=null,busy=false,seq=0,signature="",tz=appTimezone,level="",history=false,clearing=false;
@@ -41,7 +42,7 @@ async function renderLogs(n){
  const $l=id=>$("#log-"+id);
  const dateFilters='<div id="log-advanced" class="hidden"><div class="filters"><label class="field">日期范围<select id="log-range" aria-label="选择日期范围">'+archiveRangeOptions("all")+'</select></label><label class="field hidden" id="log-task-wrap">自动化任务<select id="log-task" aria-label="筛选任务"><option value="">全部任务</option></select></label><label class="field hidden" id="log-start-wrap">开始日期<input id="log-start" type="date" aria-label="开始日期"></label><label class="field hidden" id="log-end-wrap">结束日期<input id="log-end" type="date" aria-label="结束日期"></label></div><div class="toolbar"><button id="log-search" class="primary" type="submit">应用筛选</button><button id="log-reset-date" type="button">重置日期</button><span id="log-date-note" class="hint"></span></div></div>';
  const toolbar='<div class="log-toolbar"><h2 class="log-toolbar-title">实时日志</h2><div class="log-level-toolbar" role="group" aria-label="日志级别">'+LOG_LEVELS.map(([k,v])=>'<button type="button" data-log-level="'+k+'" aria-pressed="'+(k===""?"true":"false")+'" class="'+(k===""?"active":"")+'">'+esc(v)+'</button>').join("")+'</div><select id="log-type" aria-label="日志类型">'+LOG_PRIMARY_TYPES.map(([k,v])=>'<option value="'+esc(k)+'">'+esc(v)+'</option>').join("")+'</select><button type="button" id="log-filters-toggle" aria-expanded="false" aria-controls="log-advanced">日期 / 任务</button><span class="spacer"></span><button type="button" id="log-prune" title="仅清空实时显示，不删除历史">清理日志</button><button type="button" id="log-view-all" class="primary">查看历史</button></div>';
- if(!put(n,'<section class="card log-panel"><div class="card-content"><form id="log-filter">'+toolbar+dateFilters+'</form><div id="log-result" class="hint" aria-live="polite"></div><div id="log-table"></div>'+listPager(prefix,size)+'</div></section>'+listScrollTools(prefix)))return;
+ if(!put(n,'<section class="card log-panel"><div class="card-content"><form id="log-filter">'+toolbar+dateFilters+'</form><div id="log-result" class="hint" aria-live="polite"></div><div id="log-table">'+loadingRegion("正在加载日志…")+'</div>'+listPager(prefix,size)+'</div></section>'+listScrollTools(prefix)))return;
  bindListScroll(prefix);
  $l("type").value=initialKind;
  function displayLevels(){
@@ -155,6 +156,6 @@ async function renderLogs(n){
   }catch(e){if(n===refreshVersion)toast(e.message)}
   finally{clearing=false;if(n===refreshVersion){$l("prune").disabled=false;$l("view-all").disabled=false}}
  };
- await load(true);
+ await load(true).catch(e=>{const retry=()=>load(true).catch(err=>routeRegionError($l("table"),n,err,retry));routeRegionError($l("table"),n,e,retry)});
  if(n===refreshVersion)timer=setInterval(()=>{if(!history&&!clearing&&current===1&&document.visibilityState==="visible"&&!document.querySelector("dialog[open]")&&!isSelectMenuOpen())load().catch(()=>{})},5000);
 }
