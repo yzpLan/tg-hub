@@ -7,7 +7,7 @@ from pathlib import Path
 from app import db as main_db
 
 PRIMARY="main"
-GLOBAL_KEYS=("timezone","archive_default_retention","archive_projection_minutes","max_file_mib","automation_log_retention_days","log_retention_days")
+GLOBAL_KEYS=("timezone","archive_default_retention","archive_projection_minutes")
 ACTIVE_DOWNLOAD_KINDS=("files","photos","videos","audios")
 DOWNLOAD_KINDS=(*ACTIVE_DOWNLOAD_KINDS,"texts")
 ARCHIVE_KINDS=("live","history")
@@ -86,7 +86,7 @@ def upgrade_legacy_folder(wid):
     if not valid_folder(old,row["user_id"]) or not valid_folder(new,row["user_id"]):raise WorkspaceError("账号目录异常")
     moves=[]
     try:
-        for base in (base_paths()[1],):
+        for base in (download_root(),):
             src,dst=checked_path(base,base/old),checked_path(base,base/new)
             if src.exists() and dst.exists():raise WorkspaceError("新旧账号目录同时存在，拒绝覆盖")
             if src.exists():
@@ -113,7 +113,7 @@ def _rename_paths(row,new,allow_partial=False):
     old=row["folder"];uid=row["user_id"]
     if old==new or not valid_folder(old,uid) or not valid_folder(new,uid):raise WorkspaceError("账号目录名称异常")
     pairs=[]
-    for base in (base_paths()[1],):
+    for base in (download_root(),):
         src,dst=checked_path(base,base/old),checked_path(base,base/new)
         if src.exists() and dst.exists():raise WorkspaceError("新目录已存在，未覆盖任何文件")
         if src.exists() and src.is_dir():pairs.append((src,dst))
@@ -174,14 +174,14 @@ def sync_folder(wid,db_mod,archives_mod,busy=False):
             row=get(wid)
             _complete_pending(row)
         latest=get(wid)
-        ar,dr=base_paths()
+        dr=download_root()
         db_mod.DOWNLOADS=dr/latest["folder"]
         return folder_status(latest)
     except (OSError,WorkspaceError) as ex:
         latest=get(wid)
         # Clear the journal only if the old download root is intact. If a crash or
         # rollback left half a migration, keep the journal and block file writes.
-        ar,dr=base_paths()
+        dr=download_root()
         old=row["folder"]
         if latest and latest.get("folder_pending") and all((base/old).is_dir() and (base/old).resolve()==base/old for base in (dr,)):
             main_db.write("UPDATE workspaces SET folder_pending='' WHERE id=? AND folder=?",(wid,old))
@@ -210,20 +210,17 @@ def claim_bot(wid,token):
         if row and row["workspace"]!=wid:raise WorkspaceError("此机器人已分配给另一个工作空间，请使用不同的 Bot Token")
         c.execute("INSERT OR IGNORE INTO workspace_bots VALUES(?,?)",(bot_id,wid))
 
-def base_paths():
-    # The optional legacy archive path is retained as configuration only.
-    # DB-only archive never accesses this filesystem location.
-    return Path(os.getenv("TG_HUB_ARCHIVES","/archives")),Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
+def download_root():
+    return Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
 
-def locations(wid):
-    a,d=base_paths()
-    if wid==PRIMARY:return a,d
-    return a/".pending"/wid,d/".pending"/wid
+def download_location(wid):
+    d=download_root()
+    return d if wid==PRIMARY else d/".pending"/wid
 
 def prune_empty_pending(wid):
     """Only remove empty TG Hub staging directories, never files or unknown trees."""
     if wid==PRIMARY or not re.fullmatch(r"[0-9a-f]{16}",wid):return
-    for base,kinds in ((base_paths()[1],DOWNLOAD_KINDS),):
+    for base,kinds in ((download_root(),DOWNLOAD_KINDS),):
         parent=base/".pending";slot=parent/wid
         for p in (*(slot/k for k in kinds),slot,parent):
             try:
@@ -250,9 +247,9 @@ def move_storage(wid,db_mod,archives_mod):
         return
     expected=row["folder"]
     if not valid_folder(expected,row["user_id"]):raise WorkspaceError("工作空间目录异常")
-    olda,oldd=locations(wid)
-    ar,dr=base_paths()
-    newa,newd=ar/expected,dr/expected
+    oldd=download_location(wid)
+    dr=download_root()
+    newd=dr/expected
     with archives_mod.LOCK:
         if db_mod.DOWNLOADS==newd:
             prune_empty_legacy_texts(newd)
@@ -315,7 +312,7 @@ def purge(row,delete_downloads):
     """
     import shutil
     wid=row["id"];folder=row["folder"]
-    ar,dr=base_paths();olda,oldd=locations(wid)
+    dr=download_root();oldd=download_location(wid)
     if wid!=PRIMARY and not re.fullmatch(r"[0-9a-f]{16}",wid):raise WorkspaceError("无效工作空间")
     if folder and not valid_folder(folder,row["user_id"]):raise WorkspaceError("无效账号目录")
     def remove(base,p):

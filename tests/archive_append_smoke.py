@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 """Database overlay exact ordering, deduplication, out-of-order edits, deletes and explicit export."""
 from datetime import datetime,timedelta,timezone
 from app import db,archive_store as a,web
@@ -20,5 +22,5 @@ with db.runtime_wal():
     assert web.query_message_page(chat,q="out of order")["total"]==0
     assert a.flush()==3
     assert [m["body"] for m in web.query_messages(chat,sort="asc")]==["edited","third"]
-    assert not a.ROOT.exists()
+    assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
 print("PASS exact DB ordering, duplicate suppression, edit/delete overlay, no TXT projection")

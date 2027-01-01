@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 """Offline real ASGI/HTTP manual database archive + global interval."""
 import asyncio,http.cookiejar,json,threading,urllib.request,urllib.error
 from datetime import datetime,timezone
@@ -84,7 +86,7 @@ async def main():
         finally:secondary.engine.user=original_user
         assert result["ok"] and result["messages_written"]==1 and result["messages_pending"]==0,result
         assert (await request("/api/archive/info"))["pending_messages"]==1
-        assert secondary.db.rows("SELECT body FROM archive_records",visible=False)==[{"body":"secondary_only"}] and not secondary.archive_store.ROOT.exists()
+        assert secondary.db.rows("SELECT body FROM archive_records",visible=False)==[{"body":"secondary_only"}] and not (Path(os.environ["TG_HUB_ARCHIVES"])/".pending"/secondary.db.WORKSPACE_ID).exists()
         # Hold the operation inside a worker to prove busy state and duplicate refusal.
         entered=threading.Event();release=threading.Event()
         original=archive_store.flush
@@ -102,7 +104,7 @@ async def main():
             result=await run
         assert result["ok"] and result["messages_written"]==1
         assert not (await request("/api/archive/info"))["projection_busy"]
-        assert db.rows("SELECT body FROM archive_records",visible=False)==[{"body":"primary_only"}] and not archive_store.ROOT.exists()
+        assert db.rows("SELECT body FROM archive_records",visible=False)==[{"body":"primary_only"}] and not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
         assert archive_store.put("live","","-100888","primary",2,stamp,"QA","failure test","texts",require_enabled=True,generation=stamp.isoformat(),ingest_method="event",replayable=True)
         with patch.object(archive_store,"commit_buffer",side_effect=OSError("synthetic write failure")):
             result=await request("/api/archive/flush-now",{})

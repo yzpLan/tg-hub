@@ -14,3 +14,7 @@
 ## Release and data safety
 - Bump app/version.py and compose.yml together for every released change; run relevant automated tests and isolated UI checks, then deploy the existing Portainer stack. Keep existing mounts, accounts, Telegram sessions and downloaded files unless the user explicitly requests an operation that changes them.
 - Maintain account isolation, do not include secrets/session files or user data in Git, and do not add new containers/dependencies unnecessarily.
+
+## 系统设置页面顺序
+
+固定顺序：聊天归档设置 → AI 设置 → MCP 设置 → 配置备份与迁移 → 数据清理 → 关于。未来新增的常用设置卡片插入 MCP 设置之后、配置备份与迁移之前；最后三张卡片保持在页面底部及原有顺序。

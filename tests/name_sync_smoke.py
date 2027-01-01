@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 """Offline runtime identity synchronization and crash recovery."""
 import asyncio,os,time
 from pathlib import Path
@@ -18,7 +20,7 @@ archive_store.flush()
 job=db.enqueue("user","-100123",1,"files","test.txt")
 db.set_job(job["id"],status="complete",path="files/test.txt")
 (db.DOWNLOADS/"files"/"test.txt").write_text("file data")
-ar,dr=reg.base_paths()
+ar,dr=Path(os.environ["TG_HUB_ARCHIVES"]),reg.download_root()
 legacy=ar/"oldname [123456]"/"live"/"old.txt";legacy.parent.mkdir(parents=True);legacy.write_text("old archive")
 def verify(folder):
     assert reg.get("main")["folder"]==folder

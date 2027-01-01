@@ -28,6 +28,7 @@ APPROVAL_SECONDS=300
 MAX_PENDING=5
 
 class AccessError(Exception):pass
+class AdminPasswordRequired(AccessError):pass
 
 def init(c):
     c.executescript("""
@@ -114,7 +115,7 @@ def set_enabled(wid,enabled):
     return {"enabled":enabled}
 
 def create_key(wid,name,role="read",capabilities=None,*,authorized_highest=False):
-    if role=="send" and not authorized_highest:raise AccessError("授予消息发送权限需要管理员密码")
+    if role=="send" and not authorized_highest:raise AdminPasswordRequired("新增最高权限需要管理员密码")
     name=_name(name)
     caps=validate_caps(role,capabilities)
     kid=secrets.token_hex(8);token=_secret(kid);now=db.utcnow()
@@ -135,12 +136,15 @@ def update_key(wid,kid,name=None,role=None,enabled=None,capabilities=None,*,auth
         role=role if role is not None else row["role"]
         enabled=int(enabled) if enabled is not None else row["enabled"]
         caps=validate_caps(role,capabilities if capabilities is not None else (resolved_caps(row) if role==row["role"] else None))
-        if role=="send" and not authorized_highest:raise AccessError("授予消息发送权限需要管理员密码")
+        # Compare against the current row under the same write lock. A stale
+        # browser cannot silently restore permissions that another session revoked.
+        expands=role=="send" and (row["role"]!="send" or bool(set(caps)-set(resolved_caps(row))) or (enabled and (not row["enabled"] or row["reauthorize_required"])))
+        if expands and not authorized_highest:raise AdminPasswordRequired("新增最高权限需要管理员密码")
         if c.execute("SELECT 1 FROM mcp_keys WHERE workspace=? AND actor_kind='mcp' AND name=? AND id<>?",(wid,name,kid)).fetchone():raise AccessError("已有同名密钥")
         changed=(name,role,enabled,caps)!=(row["name"],row["role"],row["enabled"],resolved_caps(row))
         auth_changed=(role,enabled,caps)!=(row["role"],row["enabled"],resolved_caps(row))
         if changed:
-            c.execute("UPDATE mcp_keys SET name=?,role=?,enabled=?,caps=?,reauthorize_required=CASE WHEN ?='send' THEN 0 ELSE reauthorize_required END,revision=revision+?,updated=? WHERE id=?",(name,role,enabled,json.dumps(caps),role,int(auth_changed),db.utcnow(),kid))
+            c.execute("UPDATE mcp_keys SET name=?,role=?,enabled=?,caps=?,reauthorize_required=CASE WHEN ?=1 THEN 0 ELSE reauthorize_required END,revision=revision+?,updated=? WHERE id=?",(name,role,enabled,json.dumps(caps),int(role=="send" and authorized_highest),int(auth_changed),db.utcnow(),kid))
             if auth_changed:
                 if not enabled or role!="send" or "message_send" not in caps:c.execute("UPDATE mcp_keys SET standing_targets='[]' WHERE id=?",(kid,))
                 _revoke(c,wid,kid)

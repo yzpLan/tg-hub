@@ -1,3 +1,7 @@
+import os
+from pathlib import Path
+import os
+from pathlib import Path
 """Isolated event logs, independent dashboard activity and admin cleanup contracts."""
 import json, os, sqlite3, subprocess, sys, time, urllib.request, urllib.error, http.cookiejar
 from datetime import datetime,timedelta,timezone
@@ -38,7 +42,7 @@ task=store.create_task(chat,title,"","2026-12-31","2026-12-31",100)
 assert store.put("history",task["id"],chat,title,8,stamp,"fake",body,"texts")
 store.update_task(task["id"],store.STAT_DEFAULT,"complete")
 store.flush()
-legacy=store.ROOT/"old.txt";legacy.parent.mkdir(parents=True,exist_ok=True);legacy.write_text("preserved legacy")
+legacy=Path(os.environ["TG_HUB_ARCHIVES"])/"old.txt";legacy.parent.mkdir(parents=True,exist_ok=True);legacy.write_text("preserved legacy")
 # File download is unrelated to local archive cleanup.
 file=db.DOWNLOADS/"files"/"keep.txt";file.write_text("do not remove")
 j=db.enqueue("user",chat,777,"files","keep.txt",12)

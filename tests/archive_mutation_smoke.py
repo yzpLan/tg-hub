@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 """Actual Telegram event entry points + authenticated HTTP overlay for ordinary mutations."""
 import asyncio,http.cookiejar,json,threading,time,urllib.request,urllib.error,urllib.parse
 from datetime import datetime,timedelta,timezone
@@ -104,7 +106,7 @@ async def run():
         assert not db.pending_records
         exported=client.call("/api/messages/export",params={"format":"txt"},raw=True)
         assert "edited alpha" in exported and "remote quote synthetic" in exported and "old beta" not in exported and "new gamma" not in exported
-        assert not a.ROOT.exists()
+        assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
         # Pending edit of durable row, then explicit clear must drain and apply
         # FULL deletion; no stale pending reply/old event can recreate it.
         await edit(1,"manual clear target")

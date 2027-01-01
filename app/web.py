@@ -222,7 +222,7 @@ async def dashboard(csrf=Depends(auth)):
         _dashboard_file_cache.clear();_dashboard_file_cache[str(root)]=(now,value)
     stats["files_bytes"]=_dashboard_file_cache[str(root)][1]
     try:disk=shutil.disk_usage(root)
-    except OSError:disk=shutil.disk_usage(registry.base_paths()[1])
+    except OSError:disk=shutil.disk_usage(registry.download_root())
     return {"stats":stats,"engine":engine.state(),"config":public_config(),"disk":{"free":disk.free,"total":disk.total},
             "events":log_maintenance.recent_activity()}
 @app.post("/api/dashboard/activity/clear")
@@ -235,7 +235,7 @@ class Settings(BaseModel):
     allowed_ids:list[int]|None=None
     proxy:str|None=Field(default=None,max_length=512)
     user_enabled:bool|None=None;bot_enabled:bool|None=None;forward_enabled:bool|None=None;schedule_enabled:bool|None=None
-    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);archive_projection_minutes:int|None=Field(default=None,ge=1,le=60,strict=True);max_file_mib:int|None=Field(default=None,ge=1,le=4096);automation_log_retention_days:int|None=Field(default=None,ge=0,le=3650);log_retention_days:int|None=Field(default=None,ge=0,le=3650)
+    timezone:str|None=None;archive_default_retention:int|None=Field(default=None,ge=0,le=3650);archive_projection_minutes:int|None=Field(default=None,ge=1,le=60,strict=True)
 @app.get("/api/settings")
 async def get_settings(csrf=Depends(auth)):return public_config()
 @app.post("/api/settings")
@@ -244,7 +244,6 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
     if "timezone" in data:
         if data["timezone"]!=old["timezone"]:raise UserError("执行时区由 Docker Compose 的 TZ 配置决定")
         data.pop("timezone")
-    if "automation_log_retention_days" in data and "log_retention_days" not in data:data["log_retention_days"]=data["automation_log_retention_days"]
     for secret in ("api_hash","bot_token","proxy"):
         if secret in data and not data[secret]:data.pop(secret)
     merged={**old,**data}
@@ -269,7 +268,6 @@ async def save_settings(body:Settings,csrf=Depends(auth)):
     for key,kind,label in (("forward_enabled","forward","自动转发总开关"),("schedule_enabled","schedule","定时任务总开关"),("user_enabled","account","个人账号开关"),("bot_enabled","account","机器人开关")):
         if key in data and old.get(key)!=data[key]:db.log(kind,label+"："+("已开启" if data[key] else "已关闭"))
     if "archive_projection_minutes" in data and old.get("archive_projection_minutes")!=data["archive_projection_minutes"]:db.log("config",f"消息归档间隔设置：{data['archive_projection_minutes']} 分钟")
-    if "log_retention_days" in data and old.get("log_retention_days")!=data["log_retention_days"]:db.log("config",f"应用日志保留设置：{data['log_retention_days']} 天（0=永久）")
     if any(k in data and old.get(k)!=data[k] for k in ("api_id","api_hash","bot_token","proxy","allowed_ids")):db.log("account","Telegram 账号或机器人连接配置已更新")
     return public_config()
 @app.post("/api/account/logout-user")
@@ -317,7 +315,7 @@ async def archive_info(check:bool=False,csrf=Depends(auth)):
     # The legacy check parameter is accepted but never accesses TXT files.
     return archive_metadata()
 def archive_metadata():
-    return {"storage":"database","legacy_txt_preserved":True,"default_retention":archive_store.default_days(),"pending_messages":archive_store.pending(),"projection_minutes":engine.archive_projection_minutes(),"projection_busy":engine.archive_projection_busy(),"connected":engine.user_status=="已连接"}
+    return {"storage":"database","default_retention":archive_store.default_days(),"pending_messages":archive_store.pending(),"projection_minutes":engine.archive_projection_minutes(),"projection_busy":engine.archive_projection_busy(),"connected":engine.user_status=="已连接"}
 @app.post("/api/archive/flush-now")
 async def archive_flush_now(csrf=Depends(auth)):
     # Deliberately independent of Telegram connection and history sync.
@@ -800,7 +798,7 @@ async def events(csrf=Depends(auth)):
 async def logs_page(tab:str="system",start:str="",end:str="",status:str="",task:str="",page:int=1,page_size:int=50,module:str="",kind:str|None=None,live:bool=False,event_after:int|None=None,dispatch_after:int|None=None,csrf=Depends(auth)):
     try:
         data=log_maintenance.unified_page(kind,start,end,status,task,page,page_size,live,event_after,dispatch_after) if kind is not None else log_maintenance.event_page(tab,start,end,status,task,page,page_size,module)
-        return {**data,"retention_days":db.settings()["log_retention_days"]}
+        return data
     except ValueError as e:raise UserError(str(e))
 @app.get("/api/logs/cursor")
 async def logs_cursor(csrf=Depends(auth)):
@@ -822,8 +820,8 @@ class MaintenanceAction(BaseModel):
 async def run_maintenance(body:MaintenanceAction,csrf=Depends(auth)):
     try:
         if body.action=="prune":
-            days=body.days or db.settings()["log_retention_days"]
-            if not days:raise UserError("当前设为永久保留，请先设置日志保留天数")
+            days=body.days
+            if not days:raise UserError("请明确指定要保留的日志天数")
             return await asyncio.to_thread(log_maintenance.prune_logs,"all",days)
         if body.action=="temp":
             return await asyncio.to_thread(log_maintenance.cleanup_orphans,busy=engine.busy)
@@ -1002,6 +1000,7 @@ class MCPPassword(BaseModel):
 
 def mcp_admin(fn,*args,**kwargs):
     try:return fn(*args,**kwargs)
+    except mcp_store.AdminPasswordRequired as e:raise HTTPException(403,str(e)) from None
     except mcp_store.AccessError as e:raise HTTPException(400,str(e)) from None
 
 @app.get("/api/mcp/settings")
@@ -1014,13 +1013,13 @@ async def mcp_set_enabled(body:MCPEnabled,csrf=Depends(auth)):
 
 @app.post("/api/mcp/keys")
 async def mcp_create(body:MCPKeyInput,request:Request,csrf=Depends(auth)):
-    if body.role=="send":await verify_mcp_admin(request,body.password or "")
-    return mcp_admin(mcp_store.create_key,db.WORKSPACE_ID,body.name,body.role,body.capabilities,authorized_highest=body.role=="send")
+    if body.password:await verify_mcp_admin(request,body.password)
+    return mcp_admin(mcp_store.create_key,db.WORKSPACE_ID,body.name,body.role,body.capabilities,authorized_highest=bool(body.password))
 
 @app.post("/api/mcp/keys/{kid}")
 async def mcp_update(kid:str,body:MCPKeyEdit,request:Request,csrf=Depends(auth)):
-    if body.role=="send":await verify_mcp_admin(request,body.password or "")
-    return mcp_admin(mcp_store.update_key,db.WORKSPACE_ID,kid,body.name,body.role,body.enabled,body.capabilities,authorized_highest=body.role=="send")
+    if body.password:await verify_mcp_admin(request,body.password)
+    return mcp_admin(mcp_store.update_key,db.WORKSPACE_ID,kid,body.name,body.role,body.enabled,body.capabilities,authorized_highest=bool(body.password))
 
 @app.post("/api/mcp/keys/{kid}/rotate")
 async def mcp_rotate(kid:str,request:Request,body:MCPPassword=MCPPassword(),csrf=Depends(auth)):
@@ -1049,16 +1048,21 @@ class AISettingsInput(BaseModel):
     base_url:str=Field(default="",max_length=512)
     model:str=Field(default="",max_length=200)
     api_key:str|None=Field(default=None,max_length=2048)
-    clear_key:bool=False
     web_enabled:bool=False
     bot_enabled:bool=False
     role:Literal["read","manage","send"]="read"
     capabilities:list[str]|None=Field(default=None,max_length=10)
     password:str|None=Field(default=None,max_length=4096)
+class AIProviderDraft(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    base_url:str=Field(default="",max_length=512)
+    model:str=Field(default="",max_length=200)
+    api_key:str|None=Field(default=None,max_length=2048)
 class AIQuestion(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     question:str=Field(min_length=1,max_length=3000)
-    direct_send:bool=False
+    direct_send:bool=False  # Legacy client flag is ignored for Web authorization.
+    request_id:str|None=Field(default=None,min_length=16,max_length=64,pattern=r"^[A-Za-z0-9_-]+$")
 
 @app.get("/api/ai/settings")
 async def ai_settings(csrf=Depends(auth)):
@@ -1066,12 +1070,20 @@ async def ai_settings(csrf=Depends(auth)):
 
 @app.post("/api/ai/settings")
 async def ai_settings_save(body:AISettingsInput,request:Request,csrf=Depends(auth)):
-    if body.role=="send":await verify_mcp_admin(request,body.password or "")
-    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump(exclude={"password"}),authorized_highest=body.role=="send")
+    if body.password:await verify_mcp_admin(request,body.password)
+    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump(exclude={"password"}),authorized_highest=bool(body.password))
+
+@app.post("/api/ai/models")
+async def ai_models(body:AIProviderDraft,csrf=Depends(auth)):
+    try:return await ai_service.list_models(db.WORKSPACE_ID,body.model_dump())
+    except (ai_service.AIError,mcp_store.AccessError,asyncio.TimeoutError) as e:
+        raise HTTPException(400,str(e) or "查询模型超时，可手动填写") from None
 
 @app.post("/api/ai/test")
-async def ai_test(csrf=Depends(auth)):
-    try:return await ai_service.test_connection(db.WORKSPACE_ID)
+async def ai_test(body:AIProviderDraft|None=None,csrf=Depends(auth)):
+    try:
+        draft=body.model_dump() if body and body.base_url else None
+        return await ai_service.test_connection(db.WORKSPACE_ID,draft)
     except (ai_service.AIError,mcp_store.AccessError,asyncio.TimeoutError) as e:
         raise HTTPException(400,str(e) or "模型测试超时") from None
 
@@ -1082,7 +1094,7 @@ async def ai_chat_history(request:Request,csrf=Depends(auth)):
 @app.post("/api/ai/chat")
 async def ai_chat(body:AIQuestion,request:Request,csrf=Depends(auth)):
     import sys
-    try:return await ai_service.ask(sys.modules[__name__],"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),body.question,direct_send=body.direct_send)
+    try:return await ai_service.ask(sys.modules[__name__],"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),body.question,request_id=body.request_id)
     except (ai_service.AIError,mcp_store.AccessError) as e:raise HTTPException(400,str(e)) from None
 
 @app.post("/api/ai/clear")

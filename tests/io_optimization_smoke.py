@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 """WAL lifetime, committed transaction recovery and exact atomic projection."""
 import os
 import subprocess
@@ -49,7 +51,7 @@ with db.runtime_wal():
     assert add(2,"second") and store.pending()==2
     assert store.flush()==2 and not store.pending()
     assert db.rows("SELECT body FROM archive_records ORDER BY mid")==[{"body":"first"},{"body":"second"}]
-    assert not store.ROOT.exists()
+    assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
 # Live-only intake: no history request on restart, reconnect, permission
 # health or manual repair. Exact UTC-second boundary; old connection events
 # are ignored only for archive intake. Deferred health metadata is guarded
@@ -203,7 +205,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
         try:db.log("archive","must not be NORMAL","warning",connection=c)
         except RuntimeError:pass
         else:raise AssertionError("warning accepted in NORMAL connection")
-    verify_modes(lambda:db.save_settings({"max_file_mib":123}))
+    verify_modes(lambda:db.save_settings({"archive_default_retention":12}))
     verify_modes(lambda:db.new_session())
     assert verify_modes(lambda:db.reserve("qa:normal-mode-test","schedule"))
     verify_modes(lambda:db.finish("qa:normal-mode-test","sent"))

@@ -9,8 +9,15 @@ import uvicorn
 assert not db.DB.exists()
 APIKEY="synthetic-provider-secret"
 calls=[]
+model_calls=[]
 class Model(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
+    def do_GET(self):
+        model_calls.append((self.path,self.headers.get("Authorization")))
+        if self.path=="/redirect/models":
+            self.send_response(302);self.send_header("Location","http://127.0.0.1:8790/leak/models");self.end_headers();return
+        body=json.dumps({"data":[{"id":"test-model"},{"id":"other-model"},{"id":self.headers.get("Authorization","").removeprefix("Bearer ")},{"id":"test-model"}]}).encode()
+        self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
     def do_POST(self):
         assert self.path=="/v1/chat/completions"
         assert self.headers.get("Authorization")=="Bearer "+APIKEY
@@ -96,6 +103,19 @@ async def main():
             await request("/api/ai/settings",dict(cfg(),api_key=APIKEY),status=403,auth=False)
             s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
             assert s["has_key"] and APIKEY not in json.dumps(s) and s["role"]=="read" and s["web_enabled"] and s["bot_enabled"]
+            # Discovery and testing use draft configuration without saving or redirecting keys.
+            draft={"base_url":"http://127.0.0.1:8790/v1/","model":"test-model"}
+            await request("/api/ai/models",draft,status=403,auth=False)
+            r=await request("/api/ai/models",draft)
+            assert r["models"]==["other-model","test-model"] and model_calls[-1]==("/v1/models","Bearer "+APIKEY)
+            other={"base_url":"http://127.0.0.1:8790/other","api_key":"draft-key"}
+            await request("/api/ai/models",other)
+            assert model_calls[-1]==("/other/models","Bearer draft-key")
+            await request("/api/ai/models",{"base_url":other["base_url"]})
+            assert model_calls[-1]==("/other/models",None)
+            await request("/api/ai/models",{"base_url":"http://127.0.0.1:8790/redirect","api_key":"draft-key"},status=400)
+            assert model_calls[-1]==("/redirect/models","Bearer draft-key")
+            assert ai_store.provider("main")["api_key"]==APIKEY
             assert APIKEY not in json.dumps(await request("/api/config/export"))
             from app import credential_backup
             assert APIKEY not in json.dumps(credential_backup.snapshot())
@@ -103,6 +123,13 @@ async def main():
             assert not (await request("/api/mcp/settings"))["enabled"]
             assert (await request("/api/ai/test",{}))["ok"]
             assert len(calls)==1 and not calls[0].get("tools")
+            assert (await request("/api/ai/test",draft))["ok"]
+            # Save address change without a key: previous secret must never follow.
+            s=await request("/api/ai/settings",dict(cfg(),base_url=other["base_url"]))
+            assert not s["has_key"] and ai_store.provider("main")["api_key"]==""
+            s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
+            assert s["has_key"]
+
             wal=Path(str(db.DB)+"-wal");before=wal.stat().st_size
             assert (await request("/api/ai/chat",{"question":"toolquery"}))["answer"]=="archive result"
             assert wal.stat().st_size==before
@@ -115,6 +142,11 @@ async def main():
             wid=(await request("/api/workspaces",{"label":"second"}))["id"]
             assert not (await request("/w/"+wid+"/api/ai/settings"))["has_key"]
             await request("/w/"+wid+"/api/ai/chat",{"question":"test"},status=400)
+            from app import workspaces
+            workspaces.claim_user(wid,{"id":99122,"name":"Second QA"})
+            await request("/w/"+wid+"/api/ai/settings",dict(cfg(bot_enabled=False),api_key="synthetic-second"))
+            assert (await request("/w/"+wid+"/api/ai/chat"))["display_name"]=="Second QA"
+            assert (await request("/api/ai/chat"))["display_name"]=="我"
             # Disable during outstanding model response; result must not escape.
             pending=asyncio.create_task(request("/api/ai/chat",{"question":"slow"},status=400))
             await asyncio.sleep(.2)
@@ -155,9 +187,9 @@ async def main():
             fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":99999}
             await request("/api/ai/settings",cfg(web_role="send"),status=403)
             await request("/api/ai/settings",dict(cfg(web_role="send"),password="admin"))
-            answer=await request("/api/ai/chat",{"question":"approve","direct_send":True})
-            assert answer["answer"]=="sent once" and fake.sent==["approved"]
-            await request("/api/ai/chat",{"question":"approve","direct_send":True})
+            answer=await request("/api/ai/chat",{"question":"给-123发消息：approved","request_id":"same_request_for_approval"})
+            assert "发送成功" in answer["answer"] and fake.sent==["approved"]
+            await request("/api/ai/chat",{"question":"给-123发消息：approved","request_id":"same_request_for_approval"})
             assert fake.sent==["approved"]
             assert APIKEY not in json.dumps(await request("/api/ai/settings"))
             print("AI HTTP, provider, Web/Bot permission, no idle writes, revocation and bounds passed")

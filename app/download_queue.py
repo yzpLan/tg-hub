@@ -40,7 +40,7 @@ def job_log_submission(row,via):
            +" · 队列状态 "+STATUS_LABELS.get(j.get("status"),"未知"))
 
 def display_root():
-    root=registry.base_paths()[1]
+    root=registry.download_root()
     configured=os.getenv("TG_HUB_DOWNLOAD_DISPLAY_ROOT","").strip()
     try:relative=db.DOWNLOADS.relative_to(root)
     except ValueError:return str(db.DOWNLOADS),"容器内路径"
@@ -102,9 +102,9 @@ def _expected_workspace_root():
     if folder:
         if not registry.valid_folder(folder,row["user_id"]):
             raise ValueError("账号目录异常，拒绝清除")
-        expected=registry.base_paths()[1]/folder
+        expected=registry.download_root()/folder
     else:
-        expected=registry.locations(db.WORKSPACE_ID)[1]
+        expected=registry.download_location(db.WORKSPACE_ID)
     root=db.DOWNLOADS
     if root!=expected or not root.is_absolute() or ".." in root.parts or root==Path("/"):
         raise ValueError("账号下载目录异常，拒绝清除")

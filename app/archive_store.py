@@ -1,15 +1,10 @@
-"""Database-only archive. SQLite and bounded volatile intake are authoritative.
-Existing TXT projections are legacy snapshots: never scan, write, move or delete
-those files. Explicit export reads the database and returns a response.
-"""
+"""SQLite-backed chat archive and bounded volatile intake."""
 import hashlib,json,re,threading,time
 from datetime import date,datetime,timedelta,timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from . import db
 
-from app.workspaces import locations
-ROOT=locations(db.WORKSPACE_ID)[0]
 LOCK=threading.Lock()
 STAT_DEFAULT={"scanned":0,"count":0,"new":0,"existing":0,"skipped_keyword":0,"skipped_restricted":0,"latest_date":None,"limit_reached":False}
 
@@ -39,16 +34,10 @@ def initialize(create_dirs=True):
         if "last_ingest_lag_ms" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_lag_ms INTEGER")
         if "last_ingest_processing_ms" not in cols:c.execute("ALTER TABLE sources ADD COLUMN last_ingest_processing_ms INTEGER")
         c.executescript("""
-        CREATE TABLE IF NOT EXISTS archive_folders(chat TEXT PRIMARY KEY,folder TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS archive_records(scope TEXT NOT NULL CHECK(scope IN ('live','history')),batch TEXT NOT NULL DEFAULT '',chat TEXT NOT NULL,mid INTEGER NOT NULL,title TEXT NOT NULL,date TEXT NOT NULL,day TEXT NOT NULL,sender TEXT NOT NULL,body TEXT NOT NULL,kind TEXT NOT NULL,filename TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,reply_id INTEGER,PRIMARY KEY(scope,batch,chat,mid));
         CREATE INDEX IF NOT EXISTS archive_date ON archive_records(date);
         CREATE INDEX IF NOT EXISTS archive_source_day ON archive_records(scope,chat,day);
         DROP INDEX IF EXISTS archive_batch; -- covered by the primary key prefix
-        CREATE TABLE IF NOT EXISTS archive_dirty(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
-        CREATE TABLE IF NOT EXISTS archive_file_stats(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,count INTEGER NOT NULL,last_date TEXT NOT NULL,last_mid INTEGER NOT NULL,written_at TEXT NOT NULL,present INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
-        CREATE INDEX IF NOT EXISTS archive_file_source ON archive_file_stats(scope,chat,present);
-        CREATE TABLE IF NOT EXISTS archive_projection_signatures(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,content_bytes INTEGER NOT NULL,content_digest TEXT NOT NULL,
-            PRIMARY KEY(scope,batch,chat,day),FOREIGN KEY(scope,batch,chat,day) REFERENCES archive_file_stats(scope,batch,chat,day) ON DELETE CASCADE) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS archive_hidden(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,mid INTEGER NOT NULL,PRIMARY KEY(scope,batch,chat,mid));
         CREATE TABLE IF NOT EXISTS archive_suppressed(chat TEXT NOT NULL,mid INTEGER NOT NULL,day TEXT NOT NULL,PRIMARY KEY(chat,mid));
         CREATE TABLE IF NOT EXISTS archive_tasks(id TEXT PRIMARY KEY,chat TEXT NOT NULL,title TEXT NOT NULL,keyword TEXT NOT NULL DEFAULT '',start TEXT NOT NULL,end TEXT NOT NULL,scan_limit INTEGER NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL);
@@ -83,11 +72,6 @@ def initialize(create_dirs=True):
             if old!=copied:raise RuntimeError("Legacy archive migration count mismatch")
             c.execute("DELETE FROM messages")
             c.execute("INSERT INTO settings VALUES('archive_schema_v2','true')")
-        # Retire the derived TXT queue once. This never touches legacy files
-        # or authoritative database rows, including previously hidden records.
-        if not c.execute("SELECT 1 FROM settings WHERE key='archive_db_only_v1'").fetchone():
-            c.execute("DELETE FROM archive_dirty")
-            c.execute("INSERT INTO settings VALUES('archive_db_only_v1','true')")
         # Enrich older replies only from records still present in the same archive.
         if not c.execute("SELECT 1 FROM settings WHERE key='archive_context_v1'").fetchone():
             for m in c.execute("SELECT scope,batch,chat,mid,reply_id FROM archive_records WHERE reply_id IS NOT NULL AND reply_sender='' AND reply_text=''").fetchall():

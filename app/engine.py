@@ -256,7 +256,7 @@ class Engine:
         self.archive_verified={}
         self.archive_projection_lock=asyncio.Lock();self.archive_projection_last=None;self.archive_projection_retry_at=None
     async def start(self):
-        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
+        self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop())]
     async def stop(self):
         self.archive_live_since=None;self.archive_transport=None
         for t in self.tasks:t.cancel()
@@ -324,7 +324,7 @@ class Engine:
         try:
             if self.busy and not registry.get(db.WORKSPACE_ID)["folder"]:raise registry.WorkspaceError("等待当前下载完成后绑定目录")
             registry.claim_user(db.WORKSPACE_ID,identity)
-            row=registry.get(db.WORKSPACE_ID);ar,dr=registry.base_paths()
+            row=registry.get(db.WORKSPACE_ID);dr=registry.download_root()
             if not row.get("folder_pending") and db.DOWNLOADS!=dr/row["folder"]:
                 registry.move_storage(db.WORKSPACE_ID,db,archive_store)
         except (registry.WorkspaceError,OSError) as ex:raise UserError(str(ex) if isinstance(ex,registry.WorkspaceError) else "账号目录初始化失败，请检查挂载权限")
@@ -1167,7 +1167,6 @@ class Engine:
             if folder.resolve()!=folder or not folder.is_dir():raise UserError("目标目录无效")
             part=folder/(".tg-"+jid+".part")
             if part.is_symlink():raise UserError("临时文件异常")
-            if total>db.settings()["max_file_mib"]*1024**2:raise UserError("超过文件大小限制")
             if total and shutil.disk_usage(folder).free<max(0,total-(part.stat().st_size if part.exists() else 0))+64*1024**2:raise UserError("磁盘剩余空间不足")
             db.set_job(jid,name=name,total=total,error="")
             def active():
@@ -1180,7 +1179,9 @@ class Engine:
             elif kind=="photos" or total<=0:
                 if part.exists():part.unlink()
                 def prog(done,size):
-                    active();db.set_job(jid,bytes=done,total=size)
+                    active()
+                    if shutil.disk_usage(folder).free<64*1024**2:raise UserError("磁盘剩余空间不足")
+                    db.set_job(jid,bytes=done,total=size)
                 await cli.download_media(msg,file=str(part),progress_callback=prog)
             else:
                 # Resume at aligned offsets, and reread the last partial block.
@@ -1189,7 +1190,9 @@ class Engine:
                 with part.open("r+b" if part.exists() else "wb") as f:
                     f.truncate(offset);f.seek(offset);done=offset
                     async for chunk in cli.iter_download(msg.media,offset=offset,request_size=block,file_size=total):
-                        active();f.write(chunk);done+=len(chunk)
+                        active()
+                        if shutil.disk_usage(folder).free<len(chunk)+64*1024**2:raise UserError("磁盘剩余空间不足")
+                        f.write(chunk);done+=len(chunk)
                         if done>total:raise UserError("下载大小不匹配")
                         db.set_job(jid,bytes=done,total=total)
                     f.flush();os.fsync(f.fileno())
@@ -1209,21 +1212,6 @@ class Engine:
             if isinstance(e,errors.FloodWaitError):detail=f"Telegram 限流，至少等待 {e.seconds} 秒再重试"
             if db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"] in ("running","finalizing"):db.set_job(jid,status="failed",error=detail)
             # Shared download_loop publishes the detailed terminal-state log.
-    async def storage_maintenance_loop(self):
-        await asyncio.sleep(15)
-        while True:
-            try:
-                cfg=db.settings();now=datetime.now(ZoneInfo(cfg["timezone"]));today=now.date().isoformat()
-                previous=db.rows("SELECT value FROM settings WHERE key='log_maintenance_last_day'")
-                last=json.loads(previous[0]["value"]) if previous else ""
-                if last!=today:
-                    days=int(cfg["log_retention_days"])
-                    result=await asyncio.to_thread(log_maintenance.maintenance,days,cleanup=False)
-                    db.write("INSERT INTO settings(key,value) VALUES('log_maintenance_last_day',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(json.dumps(today),))
-                    if days:db.log("maintenance",f"每日应用日志清理完成：保留 {days} 天，清理 {result['logs']['total']} 条")
-            except asyncio.CancelledError:raise
-            except Exception as e:db.log("maintenance","日志维护异常："+type(e).__name__,"warning")
-            await asyncio.sleep(3600)
     async def schedule_loop(self):
         while True:
             try:

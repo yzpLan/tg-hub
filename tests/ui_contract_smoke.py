@@ -17,7 +17,7 @@ async def main():
     data=await web.logs_page(module="qa",status="warning")
     assert data["total"]==1 and "qa" in data["modules"]
     settings=await web.get_settings()
-    assert settings["automation_log_retention_days"]==30 and settings["log_retention_days"]==30 and settings["archive_default_retention"]==30
+    assert settings["archive_default_retention"]==30 and not ({"log_retention_days","automation_log_retention_days","max_file_mib"}&settings.keys())
     assert not ({"archive_low_write","archive_projection_seconds"}&settings.keys())
     from pathlib import Path
     static=Path(__file__).resolve().parents[1]/"static"
@@ -29,6 +29,12 @@ async def main():
     assert 'class="info-strip"><strong>实时归档：' in archive_js
     system_js=(static/"app.js").read_text()
     assert "archive_low_write" not in system_js and "archive_projection_seconds" not in system_js
+    cards=[system_js.index('card("'+title+'"') for title in ("聊天归档设置","AI 设置","MCP 设置","配置备份与迁移","数据清理","关于")]
+    assert cards==sorted(cards)
+    assert "查询 + 任务管理 + 消息发送" in system_js and "允许操作：" in system_js
+    assert "清除已保存的 API 密钥" not in system_js and "查询模型" in system_js
+    assert "本次明确请求发送" not in system_js and "权限设置</button>" not in system_js
+    assert "s.display_name" in system_js and "function aiMarkdown" in system_js and "request_id:requestId" in system_js
     import os
     original=os.environ.get("TZ")
     os.environ["TZ"]="UTC"
@@ -42,7 +48,7 @@ async def main():
     else:os.environ["TZ"]=original
 
     combined=await web.logs_page(kind="all")
-    assert combined["total"]>=1 and combined["retention_days"]==30
+    assert combined["total"]>=1 and "retention_days" not in combined
     with db.conn() as c:
         c.executemany("INSERT INTO events(date,level,kind,detail) VALUES(?,?,?,?)",[(db.utcnow(),"info","qa","retained") for _ in range(5010)])
     db.log("qa","test token=very-private-secret; url https://example.org/path?token=hidden")

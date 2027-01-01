@@ -8,7 +8,7 @@ from app.engine import Engine
 assert not db.DB.exists(),"fresh isolated data required"
 os.environ["TZ"]="Asia/Shanghai"
 db.init()
-assert db.settings()["log_retention_days"]==30 and store.default_days()==30
+assert store.default_days()==30
 raw=json.dumps({"sources":[{"chat":"-1001"},{"chat":"-1002","retention_days":0},{"chat":"-1003","retention_days":"17"},{"chat":"-1004","retention_days":2.5},{"chat":"-1005","retention_days":True},{"chat":"-1006","retention_days":-1}]})
 assert migration.apply(raw)["skipped"]==3
 assert {r["chat"]:r["retention_days"] for r in db.rows("SELECT chat,retention_days FROM sources")}=={"-1001":30,"-1002":0,"-1003":17}
@@ -18,14 +18,16 @@ db.save_settings({"archive_default_retention":7,"log_retention_days":365})
 db.write("UPDATE sources SET retention_days=7 WHERE chat='-1001'")
 db.write("DELETE FROM settings WHERE key='archive_schema_v2'")
 db.init()
-assert db.settings()["archive_default_retention"]==7 and db.settings()["log_retention_days"]==365
+assert db.settings()["archive_default_retention"]==7
 assert {r["chat"]:r["retention_days"] for r in db.rows("SELECT chat,retention_days FROM sources")}=={"-1001":7,"-1002":0,"-1003":17}
-# Missing values migrate to 30, unless a valid legacy log retention exists.
-for legacy,expected in ((0,0),(95,95),(30,30),(None,30),(True,30),(-1,30)):
-    db.write("DELETE FROM settings WHERE key IN ('log_retention_days','automation_log_retention_days')")
-    if legacy is not None:db.save_settings({"automation_log_retention_days":legacy})
-    db.init()
-    assert db.settings()["log_retention_days"]==expected,(legacy,db.settings())
+# Obsolete settings do not affect new operation or delete existing logs.
+with db.conn() as c:
+    c.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",[(k,"1") for k in ("log_retention_days","automation_log_retention_days","max_file_mib")])
+    c.execute("INSERT INTO events(date,level,kind,detail) VALUES('2000-01-01T00:00:00+00:00','info','qa','retained')")
+db.init()
+assert not ({"log_retention_days","automation_log_retention_days","max_file_mib"}&db.settings().keys())
+assert db.rows("SELECT * FROM events WHERE detail='retained'")
+assert not hasattr(Engine,"storage_maintenance_loop")
 db.write("DELETE FROM settings WHERE key='archive_default_retention'")
 db.init()
 assert store.default_days()==30

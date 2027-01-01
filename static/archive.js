@@ -21,7 +21,7 @@ function archiveRange(today,key){
 const ARCHIVE_RANGES=[["1","今天"],["yesterday","昨天"],["3","近3天"],["7","近7天"],["30","近30天"],["all","全部"],["custom","自定义"]];
 function archiveRangeOptions(v){return ARCHIVE_RANGES.map(([k,t])=>'<option value="'+k+'" '+(String(v)===k?"selected":"")+'>'+t+'</option>').join("")}
 function archiveClearLive(x,onDone){
- archiveModal("清理实时归档",'<p>清理「'+esc(x.title)+'」的本地实时数据库记录，不影响历史同步、来源设置、旧 TXT 或 Telegram 原始消息。</p>'+field("开始日期（留空不限）","start","","date")+field("结束日期（留空不限）","end","","date")+'<p class="hint">两个日期均留空表示删除该来源的全部实时归档。开启的来源仍会继续接收新消息。</p>',"确认清理",async d=>{if(d.start&&d.end&&d.start>d.end)throw Error("开始日期不能晚于结束日期");const r=await api("/archive/clear-live",{chat:x.chat,start:d.start||null,end:d.end||null});toast("已清理 "+r.deleted_records+" 条实时记录");await onDone()},true)
+ archiveModal("清理实时归档",'<p>清理「'+esc(x.title)+'」的本地实时数据库记录，不影响历史同步、来源设置 或 Telegram 原始消息。</p>'+field("开始日期（留空不限）","start","","date")+field("结束日期（留空不限）","end","","date")+'<p class="hint">两个日期均留空表示删除该来源的全部实时归档。开启的来源仍会继续接收新消息。</p>',"确认清理",async d=>{if(d.start&&d.end&&d.start>d.end)throw Error("开始日期不能晚于结束日期");const r=await api("/archive/clear-live",{chat:x.chat,start:d.start||null,end:d.end||null});toast("已清理 "+r.deleted_records+" 条实时记录");await onDone()},true)
 }
 function archiveBadge(s){const tone=["实时采集中","等待新消息","同步完成"].includes(s)?"ok":["采集异常","同步失败","账号未连接"].includes(s)?"bad":"";return '<span class="badge '+tone+'">'+esc(s)+'</span>'}
 function archiveSourceStats(row){
@@ -41,7 +41,7 @@ function archiveModal(title,body,action,handler,danger=false){
 }
 async function archive(n){
  const cfg=await api("/settings");
- if(!put(n,'<div class="archive-tabs" role="tablist" aria-label="聊天归档">'+ARCHIVE_TABS.map(([key,name])=>'<button role="tab" aria-selected="'+(key===archiveTab)+'" data-archive-tab="'+key+'" class="'+(key===archiveTab?"active":"")+'">'+esc(name)+'</button>').join("")+'</div><div class="info-strip"><strong>实时归档：仅在线采集新消息，网页记录即时可查，数据库约每 <span id="archive-projection-minutes">'+esc(cfg.archive_projection_minutes??5)+'</span> 分钟批量写入。</strong> 不再自动生成 TXT，旧 TXT 原样保留；需要文件时在聊天记录按需导出。停机或断线期间的消息不自动补采，可手动使用历史同步。普通归档由系统后台写盘；异常退出、突然断电或系统崩溃可能丢失近期未落盘的普通归档和信息日志。</div><div id="archive-body"></div>'))return;
+ if(!put(n,'<div class="archive-tabs" role="tablist" aria-label="聊天归档">'+ARCHIVE_TABS.map(([key,name])=>'<button role="tab" aria-selected="'+(key===archiveTab)+'" data-archive-tab="'+key+'" class="'+(key===archiveTab?"active":"")+'">'+esc(name)+'</button>').join("")+'</div><div class="info-strip"><strong>实时归档：仅在线采集新消息，网页记录即时可查，数据库约每 <span id="archive-projection-minutes">'+esc(cfg.archive_projection_minutes??5)+'</span> 分钟批量写入。</strong> 需要文件时在聊天记录按需导出。停机或断线期间的消息不自动补采，可手动使用历史同步。普通归档由系统后台写盘；异常退出、突然断电或系统崩溃可能丢失近期未落盘的普通归档和信息日志。</div><div id="archive-body"></div>'))return;
  bindButtons("[data-archive-tab]",d=>navigate("archive",d.archiveTab));
  const body=$("#archive-body");
  if(archiveTab==="sources")await archiveSources(n,body);
@@ -212,7 +212,7 @@ async function archiveSources(n,body){
   bindButtons("[data-source-view]",d=>{navigate("archive","records",true,{chat:d.sourceView,sender:"",q:"",scope:"live",range:"all",task:"",sort:"desc",offset:0})});
   bindButtons("[data-source-clear]",d=>{const x=rows.find(r=>r.chat===d.sourceClear);if(x)archiveClearLive(x,()=>refreshRows(true))});
   bindButtons("[data-source-edit]",d=>{const x=rows.find(r=>r.chat===d.sourceEdit);if(!x)return;const modal=archiveModal("编辑来源",field("显示名称","title",x.title)+field("包含关键词（可选）","keyword",x.keyword)+field("实时归档保留天数（0=永久）","retention_days",x.retention_days,"number")+'<p class="hint">缩短保留天数会清除已超期的实时归档，不影响历史同步任务。</p>',"保存",async d=>{d.retention_days=Number(d.retention_days);await api("/sources/"+encodeURIComponent(x.chat)+"/edit",d);toast("来源设置已保存");await refreshRows(true)});const el=modal.querySelector('input[name=retention_days]');el.min="0";el.max="3650";el.required=true});
-  bindButtons("[data-source-remove]",d=>{const x=rows.find(r=>r.chat===d.sourceRemove);if(!x)return;archiveModal("移除来源",'<p>移除「'+esc(x.title)+'」会立即停止实时归档，默认保留已经存储的内容。</p>'+squareCheckbox("同时删除该会话的本地实时与历史记录","erase",false)+'<p class="hint">仅操作本地数据库，不删除旧 TXT 或 Telegram 原始消息。</p>',"确认移除",async v=>{await api("/sources/"+encodeURIComponent(x.chat)+"/remove",{erase:v.erase});toast(v.erase?"来源及本地数据库记录已移除，旧 TXT 保留":"来源已移除，已有记录保留");await refreshRows(true)},true)});
+  bindButtons("[data-source-remove]",d=>{const x=rows.find(r=>r.chat===d.sourceRemove);if(!x)return;archiveModal("移除来源",'<p>移除「'+esc(x.title)+'」会立即停止实时归档，默认保留已经存储的内容。</p>'+squareCheckbox("同时删除该会话的本地实时与历史记录","erase",false)+'<p class="hint">仅操作本地数据库，不删除Telegram 原始消息。</p>',"确认移除",async v=>{await api("/sources/"+encodeURIComponent(x.chat)+"/remove",{erase:v.erase});toast(v.erase?"来源及本地数据库记录已移除":"来源已移除，已有记录保留");await refreshRows(true)},true)});
  }
  bindForm("#source-add-form",async d=>{await api("/sources",d);resolveSeq++;clearTimeout(resolveTimer);for(const name of ["ref","title","keyword"])form.elements[name].value="";dialogSelected="";select.value="";$("#source-resolve-state").textContent="";saveDraft();toast("来源已添加，已开启实时归档");await refreshRows(true)});
  applySnapshot(initial,true);
@@ -254,7 +254,7 @@ async function archiveHistory(n,body){
   }).join("")+'</tbody></table></div>':empty(filters.chat||filters.status||filters.start||filters.end?"暂无匹配历史任务":"暂无历史同步任务");
   bindButtons("[data-history-view]",d=>{const t=rows.find(x=>x.id===d.historyView);if(!t)return;navigate("archive","records",true,{chat:t.chat,sender:"",q:"",start:t.start,end:t.end,scope:"history",task:t.id,range:"custom",sort:"desc",offset:0})});
   bindButtons("[data-history-retry]",async d=>{await api("/backfill/"+encodeURIComponent(d.historyRetry)+"/retry",{});toast("已重新同步此任务");await refresh(true)});
-  bindButtons("[data-history-delete]",d=>{const t=rows.find(x=>x.id===d.historyDelete);if(!t)return;archiveModal("删除历史同步任务",'<p>确定删除「'+esc(t.title)+'」'+esc(t.start)+' 至 '+esc(t.end)+' 的这一次历史同步记录？</p><p class="hint">仅删除本任务的本地数据库记录，不影响实时归档、其他历史任务、旧 TXT 或 Telegram 原始消息。</p>',"确认删除",async()=>{const r=await api("/backfill/"+encodeURIComponent(t.id)+"/delete",{});toast("历史同步任务已删除，旧 TXT 保留");await refresh(true)},true)});
+  bindButtons("[data-history-delete]",d=>{const t=rows.find(x=>x.id===d.historyDelete);if(!t)return;archiveModal("删除历史同步任务",'<p>确定删除「'+esc(t.title)+'」'+esc(t.start)+' 至 '+esc(t.end)+' 的这一次历史同步记录？</p><p class="hint">仅删除本任务的本地数据库记录，不影响实时归档、其他历史任务 或 Telegram 原始消息。</p>',"确认删除",async()=>{const r=await api("/backfill/"+encodeURIComponent(t.id)+"/delete",{});toast("历史同步任务已删除");await refresh(true)},true)});
  }
  function saveList(){stateSet("archive-history-list",filters)}
  let signature="",optionSignature="",sequence=0;

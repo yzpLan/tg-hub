@@ -18,7 +18,7 @@ def engine_state():
     return {"telegram":True,"http":True}
 
 def max_bytes():
-    return int(db.settings()["max_file_mib"])*1024**2
+    return 4*1024**3  # Fixed bound for untrusted public HTTP streams; not a Telegram limit.
 
 async def preview(url):
     from .engine import safe_name

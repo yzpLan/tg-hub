@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 """Archive fixture: validate storage, date selection, retention, task isolation, migration."""
 import asyncio,json
 from datetime import datetime,timedelta,timezone
@@ -45,7 +47,7 @@ async def main():
     found,created=store.create_task_once(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
     assert not created and found["id"]==task["id"]
     assert len(store.tasks())==1
-    assert not store.ROOT.exists()
+    assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
     data="".join(store.log_text(x,store.zone()) for x in query_messages(chat,scope="history",task=task["id"]))
     assert "alpha end" in data and "alpha start" in data and "alpha protected" not in data and "https://t.me/c/123/6" in data
     items=query_messages(chat,"","2026-12-30","2026-12-30")
@@ -77,7 +79,7 @@ async def main():
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
     assert store.delete_task(task["id"])==2
     assert store.source_rows()[0]["live_count"]==1
-    assert not store.ROOT.exists()
+    assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
     assert query_message_page(chat,scope="live")["total"]==1
     # Both directions must be inserted directly by the event handler. Outgoing
@@ -152,7 +154,7 @@ async def main():
     store.flush()
     # Legacy TXT presence/content is never consulted or modified. Only explicit
     # database clear removes the selected live record and suppresses replay.
-    live_file=store.ROOT/"old.txt";live_file.parent.mkdir(parents=True,exist_ok=True);live_file.write_text("legacy snapshot")
+    live_file=Path(os.environ["TG_HUB_ARCHIVES"])/"old.txt";live_file.parent.mkdir(parents=True,exist_ok=True);live_file.write_text("legacy snapshot")
     assert store.source_rows()[0]["live_count"]==1
     live_file.unlink()
     assert query_message_page(chat,scope="live")["total"]==1

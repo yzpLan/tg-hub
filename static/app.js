@@ -432,17 +432,17 @@ async function forward(n){return automationManagement(n,"forward")}
 async function schedule(n){return automationManagement(n,"schedule")}
 function logRows(r){return r.length?r.map(x=>'<div class="log"><span class="muted">'+esc(dt(x.date))+'</span><span class="badge">'+esc(logKind(x.kind))+'</span><span>'+logStatus(x.level||"info")+' '+esc(x.detail)+'</span></div>').join(""):empty("暂无重要事件")}
 async function logs(n){return renderLogs(n)}
-async function settings(n){let c=await api("/settings");if(n!==refreshVersion)return;put(n,card("系统设置",'<p class="muted">系统设置对所有工作空间生效；配置导入和导出仅作用于当前工作空间。下载根目录由 Docker Compose 挂载到 /downloads，登录后按 Telegram 用户名和 ID 分目录。</p><div class="info-strip">各工作空间配置、登录会话与聊天记录独立保存在 /data；聊天文件仅在需要时导出，旧 TXT 保留。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention??30,"number")+field("消息归档间隔（分钟）","archive_projection_minutes",c.archive_projection_minutes??5,"number")+'<p class="hint">1–60 分钟；普通实时消息按间隔批量写入数据库，所有工作空间生效，网页仍实时更新。也可在采集来源中点击立即归档。</p>'+field("单文件最大 MiB","max_file_mib",c.max_file_mib,"number")+field("系统日志保留天数（0=永久）","log_retention_days",c.log_retention_days??30,"number")+'<p class="hint">每天自动清理超过保留天数的应用日志（运行、转发、定时、下载等）。不会删除防重复发送记录、聊天归档和下载文件。Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("配置备份与迁移",'<p>导出当前工作空间配置；含登录凭证的配置需妥善保存。</p><div class="toolbar"><button id="config-export">导出配置</button><button id="credential-backup">导出配置（包含登录凭证）</button></div><div class="divider"></div><p class="hint">自动识别普通配置、含登录凭证的配置及旧加密文件。所有导入项默认停用；含凭证的配置仅能导入空工作空间。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt,.tghub"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("数据清理",'<p class="hint">仅操作当前工作空间，清空前需要验证管理员密码。</p><div class="toolbar"><button id="clear-local-messages" class="danger">清空历史消息</button><button id="clear-local-logs" class="danger">清空本机日志</button></div>')+card("AI 助手设置",'<div id="ai-settings"></div>')+card("MCP 服务",'<div id="mcp-settings"></div>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 自托管管理中心</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p><p class="hint"><a href="'+esc(document.querySelector("#source-link")?.href||"https://github.com/yzpLan/tg-hub")+'" target="_blank" rel="noopener noreferrer">本版本源码 · AGPL-3.0</a></p>'));
+async function settings(n){let c=await api("/settings");if(n!==refreshVersion)return;put(n,card("聊天归档设置",'<p class="muted">归档设置对所有工作空间生效。</p><div class="info-strip">各工作空间聊天记录独立保存，可按需导出。</div><form id="system-form">'+field("新来源默认实时归档保留天数（0=永久）","archive_default_retention",c.archive_default_retention??30,"number")+field("消息归档间隔（分钟）","archive_projection_minutes",c.archive_projection_minutes??5,"number")+'<p class="hint">1–60 分钟；普通实时消息按间隔批量写入数据库，所有工作空间生效，网页仍实时更新。也可在采集来源中点击立即归档。</p>'+'<p class="hint">系统日志仅手动清理；Docker 容器自身的控制台日志由 Docker 管理。</p><button class="primary">保存设置</button></form>')+card("AI 设置",'<div id="ai-settings"></div>')+card("MCP 设置",'<div id="mcp-settings"></div>')+card("配置备份与迁移",'<p>导出当前工作空间配置；含登录凭证的配置需妥善保存。</p><div class="toolbar"><button id="config-export">导出配置</button><button id="credential-backup">导出配置（包含登录凭证）</button></div><div class="divider"></div><p class="hint">自动识别普通配置、含登录凭证的配置及旧加密文件。所有导入项默认停用；含凭证的配置仅能导入空工作空间。</p><input type="file" id="config-file" accept=".yaml,.yml,.json,.txt,.tghub"><div class="toolbar"><button id="import-preview">预览导入</button><button id="import-apply" class="primary" disabled>确认导入</button></div><p id="import-result" class="hint"></p>')+card("数据清理",'<p class="hint">仅操作当前工作空间，清空前需要验证管理员密码。</p><div class="toolbar"><button id="clear-local-messages" class="danger">清空历史消息</button><button id="clear-local-logs" class="danger">清空本机日志</button></div>')+card("关于",'<p>TG Hub '+esc(document.querySelector('meta[name="tg-hub-version"]')?.content||"未知版本")+' · 自托管管理中心</p><p class="hint">请仅处理本人有权限保存、下载或转发的内容。系统不绕过 Telegram 内容保护。</p><p class="hint"><a href="'+esc(document.querySelector("#source-link")?.href||"https://github.com/yzpLan/tg-hub")+'" target="_blank" rel="noopener noreferrer">本版本源码 · AGPL-3.0</a></p>'));
  renderAiSettings(n).catch(e=>{if(n===refreshVersion&&$("#ai-settings"))$("#ai-settings").textContent=e.message});
  renderMcpSettings(n).catch(e=>{if(n===refreshVersion&&$("#mcp-settings"))$("#mcp-settings").textContent=e.message});
  const archiveInterval=$("#system-form input[name=archive_projection_minutes]");archiveInterval.min="1";archiveInterval.max="60";archiveInterval.step="1";archiveInterval.required=true;
- bindForm("#system-form",async d=>{d.archive_projection_minutes=Number(d.archive_projection_minutes);d.archive_default_retention=Number(d.archive_default_retention);d.max_file_mib=Number(d.max_file_mib);d.log_retention_days=Number(d.log_retention_days);c=await api("/settings",d);toast("设置已保存")});
+ bindForm("#system-form",async d=>{d.archive_projection_minutes=Number(d.archive_projection_minutes);d.archive_default_retention=Number(d.archive_default_retention);c=await api("/settings",d);toast("设置已保存")});
  $("#config-export").onclick=()=>location.href=apiPath("/config/export");
  async function confirmLocalClear(messages){
    const button=$(messages?"#clear-local-messages":"#clear-local-logs");button.disabled=true;
    try{
      const count=await api("/settings/clear-summary");if(n!==refreshVersion)return;
-     const description=messages?"将清空当前工作空间全部本地聊天记录（"+count.messages+" 条，包括实时和历史同步）及 "+count.history_tasks+" 个历史同步任务。采集来源、旧 TXT、下载文件、Telegram 消息及账号配置不受影响，之后继续采集新消息。":"将清空当前工作空间保留的运行日志（约 "+count.logs+" 条），不影响最近活动、任务防重复发送记录或正在执行的任务。保留本次操作日志。";
+     const description=messages?"将清空当前工作空间全部本地聊天记录（"+count.messages+" 条，包括实时和历史同步）及 "+count.history_tasks+" 个历史同步任务。采集来源、下载文件、Telegram 消息及账号配置不受影响，之后继续采集新消息。":"将清空当前工作空间保留的运行日志（约 "+count.logs+" 条），不影响最近活动、任务防重复发送记录或正在执行的任务。保留本次操作日志。";
      archiveModal(messages?"清空历史消息":"清空本机日志",'<p class="danger">'+esc(description)+' 此操作不可恢复。</p><label class="field">管理员密码<input type="password" name="password" autocomplete="current-password" required></label>',"确认清空",async d=>{
        const r=await api(messages?"/settings/clear-messages":"/settings/clear-logs",{password:d.password,confirm:true});
        if(n!==refreshVersion)return;
@@ -556,16 +556,29 @@ themeMedia.addEventListener("change",()=>{if($("#theme-select").value==="system"
 api("/session").then(r=>showApp(r)).catch(()=>showLogin())
 
 const mcpLabels={archive_read:"读取本地归档",telegram_read:"查询 Telegram",status_read:"查看状态与任务",downloads:"管理下载",archive_manage:"管理归档与手动历史",automation_manage:"管理自动化配置",message_send:"发送、转发和启用发送任务",private_read:"允许读取已存在的私聊"};
-const mcpRoles={read:"只读",manage:"任务管理",send:"消息发送"};
+const mcpRoles={read:"只读查询",manage:"查询 + 任务管理",send:"查询 + 任务管理 + 消息发送"};
 const mcpPreset={read:["archive_read","telegram_read","status_read"],manage:["archive_read","telegram_read","status_read","downloads","archive_manage","automation_manage"],send:["archive_read","telegram_read","status_read","downloads","archive_manage","automation_manage","message_send"]};
 function roleFields(role,capabilities,prefix){
- return '<label class="field">权限<select name="role" id="'+prefix+'-role">'+Object.entries(mcpRoles).map(([r,l])=>'<option value="'+r+'" '+(r===role?'selected':'')+'>'+esc(l)+'</option>').join("")+'</select></label><details><summary>自定义能力</summary><div id="'+prefix+'-caps"></div></details><label class="field '+(role==="send"?"":"hidden")+'" id="'+prefix+'-password">管理员密码<input type="password" name="password" autocomplete="current-password" '+(role==="send"?"required":"")+'></label>';
+ return '<label class="field">权限<select name="role" id="'+prefix+'-role">'+Object.entries(mcpRoles).map(([r,l])=>'<option value="'+r+'" '+(r===role?'selected':'')+'>'+esc(l)+'</option>').join("")+'</select></label><p class="hint" id="'+prefix+'-role-info"></p><details><summary>自定义能力</summary><div id="'+prefix+'-caps"></div></details><label class="field hidden" id="'+prefix+'-password">新增最高权限需验证管理员密码<input type="password" name="password" autocomplete="current-password" disabled></label>';
 }
-function bindRole(container,prefix,role,capabilities){
- const caps=container.querySelector("#"+prefix+"-caps"),select=container.querySelector("#"+prefix+"-role"),password=container.querySelector("#"+prefix+"-password");
- const update=(r,selected)=>{caps.innerHTML=[...mcpPreset[r],"private_read"].map(c=>'<label class="square-check"><input type="checkbox" value="'+c+'" '+(selected.includes(c)?'checked':'')+'><span>'+esc(mcpLabels[c])+'</span></label>').join("");password.classList.toggle("hidden",r!=="send");password.querySelector("input").required=r==="send";if(r!=="send")password.querySelector("input").value=""};
- update(role,capabilities);select.onchange=e=>update(e.target.value,mcpPreset[e.target.value]);
- return ()=>[...caps.querySelectorAll("input:checked")].map(x=>x.value);
+function bindRole(container,prefix,role,capabilities,{saved=null,entries=[]}={}){
+ const caps=container.querySelector("#"+prefix+"-caps"),select=container.querySelector("#"+prefix+"-role"),password=container.querySelector("#"+prefix+"-password"),input=password.querySelector("input");
+ const info=container.querySelector("#"+prefix+"-role-info"),fields=entries.map(name=>[name,container.querySelector('input[name="'+name+'"]')]).filter(([,el])=>el);
+ const selection=()=>[...caps.querySelectorAll("input:checked")].map(x=>x.value);
+ let shownRole=role;
+ selection.needsPassword=()=>select.value==="send"&&(!saved||saved.role!=="send"||selection().some(c=>!saved.capabilities.includes(c))||fields.some(([name,el])=>el.checked&&(!saved[name]||saved.reauthorize_required)));
+ selection.clearPassword=()=>{input.value=""};
+ function describe(clear=false){
+   info.textContent="允许操作："+(selection().map(x=>mcpLabels[x]).join("、")||"无");
+   const need=selection.needsPassword();password.classList.toggle("hidden",!need);input.required=need;input.disabled=!need;
+   if(clear||!need)selection.clearPassword();
+ }
+ function update(r,selected){caps.innerHTML=[...mcpPreset[r],"private_read"].map(c=>'<label class="square-check"><input type="checkbox" value="'+c+'" '+(selected.includes(c)?'checked':'')+'><span>'+esc(mcpLabels[c])+'</span></label>').join("");shownRole=r;describe(true)}
+ update(role,capabilities);
+ select.onchange=e=>{if(e.target.value===shownRole){describe();return}update(e.target.value,e.target.value===role?capabilities:mcpPreset[e.target.value])};
+ caps.onchange=()=>describe(true);
+ fields.forEach(([,el])=>el.addEventListener("change",()=>describe(true)));
+ return selection;
 }
 async function renderMcpSettings(n){
  const s=await api("/mcp/settings");if(n!==refreshVersion||!$("#mcp-settings"))return;
@@ -582,13 +595,13 @@ async function renderMcpSettings(n){
  }
  function editor(key){
    const k=key||{name:"",role:"read",enabled:true,capabilities:mcpPreset.read};let selection;
-   const modal=archiveModal(key?"编辑访问密钥":"生成访问密钥",'<label class="field">密钥名称<input name="name" maxlength="60" required value="'+esc(k.name)+'"></label>'+roleFields(k.role,k.capabilities,"mcp-edit")+'<p class="hint">私聊读取默认关闭。消息发送是最高权限，可直接向可访问的群/频道发送或转发；授予或修改该档需管理员密码。</p>'+(key?'<label class="square-check"><input type="checkbox" name="enabled" '+(k.enabled?'checked':'')+'><span>启用此密钥</span></label>':''),key?"保存":"生成",async d=>{
+   const modal=archiveModal(key?"编辑访问密钥":"生成访问密钥",'<label class="field">密钥名称<input name="name" maxlength="60" required value="'+esc(k.name)+'"></label>'+roleFields(k.role,k.capabilities,"mcp-edit")+'<p class="hint">私聊读取默认关闭。消息发送是最高权限，可直接向可访问的群/频道发送或转发；新增最高权限或扩大能力、重新启用最高权限密钥需管理员密码。</p>'+(key?'<label class="square-check"><input type="checkbox" name="enabled" '+(k.enabled?'checked':'')+'><span>启用此密钥</span></label>':''),key?"保存":"生成",async d=>{
      if(n!==refreshVersion)throw new Error("工作空间已切换");
-     const body={name:d.name,role:d.role,capabilities:selection()};if(d.role==="send")body.password=d.password;if(key)body.enabled=d.enabled;
+     const body={name:d.name,role:d.role,capabilities:selection()};if(selection.needsPassword())body.password=d.password;if(key)body.enabled=d.enabled;
      const result=await api("/mcp/keys"+(key?"/"+key.id:""),body);
-     if(n!==refreshVersion)return;await refresh();if(result.token)secret(result);toast(key?"密钥设置已保存":"密钥已生成")
+     selection.clearPassword();if(n!==refreshVersion)return;await refresh();if(result.token)secret(result);toast(key?"密钥设置已保存":"密钥已生成")
    });
-   selection=bindRole(modal,"mcp-edit",k.role,k.capabilities);
+   selection=bindRole(modal,"mcp-edit",k.role,k.capabilities,{saved:key,entries:key?["enabled"]:[]});modal.querySelectorAll("[data-modal-close]").forEach(b=>b.addEventListener("click",selection.clearPassword,true));modal.addEventListener("cancel",selection.clearPassword);modal.addEventListener("close",selection.clearPassword,{once:true});
  }
  box.querySelector("#mcp-add").onclick=()=>editor(null);
  for(const k of s.keys){
@@ -601,44 +614,101 @@ async function renderMcpSettings(n){
  }
  if(!s.keys.length)box.querySelector("#mcp-key-list").textContent="暂无访问密钥";
 }
+const aiProviders=[["DeepSeek","https://api.deepseek.com"],["OpenAI","https://api.openai.com/v1"],["通义千问（百炼）","https://dashscope.aliyuncs.com/compatible-mode/v1"],["硅基流动","https://api.siliconflow.cn/v1"]];
+function aiEndpoint(v){try{const u=new URL(v.trim());return u.origin+u.pathname.replace(/\/+$/,"").replace(/\/chat\/completions$/,"")}catch{return v.trim()}}
 async function renderAiSettings(n){
  const s=await api("/ai/settings");if(n!==refreshVersion||!$("#ai-settings"))return;
  const box=$("#ai-settings");
- box.innerHTML='<p class="hint">网页 AI 与 Telegram Bot AI 共用当前工作空间的模型及权限，可独立开启。问题和查询结果将发送到所配置的模型服务。HTTP 会明文发送密钥及数据，外网请使用 HTTPS。会话仅短期保存在内存中。</p>'+(s.migration_notice?'<div class="info-strip">'+esc(s.migration_notice)+'</div>':"")+'<form id="ai-settings-form">'+field("API 基础地址","base_url",s.base_url,"url","https://api.example.com/v1")+field("模型名称","model",s.model,"text","model-name")+'<label class="field">API 密钥<input type="password" name="api_key" autocomplete="new-password" placeholder="'+(s.has_key?"已保存 · 留空不修改":"可留空（无认证的自建 API）")+'"></label><label class="square-check"><input type="checkbox" name="clear_key"><span>清除已保存的 API 密钥</span></label><label class="square-check"><input type="checkbox" name="web_enabled" '+(s.web_enabled?'checked':'')+'><span>启用网页 AI</span></label><label class="square-check"><input type="checkbox" name="bot_enabled" '+(s.bot_enabled?'checked':'')+'><span>启用 Telegram Bot AI（授权用户私聊 /ai）</span></label>'+roleFields(s.role,s.capabilities,"ai-shared")+'<p class="hint">两入口共用此权限；私聊读取默认关闭。最高权限可在明确发送请求中直接发送、转发或启用任务，无需逐次审批，请谨慎授予。</p><div class="toolbar"><button type="submit" class="primary">保存 AI 设置</button><button type="button" id="ai-test">测试已保存的模型</button></div></form>';
- const selection=bindRole(box,"ai-shared",s.role,s.capabilities);
- const f=box.querySelector("form");f.onsubmit=async e=>{
-   e.preventDefault();const submit=f.querySelector("button[type=submit]");if(submit.disabled)return;submit.disabled=true;
+ box.innerHTML='<p class="hint">网页 AI 与 Telegram Bot AI 共用当前工作空间的模型及权限，可独立开启。问题和查询结果将发送到所配置的模型服务。HTTP 会明文发送密钥及数据，外网请使用 HTTPS。会话仅短期保存在内存中。</p>'+(s.migration_notice?'<div class="info-strip">'+esc(s.migration_notice)+'</div>':"")+'<form id="ai-settings-form"><label class="field">模型服务商<select id="ai-provider"><option value="">自定义（OpenAI 兼容）</option>'+aiProviders.map(([name,url])=>'<option value="'+esc(url)+'">'+esc(name)+'</option>').join("")+'</select></label>'+field("API 基础地址","base_url",s.base_url,"url","https://api.example.com/v1")+'<label class="field">API 密钥<input type="password" name="api_key" autocomplete="new-password" placeholder="可留空（无认证的自建 API）"></label><p class="hint" id="ai-key-status"></p><div class="toolbar"><button type="button" id="ai-models">查询模型</button><span class="hint" id="ai-model-status">按需查询服务商可用模型</span></div><label class="field">模型选择<select id="ai-model-select"><option value="">手动填写模型</option></select></label>'+field("模型名称","model",s.model,"text","选择或手动填写模型")+' <label class="square-check"><input type="checkbox" name="web_enabled" '+(s.web_enabled?'checked':'')+'><span>启用网页 AI</span></label><label class="square-check"><input type="checkbox" name="bot_enabled" '+(s.bot_enabled?'checked':'')+'><span>启用 Telegram Bot AI（授权用户私聊 /ai）</span></label>'+roleFields(s.role,s.capabilities,"ai-shared")+'<p class="hint">两入口共用此权限；私聊读取默认关闭。最高权限可在明确发送请求中直接发送、转发或启用任务，无需逐次审批，请谨慎授予。</p><div class="toolbar"><button type="submit" class="primary">保存 AI 设置</button><button type="button" id="ai-test">测试模型连接</button></div></form>';
+ const selection=bindRole(box,"ai-shared",s.role,s.capabilities,{saved:s,entries:["web_enabled","bot_enabled"]});
+ const f=box.querySelector("form"), provider=box.querySelector("#ai-provider"), modelSelect=box.querySelector("#ai-model-select"), modelStatus=box.querySelector("#ai-model-status");
+ const base=f.elements.base_url,key=f.elements.api_key,model=f.elements.model;
+ let revision=0;
+ const matchingPreset=()=>aiProviders.find(([,url])=>aiEndpoint(url)===aiEndpoint(base.value))?.[1]||"";
+ function keyStatus(){const same=s.has_key&&aiEndpoint(base.value)===aiEndpoint(s.base_url);key.placeholder=same?"已保存 · 留空保持":"可留空（无认证的自建 API）";box.querySelector("#ai-key-status").textContent=same?"当前地址已保存密钥，输入新密钥可替换。":"当前地址未设置密钥；不会沿用其他地址的密钥。"}
+ function resetModels(){revision++;modelSelect.replaceChildren(new Option("手动填写模型",""));modelStatus.textContent="按需查询服务商可用模型"}
+ provider.value=matchingPreset();keyStatus();
+ provider.onchange=()=>{if(provider.value){base.value=provider.value;key.value="";model.value="";resetModels();keyStatus()}else{base.focus()}};
+ base.oninput=()=>{provider.value=matchingPreset();key.value="";resetModels();keyStatus()};
+ key.oninput=resetModels;
+ modelSelect.onchange=()=>{if(modelSelect.value)model.value=modelSelect.value;else model.focus()};
+ model.oninput=()=>{modelSelect.value=[...modelSelect.options].some(x=>x.value===model.value)?model.value:""};
+ const draft=()=>({base_url:base.value,api_key:key.value||null,model:model.value});
+ box.querySelector("#ai-models").onclick=async e=>{
+   const button=e.currentTarget,rev=revision;button.disabled=true;modelStatus.textContent="查询中…";
+   try{if(!base.value.trim())throw new Error("请先填写 API 地址");const r=await api("/ai/models",draft());if(rev!==revision||n!==refreshVersion)return;
+     modelSelect.replaceChildren(new Option("手动填写模型",""),...r.models.map(v=>new Option(v,v)));
+     if(model.value&&r.models.includes(model.value))modelSelect.value=model.value;
+     modelStatus.textContent="已获取 "+r.models.length+" 个模型"+(r.truncated?"（部分结果）":"")+"，请选择或手动填写";
+   }catch(err){if(rev===revision&&n===refreshVersion){modelStatus.textContent=err.message;toast(err.message)}}finally{button.disabled=false}
+ };
+ f.onsubmit=async e=>{
+   e.preventDefault();if(n!==refreshVersion)return;const submit=f.querySelector("button[type=submit]");if(submit.disabled)return;submit.disabled=true;
    try{
-     const d=formData(f),payload={base_url:d.base_url,model:d.model,api_key:d.api_key||null,clear_key:d.clear_key,web_enabled:d.web_enabled,bot_enabled:d.bot_enabled,role:d.role,capabilities:selection()};
-     if(d.role==="send")payload.password=d.password;
-     await api("/ai/settings",payload);f.elements.api_key.value="";f.elements.password.value="";toast("AI 设置已保存");await renderAiSettings(n);
-   }catch(err){toast(err.message)}finally{submit.disabled=false}
+     const d=formData(f),payload={base_url:d.base_url,model:d.model,api_key:d.api_key||null,web_enabled:d.web_enabled,bot_enabled:d.bot_enabled,role:d.role,capabilities:selection()};
+     if(selection.needsPassword())payload.password=d.password;
+     await api("/ai/settings",payload);f.elements.api_key.value="";selection.clearPassword();toast("AI 设置已保存");await renderAiSettings(n);
+   }catch(err){toast(err.message);if(n===refreshVersion&&!selection.needsPassword()&&err.message.includes("新增最高权限"))await renderAiSettings(n)}finally{submit.disabled=false}
  };
  box.querySelector("#ai-test").onclick=async e=>{
    const b=e.target;b.disabled=true;b.textContent="测试中…";
-   try{const r=await api("/ai/test",{});toast("模型连接成功："+r.model)}catch(err){toast(err.message)}finally{b.disabled=false;b.textContent="测试已保存的模型"}
+   try{if(!base.value.trim())throw new Error("请先填写 API 地址");const r=await api("/ai/test",draft());toast("模型连接成功："+r.model)}catch(err){toast(err.message)}finally{b.disabled=false;b.textContent="测试模型连接"}
  };
 }
 
+// Safe, limited Markdown: all input enters the DOM as text, never raw HTML.
+function aiMarkdown(text){
+ const root=document.createDocumentFragment();
+ function inline(parent,line){
+   const re=/(!?\[[^\]\n]+\]\([^\s)]+\)|\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|__[^_\n]+__)/g;let index=0;
+   for(const m of line.matchAll(re)){
+     parent.append(document.createTextNode(line.slice(index,m.index)));const token=m[0];let el;
+     if(token.startsWith("**")||token.startsWith("__")){el=document.createElement("strong");el.textContent=token.slice(2,-2)}
+     else if(token.charCodeAt(0)===96){el=document.createElement("code");el.textContent=token.slice(1,-1)}
+     else if(!token.startsWith("!")){
+       const link=token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+       if(link&&/^https?:\/\//i.test(link[2]))try{const url=new URL(link[2]);if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password){el=document.createElement("a");el.href=url.href;el.target="_blank";el.rel="noopener noreferrer";el.textContent=link[1]}}catch{}
+     }
+     parent.append(el||document.createTextNode(token));index=m.index+token.length;
+   }
+   parent.append(document.createTextNode(line.slice(index)));
+ }
+ const lines=String(text??"").replace(/\r\n?/g,"\n").split("\n");let paragraph=null,list=null,code=null;
+ for(const line of lines){
+   if(/^\x60\x60\x60/.test(line)){if(code){code=null}else{const pre=document.createElement("pre");code=document.createElement("code");pre.append(code);root.append(pre)}paragraph=null;list=null;continue}
+   if(code){code.append(document.createTextNode((code.textContent?"\n":"")+line));continue}
+   if(!line.trim()){paragraph=null;list=null;continue}
+   const heading=line.match(/^(#{1,6})\s+(.+)$/),item=line.match(/^\s*(?:([-+*])\s+|(\d+)\.\s+)(.+)$/);
+   if(heading){const h=document.createElement("h"+Math.min(6,heading[1].length+2));inline(h,heading[2]);root.append(h);paragraph=null;list=null;continue}
+   if(item){const tag=item[2]?"OL":"UL";if(!list||list.tagName!==tag){list=document.createElement(tag);root.append(list)}const li=document.createElement("li");inline(li,item[3]);list.append(li);paragraph=null;continue}
+   list=null;
+   if(!paragraph){paragraph=document.createElement("p");root.append(paragraph)}else paragraph.append(document.createElement("br"));
+   inline(paragraph,line);
+ }
+ return root;
+}
 async function aiChat(n){
  const s=await api("/ai/chat");if(n!==refreshVersion)return;
  if(!s.enabled){
    put(n,card("AI 助手",'<p>当前工作空间的网页 AI 未启用。</p><button class="primary" data-go="settings">前往系统设置</button>'));return
  }
- put(n,card("AI 助手",'<div class="info-strip">当前权限：<strong>'+esc(mcpRoles[s.role]||s.role)+'</strong>。问题及所用工具返回的数据会发送给配置的模型服务；会话仅在内存中短期保留。</div><div id="ai-chat-list" role="log" aria-live="polite"></div><form id="ai-question-form"><label class="field">你的问题<textarea name="question" rows="3" maxlength="3000" required placeholder="例如：最近一周有哪些工具更新？"></textarea></label>'+(s.can_send?'<label class="square-check"><input type="checkbox" name="direct_send"><span>本次明确请求发送、转发或启用发送任务</span></label>':"")+'<div class="toolbar"><button type="submit" class="primary">发送</button><button id="ai-clear" type="button">清空会话</button><button type="button" data-go="settings">权限设置</button><span class="hint" id="ai-busy"></span></div></form>'));
+ put(n,card("AI 助手",'<p class="hint">问答及查询结果会发送给已配置的模型服务。</p><div id="ai-chat-list" role="log" aria-live="polite"></div><form id="ai-question-form"><label class="field">你的问题<textarea name="question" rows="3" maxlength="3000" required placeholder="例如：最近一周有哪些工具更新？"></textarea></label><div class="toolbar ai-chat-toolbar"><button id="ai-clear" type="button">清空会话</button><span class="hint" id="ai-busy"></span><button type="submit" class="primary">发送</button></div></form>'));
  const list=$("#ai-chat-list"),f=$("#ai-question-form"),clear=$("#ai-clear"),submit=f.querySelector("button[type=submit]");
  function add(role,text){
    const el=document.createElement("div");el.className="ai-chat-bubble "+(role==="user"?"ai-user":"ai-assistant");
-   const name=document.createElement("strong");name.textContent=role==="user"?"你":"AI 助手";
-   const body=document.createElement("p");body.textContent=text;el.append(name,body);list.append(el);el.scrollIntoView({block:"nearest"});
+   const name=document.createElement("strong");name.textContent=role==="user"?(s.display_name||"我"):"AI 助手";
+   const body=document.createElement("div");body.className="ai-chat-text";if(role==="user")body.textContent=text;else body.append(aiMarkdown(text));el.append(name,body);list.append(el);el.scrollIntoView({block:"nearest"});
  }
  for(const x of s.messages||[])add(x.role,x.content);
+ let retry=null;
  f.onsubmit=async e=>{
-   e.preventDefault();if(submit.disabled)return;const q=f.elements.question.value.trim();if(!q)return;submit.disabled=true;clear.disabled=true;f.elements.question.value="";add("user",q);$("#ai-busy").textContent="处理中…";
+   e.preventDefault();if(n!==refreshVersion||submit.disabled)return;const q=f.elements.question.value.trim();if(!q)return;
+   const requestId=retry?.question===q?retry.id:Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");retry={question:q,id:requestId};
+   submit.disabled=true;clear.disabled=true;f.elements.question.value="";add("user",q);$("#ai-busy").textContent="处理中…";
    try{
-     const direct=Boolean(f.elements.direct_send?.checked);if(f.elements.direct_send)f.elements.direct_send.checked=false;const r=await api("/ai/chat",{question:q,direct_send:direct});if(n!==refreshVersion)return;add("assistant",r.answer);
+     const r=await api("/ai/chat",{question:q,request_id:requestId});if(!["uncertain","executing"].includes(r.operation_status))retry=null;if(n!==refreshVersion)return;add("assistant",r.answer);
    }catch(err){if(n===refreshVersion){add("assistant",err.message);f.elements.question.value=q}}
    finally{if(n===refreshVersion){submit.disabled=false;clear.disabled=false;$("#ai-busy").textContent="";f.elements.question.focus()}}
  };
- clear.onclick=async()=>{try{await api("/ai/clear",{});if(n===refreshVersion){list.replaceChildren();toast("已清空会话")}}catch(e){toast(e.message)}};
+ clear.onclick=async()=>{try{await api("/ai/clear",{});retry=null;if(n===refreshVersion){list.replaceChildren();toast("已清空会话")}}catch(e){toast(e.message)}};
 }

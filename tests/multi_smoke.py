@@ -1,3 +1,7 @@
+import os
+from pathlib import Path
+import os
+from pathlib import Path
 """Offline end-to-end workspace isolation, directory migration and restart."""
 import asyncio,http.cookiejar,importlib,json,os,subprocess,sys,time,types,urllib.request,urllib.error
 from pathlib import Path
@@ -39,9 +43,9 @@ def modules(wid):
 p=start()
 try:
     request("/api/workspaces",status=401)
-    assert not any((reg.base_paths()[1]/kind).exists() for kind in reg.DOWNLOAD_KINDS)
-    assert not (reg.base_paths()[1]/".pending").exists()
-    assert not archive_store.ROOT.exists()
+    assert not any((reg.download_root()/kind).exists() for kind in reg.DOWNLOAD_KINDS)
+    assert not (reg.download_root()/".pending").exists()
+    assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
     from PIL import Image
     import io
     for name,size in (("favicon-192.png",192),("apple-touch-icon.png",180)):
@@ -57,8 +61,8 @@ try:
     wid=request("/api/workspaces",{"label":"QA二"},csrf)["id"]
     path="/w/"+wid+"/api"
     assert len(request("/api/workspaces"))==2
-    assert not (reg.base_paths()[1]/".pending").exists()
-    assert not (reg.base_paths()[0]/".pending").exists()
+    assert not (reg.download_root()/".pending").exists()
+    assert not (Path(os.environ["TG_HUB_ARCHIVES"])/".pending").exists()
     request(path+"/dashboard",status=401,client=urllib.request.build_opener())
     request("/w/invalid/api/dashboard",status=404)
     request(path+"/settings",{"archive_default_retention":19},csrf)
@@ -76,7 +80,7 @@ try:
         assert request(prefix+"/rules")[0]["name"]==name
         assert request(prefix+"/schedules")[0]["name"]==name
     dm,am=modules(wid)
-    assert not am.ROOT.exists()
+    assert not (Path(os.environ["TG_HUB_ARCHIVES"])/".pending"/am.db.WORKSPACE_ID).exists()
     for d,a,msg in ((db,archive_store,"PRIMARY_ONLY"),(dm,am,"SECONDARY_ONLY")):
         a.put("live","","-100123","test",1,datetime.now(timezone.utc),"QA",msg,"texts")
         a.flush()
@@ -114,18 +118,18 @@ for d,a in ((db,archive_store),(dm,am)):
     reg.move_storage(d.WORKSPACE_ID,d,a)
     reg.move_storage(d.WORKSPACE_ID,d,a)
     assert (d.DOWNLOADS/"files"/"existing.txt").is_file()
-    assert not a.ROOT.exists()
+    assert not Path(os.environ["TG_HUB_ARCHIVES"]).exists()
 # Preexisting archive paths remain unchanged on account migration/rename/delete.
-ar,dr=reg.base_paths()
+ar,dr=Path(os.environ["TG_HUB_ARCHIVES"]),reg.download_root()
 legacy_main=ar/"firstuser [1001]"/"live"/"old.txt";legacy_main.parent.mkdir(parents=True);legacy_main.write_text("legacy primary")
 legacy_second=ar/"user [1002]"/"live"/"old.txt";legacy_second.parent.mkdir(parents=True);legacy_second.write_text("legacy secondary")
 assert not (db.DOWNLOADS/"texts").exists()
 assert (dm.DOWNLOADS/"texts"/"legacy.txt").read_text()=="legacy text"
 assert all((db.DOWNLOADS/k).is_dir() for k in reg.ACTIVE_DOWNLOAD_KINDS)
-assert not (reg.base_paths()[1]/".pending").exists()
-assert not (reg.base_paths()[0]/".pending").exists()
+assert not (reg.download_root()/".pending").exists()
+assert not (Path(os.environ["TG_HUB_ARCHIVES"])/".pending").exists()
 # A collision must never merge or overwrite files on either mount.
-ar,dr=reg.base_paths()
+ar,dr=Path(os.environ["TG_HUB_ARCHIVES"]),reg.download_root()
 conflict=dr/"兰 [1002]";conflict.mkdir()
 try:reg.upgrade_legacy_folder(wid)
 except reg.WorkspaceError:pass
@@ -168,7 +172,7 @@ try:
     (td.ensure_download_kind("files")/"remove.txt").write_text("temporary QA")
     ta.put("live","","-100123","QA",1,datetime.now(timezone.utc),"QA","temporary QA","texts")
     ta.flush()
-    legacy_third=ta.ROOT/"old.txt";legacy_third.parent.mkdir(parents=True);legacy_third.write_text("legacy third")
+    legacy_third=(Path(os.environ["TG_HUB_ARCHIVES"])/".pending"/ta.db.WORKSPACE_ID)/"old.txt";legacy_third.parent.mkdir(parents=True);legacy_third.write_text("legacy third")
     delete="/api/workspaces/"+third+"/delete"
     request(delete,{"password":"wrong"},csrf,status=403)
     request(delete,{"password":"admin"},status=403)
@@ -180,7 +184,7 @@ try:
     # Primary account is deletable while another remains; global auth survives.
     assert request("/api/workspaces/main/delete",{"password":"admin"},csrf)["ok"]
     assert legacy_main.read_text()=="legacy primary"
-    retained=reg.base_paths()[1]/"已保留下载"/"firstuser [1001] [main]"/"files"/"existing.txt"
+    retained=reg.download_root()/"已保留下载"/"firstuser [1001] [main]"/"files"/"existing.txt"
     assert retained.is_file()
     assert request("/api/session")["csrf"]==csrf
     request("/api/dashboard",status=404)

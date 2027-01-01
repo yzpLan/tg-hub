@@ -11,7 +11,7 @@ if WORKSPACE_ID!="main":
     DATA=DATA/"accounts"/WORKSPACE_ID
     DOWNLOADS=DOWNLOADS/".pending"/WORKSPACE_ID
 DB=DATA/"hub.sqlite3"
-DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":30,"archive_projection_minutes":5,"max_file_mib":4096,"automation_log_retention_days":30,"log_retention_days":30}
+DEFAULTS={"api_id":0,"api_hash":"","bot_token":"","allowed_ids":[],"proxy":"","user_enabled":False,"bot_enabled":False,"archive_enabled":False,"forward_enabled":False,"schedule_enabled":False,"timezone":"Asia/Shanghai","retention_days":0,"archive_default_retention":30,"archive_projection_minutes":5}
 def utcnow(): return datetime.now(timezone.utc).isoformat()
 # Per-workspace worker state. No private records leave this process. All
 # visible reads and commit barriers share the same lock, so a WAL commit never
@@ -129,8 +129,8 @@ def init(storage=True, lazy_unbound=False):
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
     create_dirs=storage
     if storage and lazy_unbound:
-        from app.workspaces import get,base_paths
-        base_paths()[1].mkdir(mode=0o700,parents=True,exist_ok=True)
+        from app.workspaces import get,download_root
+        download_root().mkdir(mode=0o700,parents=True,exist_ok=True)
         row=get(WORKSPACE_ID)
         create_dirs=bool(row and row["folder"])
     if create_dirs:
@@ -165,14 +165,6 @@ def init(storage=True, lazy_unbound=False):
             init_registry(c)
         c.execute("UPDATE jobs SET status='queued',error='Recovered after restart' WHERE status IN ('running','finalizing')")
         c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
-        if not c.execute("SELECT 1 FROM settings WHERE key='log_retention_days'").fetchone():
-            old_retention=c.execute("SELECT value FROM settings WHERE key='automation_log_retention_days'").fetchone()
-            try:legacy=json.loads(old_retention[0]) if old_retention else 30
-            except (TypeError,ValueError):legacy=30
-            # Only fill a missing unified setting. Keep a valid legacy
-            # retention value (including 0=permanent); use 30 otherwise.
-            days=legacy if type(legacy) is int and 0<=legacy<=3650 else 30
-            c.execute("INSERT INTO settings VALUES('log_retention_days',?)",(json.dumps(days),))
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
         c.execute("INSERT OR IGNORE INTO settings VALUES('admin_avatar',?)",(json.dumps(""),))
         if not c.execute("SELECT 1 FROM settings WHERE key='password_hash'").fetchone():
@@ -218,6 +210,7 @@ def settings():
         global_cfg=shared.settings()
         for k in (*GLOBAL_KEYS,"admin_username","admin_avatar","password_is_default"):
             result[k]=global_cfg[k]
+    for obsolete in ("max_file_mib","automation_log_retention_days","log_retention_days","log_maintenance_last_day"):result.pop(obsolete,None)
     # Compose TZ is authoritative. Historical database settings never
     # override the deployment environment or the standard fallback.
     env_tz=os.getenv("TZ","").strip() or "Asia/Shanghai"
@@ -225,6 +218,7 @@ def settings():
     except (ValueError,KeyError):result["timezone"]="Asia/Shanghai"
     return result
 def save_settings(data):
+    data={k:v for k,v in data.items() if k not in ("max_file_mib","automation_log_retention_days","log_retention_days","log_maintenance_last_day")}
     if WORKSPACE_ID!="main":
         from app import db as shared
         from app.workspaces import GLOBAL_KEYS
@@ -271,7 +265,7 @@ def session(token):
 def logout(token):
     with conn() as c:c.execute("DELETE FROM sessions WHERE token=?",(hashlib.sha256(token.encode()).hexdigest(),))
 def rows(sql,args=(),*,visible=True):
-    overlay=visible and any(name in sql.lower() for name in ("archive_records","archive_dirty","events","recent_activity"))
+    overlay=visible and any(name in sql.lower() for name in ("archive_records","events","recent_activity"))
     with conn(visible=overlay) as c:return [dict(x) for x in c.execute(sql,args)]
 def write(sql,args=()):
     with conn(barrier=any(name in sql.lower() for name in ("sources","archive_records","archive_hidden","archive_suppressed","events","recent_activity"))) as c:return c.execute(sql,args).rowcount
