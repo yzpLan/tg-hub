@@ -1045,6 +1045,8 @@ async def verify_mcp_admin(request,password):
 from app import ai_store,ai_service
 class AISettingsInput(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
+    max_output_tokens:int|None=Field(default=None,ge=0,le=16384)
+    question_timeout_seconds:int|None=Field(default=None,ge=30,le=900)
     base_url:str=Field(default="",max_length=512)
     model:str=Field(default="",max_length=200)
     api_key:str|None=Field(default=None,max_length=2048)
@@ -1071,7 +1073,7 @@ async def ai_settings(csrf=Depends(auth)):
 @app.post("/api/ai/settings")
 async def ai_settings_save(body:AISettingsInput,request:Request,csrf=Depends(auth)):
     if body.password:await verify_mcp_admin(request,body.password)
-    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump(exclude={"password"}),authorized_highest=bool(body.password))
+    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump(exclude={"password"},exclude_none=True),authorized_highest=bool(body.password))
 
 @app.post("/api/ai/models")
 async def ai_models(body:AIProviderDraft,csrf=Depends(auth)):

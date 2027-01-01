@@ -24,7 +24,7 @@ class Model(BaseHTTPRequestHandler):
         raw=self.rfile.read(int(self.headers["Content-Length"]));assert APIKEY.encode() not in raw
         d=json.loads(raw);calls.append(d)
         assert d["model"]=="test-model" and d["stream"] is False
-        assert d["max_tokens"]<=1200
+        assert 1<=d["max_tokens"]<=16384 and "thinking" not in d # custom generic provider gets no DeepSeek extension
         messages=d["messages"];last=messages[-1]
         q=next((m["content"] for m in messages[::-1] if m["role"]=="user"),"")
         tools={t["function"]["name"] for t in d.get("tools",[])}
@@ -32,9 +32,10 @@ class Model(BaseHTTPRequestHandler):
         out={"role":"assistant","content":text}
         if q=="toolquery" and last["role"]=="user":
             assert "archive_search" in tools
-            out={"role":"assistant","content":None,"tool_calls":[{"id":"call1","type":"function","function":{"name":"archive_search","arguments":"{}"}}]}
+            out={"role":"assistant","content":None,"reasoning_content":"synthetic-reasoning-private","tool_calls":[{"id":"call1","type":"function","function":{"name":"archive_search","arguments":"{}"}}]}
         elif q=="toolquery":
             assert last["role"]=="tool" and json.loads(last["content"])["total"]==0
+            assert any(m.get("reasoning_content")=="synthetic-reasoning-private" for m in messages if m["role"]=="assistant")
             out["content"]="archive result"
         elif q=="botquery":
             assert "archive_source_add" in tools and "send_message" not in tools
@@ -98,11 +99,22 @@ async def main():
             csrf=(await request("/api/login",{"username":"root","password":"admin"}))["csrf"]
             s=await request("/api/ai/settings")
             assert not s["web_enabled"] and not s["bot_enabled"] and not s["has_key"]
+            assert s["max_output_tokens"]==0 and s["question_timeout_seconds"]==300
             await request("/api/ai/chat",{"question":"disabled"},status=400)
             assert not calls
             await request("/api/ai/settings",dict(cfg(),api_key=APIKEY),status=403,auth=False)
             s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
             assert s["has_key"] and APIKEY not in json.dumps(s) and s["role"]=="read" and s["web_enabled"] and s["bot_enabled"]
+            # Explicit advanced settings persist; an older client does not reset them.
+            s=await request("/api/ai/settings",dict(cfg(),max_output_tokens=8192,question_timeout_seconds=600))
+            assert s["max_output_tokens"]==8192 and s["question_timeout_seconds"]==600
+            s=await request("/api/ai/settings",cfg())
+            assert s["max_output_tokens"]==8192 and s["question_timeout_seconds"]==600
+            for invalid in ({"max_output_tokens":1},{"max_output_tokens":16385},{"question_timeout_seconds":29},{"question_timeout_seconds":901},{"max_output_tokens":"8192"}):
+                try:await request("/api/ai/settings",dict(cfg(),**invalid),status=400 if invalid=={"max_output_tokens":1} else 422)
+                except AssertionError:raise
+            s=await request("/api/ai/settings",dict(cfg(),max_output_tokens=0,question_timeout_seconds=300))
+            assert s["max_output_tokens"]==0 and s["question_timeout_seconds"]==300
             # Discovery and testing use draft configuration without saving or redirecting keys.
             draft={"base_url":"http://127.0.0.1:8790/v1/","model":"test-model"}
             await request("/api/ai/models",draft,status=403,auth=False)
@@ -133,7 +145,7 @@ async def main():
             wal=Path(str(db.DB)+"-wal");before=wal.stat().st_size
             assert (await request("/api/ai/chat",{"question":"toolquery"}))["answer"]=="archive result"
             assert wal.stat().st_size==before
-            assert len((await request("/api/ai/chat"))["messages"])==2
+            history=await request("/api/ai/chat");assert len(history["messages"])==2 and "synthetic-reasoning-private" not in json.dumps(history)
             assert (await request("/api/ai/chat",{"question":"denied"}))["answer"]=="denied safely"
             assert (await request("/api/ai/chat",{"question":"leak"}))["answer"]=="echo [凭据已隐藏]"
             assert (await request("/api/ai/clear",{}))["ok"]
@@ -146,6 +158,7 @@ async def main():
             workspaces.claim_user(wid,{"id":99122,"name":"Second QA"})
             await request("/w/"+wid+"/api/ai/settings",dict(cfg(bot_enabled=False),api_key="synthetic-second"))
             assert (await request("/w/"+wid+"/api/ai/chat"))["display_name"]=="Second QA"
+            assert ai_store.provider(wid)["max_output_tokens"]==0 and ai_store.provider(wid)["question_timeout_seconds"]==300
             assert (await request("/api/ai/chat"))["display_name"]=="我"
             # Disable during outstanding model response; result must not escape.
             pending=asyncio.create_task(request("/api/ai/chat",{"question":"slow"},status=400))
@@ -165,7 +178,9 @@ async def main():
             assert len(calls)==before
             e=Event("/start");await web.engine.on_bot(e);assert "下载链接" in e.replies[0]
             assert len(calls)==before
+            await request("/api/ai/settings",dict(cfg(web_role="manage"),max_output_tokens=8192,question_timeout_seconds=600))
             e=Event("/ai botquery");await web.engine.on_bot(e);assert e.replies==["bot result"]
+            assert calls[-1]["max_tokens"]==8192
             e=Event("/ai clear");await web.engine.on_bot(e);assert "清空" in e.replies[0]
             assert not ai_service.history("main","bot_ai","111")["messages"]
             # Revoking allowed IDs prevents AI and all old commands.
@@ -188,6 +203,8 @@ async def main():
             fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":99999}
             await request("/api/ai/settings",cfg(web_role="send"),status=403)
             await request("/api/ai/settings",dict(cfg(web_role="send"),password="admin"))
+            s=await request("/api/ai/settings",dict(cfg(web_role="send"),max_output_tokens=4096,question_timeout_seconds=300))
+            assert s["role"]=="send" and s["max_output_tokens"]==4096 and s["question_timeout_seconds"]==300
             answer=await request("/api/ai/chat",{"question":"给-123发消息：approved","request_id":"same_request_for_approval"})
             assert "发送成功" in answer["answer"] and fake.sent==["approved"]
             await request("/api/ai/chat",{"question":"给-123发消息：approved","request_id":"same_request_for_approval"})

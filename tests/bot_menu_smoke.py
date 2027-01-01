@@ -3,7 +3,7 @@ import asyncio,time
 from datetime import datetime,timezone
 from types import SimpleNamespace as NS
 from unittest.mock import patch
-from app import db,web,workspaces,archive_store,ai_service
+from app import db,web,workspaces,archive_store,ai_service,ai_store
 from telethon import types
 assert not db.DB.exists()
 db.init()
@@ -11,29 +11,35 @@ token="70001:"+"x"*30
 db.save_settings({"api_id":12345,"api_hash":"a"*32,"bot_enabled":True,"bot_token":token,"allowed_ids":[111,222]})
 workspaces.claim_bot("main",token);workspaces.claim_user("main",{"id":90001,"name":"QA"})
 class FakeBot:
-    def __init__(self):self.requests=[]
+    def __init__(self):self.requests=[];self.deleted=[]
+    async def delete_messages(self,owner,ids,**kw):self.deleted.extend((owner,mid) for mid in ids)
+    async def send_message(self,owner,text,**kw):return NS(id=99001)
     async def __call__(self,req):self.requests.append(req);return True
 class FakeUser:
     def __init__(self):self.sent=[];self.protected={-126};self.history=0
     def is_connected(self):return True
     async def get_entity(self,ref):
+        if ref>0:return types.User(id=ref,first_name="QA Bot "+str(ref),bot=True,deleted=ref in self.protected)
         return types.Chat(id=abs(ref),title="QA group "+str(ref),photo=types.ChatPhotoEmpty(),participants_count=1,date=datetime.now(timezone.utc),version=1,noforwards=ref in self.protected)
-    async def send_message(self,ent,text,**kw):self.sent.append((-ent.id,text,kw));return NS(id=800)
+    async def send_message(self,ent,text,**kw):self.sent.append((ent.id if isinstance(ent,types.User) else -ent.id,text,kw));return NS(id=800)
     async def iter_messages(self,*a,**kw):
         self.history+=1
         if False:yield
     async def get_messages(self,*a,**kw):self.history+=1;return None
 e=web.engine;bot=FakeBot();user=FakeUser();e.bot=bot;e.bot_status="已连接";e.bot_identity={"id":"70001","username":"qa_bot"};e.bot_key=(12345,"a"*32,"",True,token)
 e.user=user;e.user_status="已连接";e.user_identity={"id":90001}
-messages=[];answers=[]
+messages=[];answers=[];edits=[];incoming=[]
 class Event:
     def __init__(self,text="",sender=111,private=True,client=bot,reply=None,data=None,mid=None):
         self.raw_text=text;self.sender_id=sender;self.chat_id=sender;self.is_private=private;self.client=client;self.grouped_id=None
-        self.message=NS(raw_text=text,reply_to_msg_id=reply);self.reply_to_msg_id=reply
+        self.id=10000+len(incoming);incoming.append((self.id,text))
+        self.message=NS(raw_text=text,reply_to_msg_id=reply,id=self.id);self.reply_to_msg_id=reply
         self.message_id=mid;self.data=data
     async def reply(self,text,**kw):
         mid=len(messages)+1;messages.append(NS(id=mid,text=text,buttons=kw.get("buttons"),sender=self.sender_id));return NS(id=mid)
     respond=reply
+    async def edit(self,text,**kw):
+        edits.append(self.message_id);messages.append(NS(id=self.message_id,text=text,buttons=kw.get("buttons"),sender=self.sender_id));return NS(id=self.message_id)
     async def answer(self,*a,**kw):answers.append((a,kw))
 
 def choose(label):
@@ -59,7 +65,7 @@ async def main():
         choice=choose("采集来源")
         before=len(messages);await click(choice=choice,sender=222);await click(choice=(choice[0]+100,choice[1]));await click(choice=choice,client=object());assert len(messages)==before
         await click(choice=choice);assert len(messages)>before
-        before=len(messages);await click(choice=choice);assert len(messages)==before
+        before=len(messages);await click(choice=choice);assert len(messages)>before and edits[-1]==choice[0]
         await command("/start");expired=choose("采集来源");e.bot_menu.tokens[expired[1].decode()[3:]]["expires"]=time.monotonic()-1
         before=len(messages);await click(choice=expired);assert len(messages)==before
         # Source Add via wizard explicit fallback; no history, no model/AI config.
@@ -112,6 +118,53 @@ async def main():
         assert not rows("archive_tasks") and user.history==0
         await click("确认同步");assert rows("archive_tasks")
         await asyncio.gather(*list(web.history_active.values()),return_exceptions=True)
+        # Manual Bot lists and writes include configured positive IDs, with
+        # no widening of the AI/MCP role or private archive access.
+        await command("/sources");await click("添加来源");await form("555","Positive source","-")
+        assert source("555")["enabled"]==1
+        await command("/sources");await click("Positive source");await click("暂停");assert source("555")["enabled"]==0
+        await click("开启");assert source("555")["enabled"]==1
+        await command("/sources");await click("Positive source");await click("编辑");await form("Positive updated","-")
+        assert source("555")["title"]=="Positive updated"
+        await command("/schedules");await click("添加定时任务");await form("Positive schedule","777","0 9 * * *","positive exact")
+        await command("/schedules");await click("Positive schedule");await click("立即执行")
+        send=choose("确认实际发送");assert not any(x[0]==777 for x in user.sent)
+        await click(choice=send);await click(choice=send)
+        assert [x[:2] for x in user.sent if x[0]==777]==[(777,"positive exact")]
+        await command("/schedules");await click("Positive schedule");await click("启用");await click("确认启用")
+        assert db.rows("SELECT enabled FROM schedules WHERE name='Positive schedule'")[0]["enabled"]==1
+        await command("/forwarding");await click("添加转发规则");await form("Positive rule","555","777","-","-","-")
+        await command("/forwarding");await click("Positive rule");await click("启用");await click("确认启用")
+        assert db.rows("SELECT enabled FROM rules WHERE name='Positive rule'")[0]["enabled"]==1
+        # AI one-shot exact ForceReply: no persistent ordinary chat, no mutation.
+        questions=[]
+        async def ask(module,kind,subject,question,**kw):
+            questions.append((subject,question,kw.get("direct_send",False)));return {"answer":"synthetic answer"}
+        with patch.object(ai_store,"actor",return_value={"revision":"qa"}),patch.object(ai_service,"ask",side_effect=ask):
+            await command("/ai");prompt=messages[-1].id
+            assert e.bot_menu.ai_prompts and messages[-1].buttons is not None
+            await command("ordinary text");await command("wrong reply",reply=prompt+123)
+            await command("other sender",reply=prompt,sender=222);assert not questions
+            await command("send should not send",reply=prompt)
+            await command("replayed reply",reply=prompt);assert questions==[("111","send should not send",False)]
+            await command("/start");await click("AI 问答");prompt=messages[-1].id
+            await command("/cancel");await command("stale question",reply=prompt);assert len(questions)==1
+            await command("/ai direct explicit");assert questions[-1]==("111","direct explicit",False)
+            await command("/ai");prompt=messages[-1].id
+            async def inspect(url,via):return {"external":True,"items":[{"kind":"files","name":"qa.apk","size":1}]}
+            with patch.object(e,"inspect_download",side_effect=inspect):await command("https://example.test/qa.apk",reply=prompt)
+            assert len(questions)==2 and e.batches
+            await command("real question",reply=prompt);assert questions[-1]==("111","real question",False)
+        # Virtual expiry deletes only tracked temporary UI + exact commands;
+        # actual task results, questions and answers were never tracked.
+        expected={mid for (binding,mid) in e.bot_menu.temporary if binding[1]==111}
+        ordinary={mid for mid,text in incoming if text in ("ordinary text","real question","send should not send")}
+        assert expected and not expected&ordinary
+        answer_ids={m.id for m in messages if m.text=="synthetic answer"}
+        assert not expected&answer_ids
+        await e.bot_menu.expire_temp(time.monotonic()+301)
+        assert expected<={mid for owner,mid in bot.deleted if owner==111}
+        assert not ordinary&{mid for _,mid in bot.deleted} and not answer_ids&{mid for _,mid in bot.deleted}
         # Explicit status/log and fallback input never invokes the model.
         await command("/status");await command("/logs")
         await command("/input stray");assert "没有待输入操作" in messages[-1].text
@@ -133,5 +186,6 @@ async def main():
         cross=Event(data=choice[1],mid=choice[0],client=e2.bot);assert e2.bot_menu.binding(cross)[0]==wid
         before=len(messages);await e2.on_callback(cross);assert len(messages)==before
         e.bot=FakeBot();await click(choice=choice,client=e.bot);assert len(messages)==before
+    await e.bot_menu.stop()
     print("PASS native commands /ai first; private identity-bound one-use menu; source, automation, download/history, status/logs; exact send confirmation, no model calls or automatic history")
 asyncio.run(main())

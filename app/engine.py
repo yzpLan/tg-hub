@@ -265,6 +265,7 @@ class Engine:
         if self.qr_task:self.qr_task.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True)
         if self.qr_task:await asyncio.gather(self.qr_task,return_exceptions=True)
+        await self.bot_menu.stop()
         for cli in (self.user,self.bot):
             if cli:await cli.disconnect()
         # Graceful shutdown drains accepted local records only. No history or
@@ -1023,42 +1024,60 @@ class Engine:
     def allowed(self,event):
         cfg=db.settings()
         return bool(self.bot_status=="已连接" and event.is_private and event.sender_id in cfg["allowed_ids"] and cfg["bot_enabled"])
+    async def _bot_ai_question(self,event,question,*,direct=False,clear=False,binding=None):
+        from app import ai_service,ai_store
+        import sys
+        subject=str(event.sender_id);actor=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
+        if not actor:
+            await event.reply("此工作空间未启用机器人 AI。",parse_mode=None,link_preview=False);return
+        try:
+            if clear:
+                ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject);answer="已清空 AI 会话。"
+            else:
+                result=await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct)
+                answer=str(result["answer"])
+        except ai_service.AIError as e:answer=str(e)
+        except Exception:answer="AI 问答未完成，请检查配置。"
+        def valid():
+            current=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
+            return self.allowed(event) and current and current["revision"]==actor["revision"] and (binding is None or self.bot_menu.binding(event)==binding)
+        if not valid():return
+        # 1800 code points also fit Telegram's UTF-16 message length for emoji.
+        visible=answer[:20000]
+        for pos in range(0,len(visible),1800):
+            if not valid():return
+            await event.reply(visible[pos:pos+1800],parse_mode=None,link_preview=False)
+        if len(answer)>len(visible) and valid():await event.reply("内容较长，以上未完全展示。可在网页查看或继续查询。",parse_mode=None,link_preview=False)
+
     async def on_bot(self,event):
         if not self.allowed(event) or event.grouped_id:return
         if restricted(event.message):return
         if not download_kinds(event.message):
-
             text=(event.raw_text or "").strip()
-            if text=="/ai" or text.startswith("/ai "):
-                from app import ai_service,ai_store
-                import sys
-                question=text[3:].strip()
-                subject=str(event.sender_id)
-                actor=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
-                if not actor:
-                    await event.reply("此工作空间未启用机器人 AI。",parse_mode=None,link_preview=False);return
+            explicit=re.match(r"^/ai(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$",text,re.S)
+            if explicit and (not explicit[1] or explicit[1].lower()==str((self.bot_identity or {}).get("username","")).lower()):
+                binding=self.bot_menu.binding(event)
+                if binding is None and (self.bot is not None or getattr(event,"client",None) is not None):return
+                question=(explicit[2] or "").strip()
+                if binding:self.bot_menu.cancel(binding)
                 if not question:
-                    await event.reply("使用 /ai 问题 发起问答；查询结果可能发送给本账号配置的模型 API。/ai clear 清空会话；消息发送权限开启时，用 /ai send 明确发送、转发或启用发送任务。",parse_mode=None,link_preview=False);return
-                try:
-                    if question=="clear":
-                        ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject);answer="已清空 AI 会话。"
-                    else:
-                        direct=question.startswith("send ")
-                        if direct:question=question[5:].strip()
-                        result=await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct)
-                        answer=result["answer"]
-                except ai_service.AIError as e:answer=str(e)
-                except Exception:answer="AI 问答未完成，请检查配置。"
-                current=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
-                if self.allowed(event) and current and current["revision"]==actor["revision"]:
-                    # Plain text only; never interpret model-generated HTML, links or commands.
-                    for pos in range(0,min(len(answer),8000),3500):
-                        if not self.allowed(event) or not ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject):break
-                        await event.reply(answer[pos:pos+3500],parse_mode=None,link_preview=False)
-                return
+                    if binding:
+                        if text=="/ai":self.bot_menu.track_command(event,binding)
+                        await self.bot_menu.ai_intro(event,binding)
+                    else:await event.reply("使用 /ai 问题 发起问答；/ai clear 清空会话。",parse_mode=None,link_preview=False)
+                    return
+                direct=question.startswith("send ")
+                await self._bot_ai_question(event,question[5:].strip() if direct else question,direct=direct,clear=question=="clear",binding=binding);return
             if await self.bot_menu.handle_message(event):return
             links=link_tasks.extract_links(event.raw_text or "")
             links=list(dict.fromkeys(links+[x.url for x in (getattr(event.message,"entities",None) or []) if isinstance(x,types.MessageEntityTextUrl) and isinstance(x.url,str)]))
+            # ForceReply, not a persistent free-text chat. Bare links and
+            # forwarded links retain download behavior even while waiting.
+            bare=bool(getattr(event.message,"fwd_from",None) or (links and text in links))
+            if not bare:
+                question=self.bot_menu.take_ai_reply(event)
+                if question is not None:
+                    await self._bot_ai_question(event,question,binding=self.bot_menu.binding(event));return
             if not links:return
             origin=self.bot_menu.binding(event)
             if origin is None:return

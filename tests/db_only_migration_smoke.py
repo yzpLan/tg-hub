@@ -26,7 +26,7 @@ assert a.source_rows()[0]["live_count"]==1
 cfg=db.settings();assert not ({"max_file_mib","log_retention_days","automation_log_retention_days"}&cfg.keys())
 assert cfg["archive_default_retention"]==17 and cfg["archive_projection_minutes"]==12
 assert db.rows("SELECT * FROM events WHERE detail='retained logs'")
-assert ai_store.provider("main")=={"base_url":"https://example.test/v1","model":"qa","api_key":"synthetic-key"}
+assert ai_store.provider("main")=={"base_url":"https://example.test/v1","model":"qa","api_key":"synthetic-key","max_output_tokens":0,"question_timeout_seconds":300}
 assert ai_store.draft_provider("main",{"base_url":"https://EXAMPLE.test:443/v1/"})["api_key"]=="synthetic-key"
 assert ai_store.draft_provider("main",{"base_url":"https://example.test/v2"})["api_key"]==""
 assert a.put("live","","-1007000012345","QA",3,datetime.now(timezone.utc),"QA","new after upgrade","texts")

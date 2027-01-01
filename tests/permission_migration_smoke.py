@@ -48,6 +48,7 @@ assert "message_send" not in key["capabilities"] and "private_read" in key["capa
 assert {r["name"]:r["role"] for r in mcp_store.service_settings("main")["keys"]}=={"legacy sender":"manage","legacy read":"read"}
 main=ai_store.settings("main")
 assert main["role"]=="manage" and main["capabilities"]==["archive_read","downloads"]
+assert main["max_output_tokens"]==0 and main["question_timeout_seconds"]==300
 assert main["web_enabled"] and not main["bot_enabled"] and main["has_key"] and "重新授予" in main["migration_notice"]
 assert ai_store.settings(other)["role"]=="manage" and "message_send" not in ai_store.settings(other)["capabilities"]
 assert ai_store.provider("main")["api_key"]=="test-provider-secret"

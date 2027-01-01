@@ -7,7 +7,7 @@ from unittest.mock import patch
 from app import db,web,multi,ai_service,mcp_tools,ai_store
 import uvicorn
 
-seen={};stages={};calls={};lock=threading.Lock();base="http://127.0.0.1:8799"
+seen={};stages={};calls={};budgets={};lock=threading.Lock();base="http://127.0.0.1:8799"
 class Model(BaseHTTPRequestHandler):
     def log_message(self,*a):pass
     def do_POST(self):
@@ -18,13 +18,23 @@ class Model(BaseHTTPRequestHandler):
         try:data=json.loads(q)
         except Exception:data={}
         question=data.get("question",q) if isinstance(data,dict) else q
-        with lock:calls[question]=calls.get(question,0)+1
+        with lock:
+            calls[question]=calls.get(question,0)+1
+            budgets.setdefault(question,[]).append(body["max_tokens"])
         if "Summarize ALL supplied" in sys:
             assert not tools
             records=data["records"]
             with lock:
                 seq=stages.setdefault(question,[]);seq.append("batch")
                 count=seq.count("batch")
+            if "内容审核" in question:
+                raw=json.dumps({"choices":[{"finish_reason":"content_filter","message":{"content":None}}]}).encode()
+                self.send_response(200);self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw);return
+            if ("思考截断" in question or "正文截断" in question) and count==1:
+                assert body["max_tokens"]>=4096
+                raw=json.dumps({"choices":[{"finish_reason":"length","message":{"content":None if "思考截断" in question else "不完整正文","reasoning_content":"synthetic-reasoning-never-display"}}]}).encode()
+                self.send_response(200);self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw);return
+            if ("思考截断" in question or "正文截断" in question) and count==2:assert body["max_tokens"]>=8192
             if "首批限流" in question or ("部分结果" in question and count==2):
                 self.send_response(429);self.end_headers();return
             with lock:
@@ -51,6 +61,11 @@ class Model(BaseHTTPRequestHandler):
             if m[-1]["role"]=="user":
                 assert tools;out={"tool_calls":[{"id":"search1","type":"function","function":{"name":"archive_search","arguments":json.dumps({"limit":1})}}]}
             else:out={"content":"普通搜索完成"}
+        elif question=="截断工具参数":
+            if body["max_tokens"]<8192:
+                raw=json.dumps({"choices":[{"finish_reason":"length","message":{"content":None,"tool_calls":[{"invalid":"truncated"}]}}]}).encode()
+                self.send_response(200);self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw);return
+            out={"content":"重试后已完成，无工具执行"}
         elif question in ("循环查询","预算耗尽"):
             assert tools
             offset=0 if question=="循环查询" else len(m)*20
@@ -152,7 +167,29 @@ async def main():
             assert 0<r["coverage"]["processed"]<271 and "部分结果" in r["answer"] and r["coverage"]["model_calls"]<=4
             assert (await ask("普通搜索"))["answer"]=="普通搜索完成"
             r=await ask("循环查询");assert r["tool_calls"]==2 and "forced" in stages["循环查询"]
-            r=await ask("预算耗尽");assert r["tool_calls"]==16 and "forced" in stages["预算耗尽"]
+            r=await ask("预算耗尽");assert 16<r["tool_calls"]<=ai_service.MAX_CALLS and "forced" in stages["预算耗尽"]
+            for q in ("总结今天4K影视群思考截断","总结今天4K影视群正文截断"):
+                r=await ask(q);assert r["coverage"]["processed"]==46==r["coverage"]["total"] and len(seen[q])==46 and "synthetic-reasoning-never-display" not in r["answer"]
+            q="总结今天4K影视群内容审核";r=await ask(q)
+            assert r["coverage"]["processed"]==0 and "内容审核" in r["answer"] and stages[q].count("batch")==1
+            r=await ask("截断工具参数");assert r["tool_calls"]==0 and "重试后已完成" in r["answer"]
+            # A manual maximum is honored by *every* summary call; automatic has distinct final budget.
+            await req("/api/ai/settings",dict(config(),max_output_tokens=3072,question_timeout_seconds=600))
+            q="总结今天4K影视群手动预算";r=await ask(q)
+            assert r["coverage"]["processed"]==46 and set(budgets[q])=={3072}
+            await req("/api/ai/settings",dict(config(),max_output_tokens=0,question_timeout_seconds=30))
+            # Simulate elapsed time only inside AI service: after one completed batch,
+            # its existing 30-second request deadline reserves final synthesis, not
+            # another fresh 30 seconds for each model call or summary phase.
+            from types import SimpleNamespace
+            q="总结最近3天全部归档群超时保护"
+            started=time.monotonic()
+            def simulated_clock():return time.monotonic()+(25 if calls.get(q,0) else 0)
+            with patch.object(ai_service,"time",SimpleNamespace(monotonic=simulated_clock)):
+                r=await ask(q)
+            assert 0<r["coverage"]["processed"]<271 and "部分结果" in r["answer"] and len(budgets[q])<=2
+            assert time.monotonic()-started<10 and budgets[q][0]==4096 and budgets[q][-1]==8192
+            await req("/api/ai/settings",dict(config(),max_output_tokens=0,question_timeout_seconds=300))
             # Shared MCP query can navigate exact full pages without sampling.
             token,_=db.new_session();subject=ai_store.web_subject(token)
             ctx=mcp_tools.Context(web,lambda:ai_store.actor("main","web_ai",subject))

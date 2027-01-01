@@ -347,3 +347,8 @@ label.square-check:not(.check):not(.switch),label.batch-select-all:not(.check):n
  .table-wrap td .list-action-grid>button{min-height:44px;padding:8px}
  .card-heading-actions .archive-source-actions{flex-wrap:wrap}
 }
+
+.ai-advanced{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:12px 0}
+.ai-advanced>summary{cursor:pointer;color:var(--accent);font-weight:500}
+.ai-advanced[open]>summary{margin-bottom:12px}
+.ai-advanced .hint{margin-top:0}
