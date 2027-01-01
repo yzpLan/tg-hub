@@ -241,6 +241,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
     # History and edit paths cannot set NORMAL even if passed an unsafe flag.
     assert verify_modes(lambda:msg(3,"catchup",scope="history"))
     verify_modes(lambda:msg(1,"edit",text="QA edited"))
+    assert db.pending_records and verify_modes(db.flush_pending,normal=True)==1
     verify_modes(lambda:msg(4,"catchup",replayable=False))
     verify_modes(lambda:db.log("archive","QA routine",replayable=True))
     assert verify_modes(db.flush_pending,normal=True)==1
@@ -264,7 +265,8 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
     assert store.put("live","",chat3,"QA low write",5,datetime.now(timezone.utc),"QA","reply","texts",reply_id=999,reply_state="pending",require_enabled=True,generation=generation,ingest_method="event",replayable=True)
     assert verify_modes(db.flush_pending,normal=True)==1
     pending=next(x for x in store.pending_replies() if x["chat"]==chat3)
-    assert verify_modes(lambda:store.finish_reply(pending,"resolved","QA","resolved reply"),normal=True)
+    assert verify_modes(lambda:store.finish_reply(pending,"resolved","QA","resolved reply"))
+    assert db.pending_records and verify_modes(db.flush_pending,normal=True)==1
     assert verify_modes(lambda:store.clear_live(chat3))>=1
 
 # Process-only abrupt termination leaves committed WAL transactions readable.

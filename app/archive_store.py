@@ -139,19 +139,53 @@ def local_reply(c,scope,batch,chat,mid):
 def find_reply(scope,batch,chat,mid):
     with db.conn(visible=True) as c:return local_reply(c,scope,batch,chat,mid)
 
+RECORD_FIELDS=("scope","batch","chat","mid","title","date","day","sender","body","kind","filename","size","reply_id","link","reply_sender","reply_text","reply_state","reply_attempts","reply_retry_at")
+RECORD_COLUMNS=",".join(RECORD_FIELDS)
+RECORD_KEY="scope=? AND batch=? AND chat=? AND mid=?"
+
+def _durable_row(c,key):
+    row=c.execute("SELECT "+RECORD_COLUMNS+" FROM archive_records WHERE "+RECORD_KEY,key).fetchone()
+    return tuple(row) if row else None
+
+def _buffer_item(c,key):
+    item=db.pending_records.get(key)
+    if item is not None:return item
+    original=_durable_row(c,key)
+    return {"original":original,"row":original,"receipt":None,"dirty":set()}
+
+def _stage(key,item):
+    # Updating a pending key does not consume another queue slot. For a new
+    # key, drain first under pressure; a failed drain leaves old entries intact.
+    if key not in db.pending_records and len(db.pending_records)+len(db.pending_events)>=db.BATCH_MAX-1:
+        db.flush_pending()
+    db.pending_records[key]=item
+    db.flush_due()
+
 def commit_buffer(c,records):
-    """Publish accepted new rows and their original receipt diagnostics together."""
+    """Commit accepted ordinary intake, edits, deletions and reply jobs together."""
     latest={}
-    for values,received,lag,processing in records:
-        scope,batch,chat,mid,title,_,day=values[:7]
-        folder(c,chat,title)
-        c.execute("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",values)
-        dirty(c,scope,batch,chat,day)
-        latest[chat]=(received,"event",lag,processing,chat)
+    for key,item in records:
+        scope,batch,chat,mid=key
+        row,original=item["row"],item["original"]
+        if row is None:
+            if original is not None:
+                c.execute("DELETE FROM archive_hidden WHERE "+RECORD_KEY,key)
+                c.execute("DELETE FROM archive_records WHERE "+RECORD_KEY,key)
+        elif original is None:
+            folder(c,chat,row[4])
+            c.execute("INSERT INTO archive_records("+RECORD_COLUMNS+") VALUES("+",".join(["?"]*19)+")",row)
+        else:
+            # Preserve unrelated indexed columns and never recreate a missing row.
+            changes=[(name,v) for name,v,old in zip(RECORD_FIELDS[4:],row[4:],original[4:]) if v!=old]
+            if changes:c.execute("UPDATE archive_records SET "+",".join(name+"=?" for name,_ in changes)+" WHERE "+RECORD_KEY,(*(v for _,v in changes),*key))
+        for day in item["dirty"]:dirty(c,scope,batch,chat,day)
+        receipt=item["receipt"]
+        if receipt and (chat not in latest or receipt[0]>latest[chat][0]):
+            latest[chat]=(receipt[0],"event",receipt[1],receipt[2],chat)
     c.executemany("UPDATE sources SET last_ingested_at=?,last_ingest_method=?,last_ingest_lag_ms=?,last_ingest_processing_ms=? WHERE chat=?",latest.values())
 
-def stage_live(values,stamp,require_enabled,generation,started_at):
-    """Validate receipt and suppress unchanged duplicates without flushing."""
+def stage_live(values,stamp,require_enabled,generation,started_at,method):
+    """Validate receipt; ordinary mutations update the same overlay, not SQLite."""
     scope,batch,chat,mid,title,_,day=values[:7]
     key=values[:4]
     with db.BUFFER_LOCK:
@@ -159,21 +193,31 @@ def stage_live(values,stamp,require_enabled,generation,started_at):
             if require_enabled:
                 row=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(chat,)).fetchone()
                 if not row or not row["enabled"] or (generation is not None and row["archive_started_at"]!=generation):return None
-                if row["archive_started_at"] and stamp<datetime.fromisoformat(row["archive_started_at"]).replace(microsecond=0):return None
+                if row["archive_started_at"]:
+                    activated=datetime.fromisoformat(row["archive_started_at"])
+                    if method=="event":activated=activated.replace(microsecond=0)
+                    if stamp<activated:return None
             if c.execute("SELECT 1 FROM archive_suppressed WHERE chat=? AND mid=?",(chat,mid)).fetchone():return False
-            if key in db.pending_records:
-                return False if db.pending_records[key][0]==values else NotImplemented
-            stored=c.execute("SELECT scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state FROM archive_records WHERE scope=? AND batch=? AND chat=? AND mid=?",key).fetchone()
-            if stored:
-                if tuple(stored)==values:return False
-                if c.execute("SELECT 1 FROM archive_hidden WHERE scope=? AND batch=? AND chat=? AND mid=?",key).fetchone():return False
-                return NotImplemented
-        if len(db.pending_records)+len(db.pending_events)>=db.BATCH_MAX-1:db.flush_pending()
+            if c.execute("SELECT 1 FROM archive_hidden WHERE "+RECORD_KEY,key).fetchone():return False
+            item=_buffer_item(c,key)
+        old=item["row"]
+        if old is None and (method=="edit" or key in db.pending_records):return False
+        if old is not None:
+            link=values[13] or old[13]
+            sender,body,state=values[14:17]
+            if values[12]==old[12] and not (sender or body):
+                sender,body=old[14:16]
+                state="resolved" if sender or body else old[16] or state
+            attempts,retry=old[17:19] if values[12]==old[12] else (0,"")
+            updated=(*values[:13],link,sender,body,state,attempts,retry)
+            if updated==old:return False
+            replacement={**item,"row":updated,"dirty":item["dirty"]|{old[6],day}}
+            _stage(key,replacement)
+            return False
         received=datetime.now(timezone.utc)
         lag=max(0,int((received-stamp).total_seconds()*1000))
         processing=max(0,round((time.monotonic()-started_at)*1000)) if started_at is not None else None
-        db.pending_records[key]=(values,received.isoformat(),lag,processing)
-        db.flush_due()
+        _stage(key,{"original":None,"row":(*values,0,""),"receipt":(received.isoformat(),lag,processing),"dirty":{day}})
         return True
 
 def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,reply_id=None,require_enabled=False,generation=None,ingest_method="",link="",reply_sender="",reply_text="",reply_state="",started_at=None,*,replayable=False):
@@ -184,11 +228,10 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
     day=day_for(stamp)
     if reply_sender or reply_text:reply_state="resolved"
     values=(scope,batch,chat,mid,title,stamp.isoformat(),day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state)
-    if db.buffer_active and replayable and scope=="live" and ingest_method=="event":
-        result=stage_live(values,stamp,require_enabled,generation,started_at)
-        if result is not NotImplemented:return result
-    # New live intake only. Edits, manual history, maintenance and deletion
-    # remain FULL and no missed-message backfill is performed automatically.
+    if db.buffer_active and replayable and scope=="live" and ingest_method in ("event","edit"):
+        return stage_live(values,stamp,require_enabled,generation,started_at,ingest_method)
+    # Explicit/manual paths remain immediate, and missed-message backfill is
+    # never performed automatically.
     with db.conn(replayable=replayable and scope=="live" and ingest_method=="event",barrier=True) as c:
         c.execute("BEGIN IMMEDIATE")
         if require_enabled:
@@ -233,14 +276,35 @@ def put(scope,batch,chat,title,mid,stamp,sender,body,kind,filename="",size=0,rep
         return True
 
 def pending_replies(limit=12):
-    return db.rows("""SELECT r.chat,r.mid,r.reply_id,r.reply_attempts FROM archive_records r
+    return db.rows("""SELECT r.chat,r.mid,r.reply_id,r.reply_attempts,s.archive_started_at FROM archive_records r
       JOIN sources s ON s.chat=r.chat AND s.enabled=1
       WHERE r.scope='live' AND r.batch='' AND r.reply_state='pending' AND r.reply_retry_at<=?
       AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=r.scope AND h.batch=r.batch AND h.chat=r.chat AND h.mid=r.mid)
-      ORDER BY r.reply_retry_at,r.date LIMIT ?""",(db.utcnow(),limit),visible=False)
+      ORDER BY r.reply_retry_at,r.date LIMIT ?""",(db.utcnow(),limit),visible=True)
 
 def finish_reply(job,state,sender="",body="",delay=0):
     """Only enrich the still-existing exact record; never create or resurrect it."""
+    # In a running worker, enrich the visible row in the ordinary queue.
+    # Recheck the exact target and source generation after the network await.
+    if db.buffer_active:
+        key=("live","",str(job["chat"]),job["mid"])
+        with db.BUFFER_LOCK:
+            with db.conn() as c:
+                source=c.execute("SELECT enabled,archive_started_at FROM sources WHERE chat=?",(key[2],)).fetchone()
+                if not source or not source["enabled"] or ("archive_started_at" in job and source["archive_started_at"]!=job["archive_started_at"]):return False
+                if c.execute("SELECT 1 FROM archive_hidden WHERE "+RECORD_KEY,key).fetchone():return False
+                item=_buffer_item(c,key)
+            old=item["row"]
+            if old is None or old[12]!=job["reply_id"] or old[16]!="pending" or old[17]!=job["reply_attempts"]:return False
+            if delay:
+                retry=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
+                updated=(*old[:17],old[17]+1,retry)
+                days=item["dirty"]
+            else:
+                updated=(*old[:14],sender,body,state,old[17],"")
+                days=item["dirty"]|{old[6]}
+            _stage(key,{**item,"row":updated,"dirty":days})
+            return True
     # A rolled-back background enrichment leaves its durable pending job
     # eligible for replay. It cannot revive deleted or hidden records.
     with db.conn(replayable=True) as c:
@@ -295,13 +359,26 @@ def clear_all_messages():
         c.execute("UPDATE sources SET archive_started_at=? WHERE enabled=1",(db.utcnow(),))
         return {"live":live,"history":history,"tasks":tasks,"messages":live+history}
 
-def delete_live_message(chat,mid):
-    with db.conn(barrier=True) as c:
-        src=c.execute("SELECT enabled,title FROM sources WHERE chat=?",(str(chat),)).fetchone()
-        if src and src["enabled"]:
-            count=delete_where(c,"scope='live' AND chat=? AND mid=?",(str(chat),mid))
-            return count
-    return 0
+def delete_live_message(chat,mid,*,replayable=False):
+    # Telegram sends deletions for unrelated chats too. Check source and
+    # actual visible key before any barrier, so a no-op never drains the queue.
+    chat=str(chat);key=("live","",chat,mid)
+    with db.BUFFER_LOCK:
+        with db.conn() as c:
+            src=c.execute("SELECT enabled FROM sources WHERE chat=?",(chat,)).fetchone()
+            if not src or not src["enabled"]:return 0
+            item=_buffer_item(c,key)
+        old=item["row"]
+        if old is None:return 0
+        if db.buffer_active and replayable:
+            # A tombstone shadows a durable row until the same ordinary batch.
+            # New-then-deleted rows need not be written at all.
+            days=item["dirty"]|({old[6]} if item["original"] is not None else set())
+            _stage(key,{**item,"row":None,"dirty":days if item["original"] is not None else set()})
+            return 1
+        with db.conn(barrier=True) as c:
+            return delete_where(c,"scope='live' AND chat=? AND mid=?",(chat,mid))
+
 
 def retention_day(now=None):
     tz=zone()
@@ -362,7 +439,10 @@ def source_rows():
           SELECT chat,SUM(CASE WHEN present=1 THEN 1 ELSE 0 END) files,SUM(CASE WHEN present=0 THEN 1 ELSE 0 END) missing
           FROM archive_file_stats WHERE scope='live' GROUP BY chat
         ) f ON s.chat=f.chat LEFT JOIN visible v ON s.chat=v.chat ORDER BY s.title""")
-        latest={x[0][2]:x[1:] for x in db.pending_records.values()}
+        latest={}
+        for key,item in db.pending_records.items():
+            receipt=item["receipt"]
+            if receipt and (key[2] not in latest or receipt[0]>latest[key[2]][0]):latest[key[2]]=receipt
         for row in rows:
             if row["chat"] in latest:
                 received,lag,processing=latest[row["chat"]]

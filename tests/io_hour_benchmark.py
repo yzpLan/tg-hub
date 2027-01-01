@@ -34,6 +34,8 @@ class Fake:
 interval=int(os.getenv("PROJECTION_SECONDS","2"))
 cp_every=int(os.getenv("CHECKPOINT_MINUTES","1"))
 counts={ch:0 for ch in chats};flushes=0
+mutation_bench=os.getenv("MUTATION_BENCH","0")=="1"
+deleted=0;unrelated_deletes=0
 shared_interval=not hasattr(db,"BATCH_SECONDS") and hasattr(m.Engine,"_log_archive_projection")
 batch_interval=interval if shared_interval else int(os.getenv("BATCH_SECONDS",str(getattr(db,"BATCH_SECONDS",60))))
 next_batch=batch_interval
@@ -42,7 +44,7 @@ def clock_at(second):
     db.utcnow=lambda:stamp.isoformat()
     return stamp
 async def workload():
-    global flushes
+    global flushes,deleted,unrelated_deletes
     e=m.Engine();e.user=Fake();e.user_status="已连接"
     if hasattr(e,"_archive_ready"):
         e._archive_ready(e.user,force=True);e.archive_live_since=base
@@ -74,8 +76,16 @@ async def workload():
                 edited=NS(**vars(msg));edited.raw_text+=" edited"
                 await e.on_edit(NS(message=edited,chat_id=int(chat),chat=NS(noforwards=False),id=edited.id))
                 e.user.messages[chat][-1]=edited
+            if mutation_bench:
+                # 420 unrelated delete notifications, one per collected message;
+                # plus six ordinary deletes in enabled archived chats.
+                await e.on_deleted(NS(chat_id=int(chats[-1])-1000,deleted_ids=[msg.id]))
+                unrelated_deletes+=1
+                if i==6 and minute%10==0:
+                    await e.on_deleted(NS(chat_id=int(chat),deleted_ids=[msg.id]))
+                    deleted+=1
             live=sum(r["live_count"] for r in a.source_rows())
-            if os.getenv("VERIFY_REALTIME"):assert live==sum(counts.values()),(live,counts)
+            if os.getenv("VERIFY_REALTIME"):assert live==sum(counts.values())-deleted,(live,counts,deleted)
         project_through(offset+59)
         clock_at(offset+59)
         for src in db.rows("SELECT * FROM sources ORDER BY chat"):
@@ -88,9 +98,9 @@ async def workload():
     clock_at(3600)
     done=a.flush(100);flushes+=done
     if shared_interval:e._log_archive_projection(done)
-    assert db.rows("SELECT count(*) n FROM archive_records")[0]["n"]==420
+    assert db.rows("SELECT count(*) n FROM archive_records")[0]["n"]==420-deleted
     assert db.rows("SELECT count(*) n FROM archive_dirty")[0]["n"]==0
-    assert sum(r["live_count"] for r in a.source_rows())==420
+    assert sum(r["live_count"] for r in a.source_rows())==420-deleted
     logs=db.rows("SELECT * FROM events WHERE kind='archive'")
     if shared_interval:
         assert len(logs)==3600//interval and all("消息归档完成" in r["detail"] and "消息 #" not in r["detail"] for r in logs),logs
@@ -106,4 +116,4 @@ with db.runtime_wal():
     t=time.monotonic();before=io();asyncio.run(workload())
 time.sleep(2)
 after=io()
-print(json.dumps({"records":420,"events":db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"],"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
+print(json.dumps({"records":420-deleted,"ingested":420,"edits":30,"deleted":deleted,"unrelated_deletes":unrelated_deletes,"events":db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"],"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))

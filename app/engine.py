@@ -7,6 +7,7 @@ import qrcode
 import regex as safe_regex
 from croniter import croniter
 from telethon import TelegramClient, events, Button, types, utils, errors, functions
+from .telethon_session import DurableSQLiteSession
 from . import db, archive_store, link_download, link_tasks, download_queue, automation_store, log_maintenance
 from .version import VERSION
 from app import workspaces as registry
@@ -127,6 +128,8 @@ def regex_match(pattern,text):
 # URLs, cookies, credentials, or command text. Names/IDs are useful metadata
 # but may contain secrets or control characters; sanitize before publishing.
 ARCHIVE_PROJECTION_SECONDS = 300
+ARCHIVE_HEALTHY_CHECK_SECONDS = 300
+ARCHIVE_HEALTH_POLL_SECONDS = 15
 ARCHIVE_PROTECTED = "会话已开启内容保护，无法采集；解除限制后再重试"
 ARCHIVE_NOT_MEMBER = "当前账号未加入此会话或已被移除，请检查会话权限"
 ARCHIVE_INACCESSIBLE = "当前账号无法访问会话，请检查会话权限或来源 ID"
@@ -250,6 +253,7 @@ class Engine:
         # UTC-second fence for the currently ready Telegram transport. Until
         # authorization/identity verification completes, nothing is archived.
         self.archive_live_since=None;self.archive_transport=None
+        self.archive_verified={}
         self.archive_projection_lock=asyncio.Lock();self.archive_projection_last=None;self.archive_projection_retry_at=None
     async def start(self):
         self.tasks=[asyncio.create_task(self.manage()),asyncio.create_task(self.download_loop()),asyncio.create_task(self.schedule_loop()),asyncio.create_task(self.archive_projection_loop()),asyncio.create_task(self.archive_health_loop()),asyncio.create_task(self.reply_loop()),asyncio.create_task(self.storage_maintenance_loop())]
@@ -279,7 +283,7 @@ class Engine:
             if u.scheme not in ("socks5","socks4","http") or not u.hostname or not u.port:raise UserError("代理地址无效")
             proxy=(u.scheme,u.hostname,u.port,True,u.username,u.password)
         cls=ArchiveTelegramClient if name=="user" else TelegramClient
-        client=cls(str(db.DATA/name),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version=VERSION,sequential_updates=True)
+        client=cls(DurableSQLiteSession(str(db.DATA/name)),int(cfg["api_id"]),cfg["api_hash"],proxy=proxy,timeout=10,connection_retries=2,request_retries=1,flood_sleep_threshold=0,device_model="TG Hub",app_version=VERSION,sequential_updates=True)
         if name=="user":client.archive_reconnect_hook=self._archive_reconnected
         return client
     @staticmethod
@@ -301,6 +305,10 @@ class Engine:
             stamp=datetime.now(timezone.utc)+timedelta(seconds=offset if type(offset) is int else 0)
             self.archive_live_since=stamp.replace(microsecond=0)
             self.archive_transport=token
+            # A healthy check from a prior authorization/transport cannot
+            # postpone the next real permission check after reconnect.
+            self.archive_verified.clear()
+            self.archive_checked.clear()
     def _archive_reconnected(self,cli):
         if cli is self.user and self.user_status=="已连接" and self.archive_live_since is not None:
             self._archive_ready(cli,force=self._archive_transport_token(cli)[1] is None)
@@ -626,7 +634,7 @@ class Engine:
                 if cached:reply_sender,reply_text=cached
                 elif scope=="live":
                     # Make the new message immediately visible. Missing quotes
-                    # are enriched after its buffered record reaches SQLite.
+                    # are asynchronously enriched in the same ordinary buffer.
                     reply_state="pending"
                 elif hasattr(msg,"get_reply_message") and time.monotonic()>=self.reply_retry_at:
                     try:
@@ -789,6 +797,7 @@ class Engine:
         delay=max(60,int(ex.seconds)) if isinstance(ex,errors.FloodWaitError) else min(1800,300*2**min(repeats-1,3)) if blocked else min(900,60*2**min(repeats-1,4))
         due=max(now+delay,self.archive_flood_until)
         self.archive_retry[chat]=due
+        self.archive_verified.pop(chat,None)
         last_log=previous.get("last_log",0) if same else 0
         self.archive_failures[chat]={"generation":generation,"reason":reason,"kind":kind,"repeats":repeats,"at":now,"last_log":last_log}
         detail=f"{reason}（{kind}）"
@@ -819,10 +828,11 @@ class Engine:
             return self._archive_result("waiting","等待自动检查",retry_after=max(1,int(self.archive_retry[chat]-now)))
         recovering=bool(current["last_error"])
         if manual or recovering:db.log("archive",f"{source_log_label(current)} · {'手动连接检查开始' if manual else '自动检查开始'}")
+        cli=None;transport=None
         try:
-            cli=self.require_user();started=time.monotonic()
+            cli=self.require_user();started=time.monotonic();transport=self._archive_transport_token(cli)
             ent=await asyncio.wait_for(cli.get_entity(peer_ref(chat)),20)
-            if self.user is not cli or self.user_status!="已连接":
+            if self.user is not cli or self.user_status!="已连接" or self._archive_transport_token(cli)!=transport:
                 return self._archive_result("busy","账号连接已变化，请重新检查")
             problem=archive_access_reason(ent)
             if problem:raise ArchiveSourceAccessError(problem)
@@ -848,10 +858,13 @@ class Engine:
                         return self._archive_result("busy","来源设置已变化，请刷新后重试")
                     if manual or recovering:db.log("archive",f"{source_log_label(current)} · {detail}",connection=c)
             self.archive_checked[chat]=(generation,checked_at)
+            self.archive_verified[chat]=(generation,transport,time.monotonic())
             self.archive_retry.pop(chat,None);self.archive_failures.pop(chat,None)
             return self._archive_result("recovered",detail)
         except asyncio.CancelledError:raise
         except Exception as ex:
+            if cli is not None and (self.user is not cli or self.user_status!="已连接" or self._archive_transport_token(cli)!=transport):
+                return self._archive_result("busy","账号连接已变化，请重新检查")
             return self._archive_failure(src,ex,manual)
     async def retry_archive_source(self,chat):
         self.require_user()
@@ -868,22 +881,44 @@ class Engine:
         async with self.archive_health_lock:
             self.archive_manual_at[src["chat"]]={"generation":src["archive_started_at"],"at":now}
             return await self._check_archive_source(src,manual=True)
+    def _archive_health_due(self,src,now=None):
+        now=time.monotonic() if now is None else now
+        if now<self.archive_flood_until:return False
+        chat=src["chat"];generation=src["archive_started_at"]
+        if not generation:return False
+        failure=self.archive_failures.get(chat,{})
+        if failure.get("generation")==generation:
+            return now>=self.archive_retry.get(chat,0)
+        # A persisted error after restart or newly enabled generation must be
+        # checked immediately, not wait for the healthy idle cadence.
+        if src["last_error"]:return True
+        verified=self.archive_verified.get(chat)
+        token=self._archive_transport_token(self.user)
+        return not verified or verified[:2]!=(generation,token) or now-verified[2]>=ARCHIVE_HEALTHY_CHECK_SECONDS
+
+    async def _archive_health_tick(self,pending_checks):
+        if not self.user or self.user_status!="已连接":return
+        active=db.rows("SELECT * FROM sources WHERE enabled=1")
+        ids={r["chat"] for r in active}
+        for table in (self.archive_retry,self.archive_failures,self.archive_manual_at,self.archive_checked,self.archive_verified):
+            for chat in set(table)-ids:table.pop(chat,None)
+        for src in active:
+            if time.monotonic()<self.archive_flood_until:break
+            if not self._archive_health_due(src):continue
+            # Auto and manual checks share one serialization lock. Re-check
+            # after waiting in case a manual check just completed or changed.
+            async with self.archive_health_lock:
+                current=self._current_archive_source(src)
+                if self.user and self.user_status=="已连接" and current and self._archive_health_due(current):
+                    await self._check_archive_source(current,pending_checks=pending_checks)
+
     async def archive_health_loop(self):
         pending_checks=[];next_commit=0
         while True:
-            interval=30
+            interval=ARCHIVE_HEALTH_POLL_SECONDS
             try:
                 if self.user and self.user_status=="已连接":
-                    active=db.rows("SELECT * FROM sources WHERE enabled=1")
-                    ids={r["chat"] for r in active}
-                    for table in (self.archive_retry,self.archive_failures,self.archive_manual_at,self.archive_checked):
-                        for chat in set(table)-ids:table.pop(chat,None)
-                    interval=15 if len(active)<=5 else 60
-                    for src in active:
-                        if time.monotonic()<self.archive_flood_until:break
-                        # Auto and manual checks share one serialization lock.
-                        async with self.archive_health_lock:
-                            await self._check_archive_source(src,pending_checks=pending_checks)
+                    await self._archive_health_tick(pending_checks)
                     now=time.monotonic()
                     if now>=next_commit or len(pending_checks)>=100:
                         self._commit_archive_checks(pending_checks)
@@ -963,11 +998,11 @@ class Engine:
         chat=str(event.chat_id)
         src=db.rows("SELECT title,archive_started_at,last_error FROM sources WHERE chat=? AND enabled=1",(chat,))
         if src and not archive_source_blocked(src[0]) and not archive_access_reason(event.chat) and archive_store.has_live(chat,event.id) and not restricted(event.message,event.chat):
-            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="edit",entity=event.chat)
+            await self.record(event.message,chat,src[0]["title"],require_enabled=True,generation=src[0]["archive_started_at"],ingest_method="edit",entity=event.chat,replayable=True)
     async def on_deleted(self,event):
         if self.user_status!="已连接":return
         if event.chat_id:
-            for mid in event.deleted_ids:archive_store.delete_live_message(event.chat_id,mid)
+            for mid in event.deleted_ids:archive_store.delete_live_message(event.chat_id,mid,replayable=True)
     async def backfill(self,task,progress=None):
         cli=self.require_user()
         chat,start,end,limit=task["chat"],task["start"],task["end"],task["scan_limit"]

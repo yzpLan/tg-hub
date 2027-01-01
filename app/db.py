@@ -39,7 +39,7 @@ def flush_pending(*,durable=False):
         from . import archive_store
         with conn(replayable=not durable) as c:
             c.execute("BEGIN IMMEDIATE")
-            archive_store.commit_buffer(c,pending_records.values())
+            archive_store.commit_buffer(c,pending_records.items())
             c.executemany("INSERT INTO events(id,date,level,kind,detail) VALUES(?,?,?,?,?)",pending_events)
         n=len(pending_records)+len(pending_events)
         pending_records.clear();pending_events.clear()
@@ -55,14 +55,21 @@ def flush_due():
 def _visible(c):
     # SQLite, rather than separate Python filtering/pagination, merges the small
     # volatile snapshot with durable rows using connection-private TEMP views.
-    # TEMP never spills to disk. Pending records are only previously absent keys.
+    # TEMP never spills to disk. Every pending key shadows its durable row,
+    # including tombstones for Telegram deletes and overlays for edits/replies.
     c.execute("PRAGMA temp_store=MEMORY")
     if pending_records:
         c.execute("CREATE TEMP TABLE buffered_records AS SELECT * FROM main.archive_records WHERE 0")
-        c.executemany("INSERT INTO buffered_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state,reply_attempts,reply_retry_at) VALUES("+",".join(["?"]*19)+")",[( *x[0],0,"") for x in pending_records.values()])
-        c.execute("CREATE TEMP VIEW archive_records AS SELECT * FROM main.archive_records UNION ALL SELECT * FROM buffered_records")
+        c.execute("CREATE TEMP TABLE buffered_keys(scope TEXT,batch TEXT,chat TEXT,mid INTEGER,PRIMARY KEY(scope,batch,chat,mid))")
+        c.execute("CREATE TEMP TABLE buffered_dirty(scope TEXT,batch TEXT,chat TEXT,day TEXT,PRIMARY KEY(scope,batch,chat,day))")
+        c.executemany("INSERT INTO buffered_keys VALUES(?,?,?,?)",pending_records.keys())
+        c.executemany("INSERT INTO buffered_records(scope,batch,chat,mid,title,date,day,sender,body,kind,filename,size,reply_id,link,reply_sender,reply_text,reply_state,reply_attempts,reply_retry_at) VALUES("+",".join(["?"]*19)+")",[x["row"] for x in pending_records.values() if x["row"] is not None])
+        c.executemany("INSERT OR IGNORE INTO buffered_dirty VALUES(?,?,?,?)",[(key[0],key[1],key[2],day) for key,x in pending_records.items() for day in x["dirty"]])
+        c.execute("""CREATE TEMP VIEW archive_records AS SELECT r.* FROM main.archive_records r
+            WHERE NOT EXISTS (SELECT 1 FROM buffered_keys k WHERE k.scope=r.scope AND k.batch=r.batch AND k.chat=r.chat AND k.mid=r.mid)
+            UNION ALL SELECT * FROM buffered_records""")
         c.execute("""CREATE TEMP VIEW archive_dirty AS SELECT * FROM main.archive_dirty UNION ALL
-            SELECT DISTINCT r.scope,r.batch,r.chat,r.day,1 revision FROM buffered_records r
+            SELECT r.scope,r.batch,r.chat,r.day,1 revision FROM buffered_dirty r
             WHERE NOT EXISTS(SELECT 1 FROM main.archive_dirty d WHERE d.scope=r.scope AND d.batch=r.batch AND d.chat=r.chat AND d.day=r.day)""")
     if pending_events:
         c.execute("CREATE TEMP TABLE buffered_events AS SELECT * FROM main.events WHERE 0")
