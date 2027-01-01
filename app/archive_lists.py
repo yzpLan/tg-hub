@@ -66,7 +66,7 @@ def history_page(chat="", start="", end="", status="", limit=30, offset=0):
     """Filter task source, status, and overlapping inclusive date range.
 
     SQL pagination covers all tasks (not the old 500-task cap). Expensive
-    pending/stored counts are computed for the requested page only. The busy
+    stored counts are computed for the requested page only. The busy
     flag and source options do not depend on the selected page or filters.
     """
     limit, offset = _pagination(limit, offset)
@@ -93,7 +93,6 @@ def history_page(chat="", start="", end="", status="", limit=30, offset=0):
         offset = _clamp(total, limit, offset)
         rows = c.execute(
             """SELECT t.*,
-               (SELECT count(*) FROM archive_dirty d WHERE d.scope='history' AND d.batch=t.id) files_pending,
                (SELECT count(*) FROM archive_records a WHERE a.scope='history' AND a.batch=t.id
                  AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=a.scope AND h.batch=a.batch AND h.chat=a.chat AND h.mid=a.mid)) stored_count
                FROM (SELECT * FROM archive_tasks""" + where + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?) t ORDER BY t.created DESC,t.id DESC",
@@ -109,8 +108,8 @@ def history_page(chat="", start="", end="", status="", limit=30, offset=0):
     for raw in rows:
         row = dict(raw)
         stats = json.loads(row.pop("result"))
-        pending, stored = row["files_pending"], row["stored_count"]
+        stored = row["stored_count"]
         row.update(stats)
-        row["files_pending"], row["stored_count"] = pending, stored
+        row["stored_count"] = stored
         items.append(row)
     return {"items": items, "total": total, "offset": offset, "limit": limit, "busy": busy, "source_options": source_options}

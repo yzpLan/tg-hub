@@ -22,7 +22,8 @@ async def main():
     from pathlib import Path
     static=Path(__file__).resolve().parents[1]/"static"
     archive_js=(static/"archive.js").read_text()
-    assert "网页记录即时可查，数据库与 TXT 约每 " in archive_js and "archive-projection-minutes" in archive_js
+    assert "网页记录即时可查，数据库约每 " in archive_js and "archive-projection-minutes" in archive_js
+    assert "待处理消息" in archive_js and "archive/check-files" not in archive_js and "reconcile-file" not in archive_js
     assert "archive-flush-now" in archive_js and "立即归档" in archive_js and "/archive/flush-now" in archive_js
     assert "突然断电或系统崩溃可能丢失近期未落盘" in archive_js
     assert 'class="info-strip"><strong>实时归档：' in archive_js

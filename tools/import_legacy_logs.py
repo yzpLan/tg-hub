@@ -42,5 +42,5 @@ if a.apply:
     for jid in groups.values():
         n=db.rows("SELECT count(*) n FROM archive_records WHERE scope='history' AND batch=?",(jid,))[0]["n"]
         archive_store.update_task(jid,{**archive_store.STAT_DEFAULT,"count":n,"new":n},"complete","旧日志导入")
-    while archive_store.pending() and archive_store.flush(500):pass
+    archive_store.flush()
 print(f"{'IMPORT' if a.apply else 'PREVIEW'} files={files} messages={count} skipped={invalid}")

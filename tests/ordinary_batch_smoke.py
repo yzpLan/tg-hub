@@ -64,7 +64,7 @@ with db.runtime_wal():
     assert any(x["sender"]=="Bob" and x["n"]==1 for x in http("/api/messages/senders"))
     assert len(http("/api/archive/sources"))==1
     state=http("/api/archive/source-state")
-    assert state["sources"][0]["live_count"]==3 and state["meta"]["pending_files"]>=1
+    assert state["sources"][0]["live_count"]==3 and state["meta"]["pending_messages"]>=1
     assert http("/api/dashboard")["stats"]["messages"]==3
     assert http("/api/logs",params={"kind":"system","status":"info","page_size":2})["total"]==1
     assert http("/api/logs",params={"tab":"system","module":"archive"})["total"]==1

@@ -1,4 +1,4 @@
-"""Global registry for scoped MCP credentials and one-use human approvals.
+"""Global registry for scoped MCP credentials and durable direct-operation reservations.
 
 Only key hashes are persisted. Every lookup is scoped by the server's immutable
 workspace ID; no caller-provided workspace selector is accepted on /mcp.
@@ -62,6 +62,9 @@ def init(c):
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS mcp_direct_id ON mcp_approvals(key_id,subject,direct_id) WHERE direct_id<>''")
     from app import ai_store
     ai_store.init(c)
+    if "reauthorize_required" not in {r["name"] for r in c.execute("PRAGMA table_info(mcp_keys)")} :
+        c.execute("ALTER TABLE mcp_keys ADD COLUMN reauthorize_required INTEGER NOT NULL DEFAULT 0")
+    migrate_permissions(c)
 
 def purge(c,wid):
     c.execute("DELETE FROM ai_services WHERE workspace=?",(wid,))
@@ -86,7 +89,7 @@ def _secret(kid):
 def _hash(token):return hashlib.sha256(token.encode()).hexdigest()
 
 def _public(row):
-    return {**{k:row[k] for k in ("id","name","role","enabled","created","updated")},"capabilities":resolved_caps(row),"standing_targets":standing_targets(row)}
+    return {**{k:row[k] for k in ("id","name","role","enabled","created","updated")},"capabilities":resolved_caps(row),"reauthorize_required":bool(row["reauthorize_required"])}
 
 def _revoke(c,wid,kid=None):
     sql="UPDATE mcp_approvals SET status='revoked',payload='',updated=? WHERE workspace=? AND status='pending'"
@@ -99,7 +102,7 @@ def service_settings(wid):
         _active(c,wid)
         row=c.execute("SELECT enabled FROM mcp_services WHERE workspace=?",(wid,)).fetchone()
         keys=[_public(r) for r in c.execute("SELECT * FROM mcp_keys WHERE workspace=? AND actor_kind='mcp' ORDER BY created DESC,id",(wid,))]
-    return {"enabled":bool(row and row["enabled"]),"keys":keys,"approvals":list_approvals(wid)}
+    return {"enabled":bool(row and row["enabled"]),"keys":keys}
 
 def set_enabled(wid,enabled):
     with db.conn() as c:
@@ -110,7 +113,8 @@ def set_enabled(wid,enabled):
             c.execute("UPDATE mcp_approvals SET status='revoked',payload='',updated=? WHERE workspace=? AND status='pending' AND key_id IN(SELECT id FROM mcp_keys WHERE actor_kind='mcp' AND workspace=?)",(time.time(),wid,wid))
     return {"enabled":enabled}
 
-def create_key(wid,name,role="read",capabilities=None):
+def create_key(wid,name,role="read",capabilities=None,*,authorized_highest=False):
+    if role=="send" and not authorized_highest:raise AccessError("授予消息发送权限需要管理员密码")
     name=_name(name)
     caps=validate_caps(role,capabilities)
     kid=secrets.token_hex(8);token=_secret(kid);now=db.utcnow()
@@ -122,7 +126,7 @@ def create_key(wid,name,role="read",capabilities=None):
         row=c.execute("SELECT * FROM mcp_keys WHERE id=?",(kid,)).fetchone()
     return {**_public(row),"token":token}
 
-def update_key(wid,kid,name=None,role=None,enabled=None,capabilities=None):
+def update_key(wid,kid,name=None,role=None,enabled=None,capabilities=None,*,authorized_highest=False):
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE");_active(c,wid)
         row=c.execute("SELECT * FROM mcp_keys WHERE workspace=? AND actor_kind='mcp' AND id=?",(wid,kid)).fetchone()
@@ -131,20 +135,24 @@ def update_key(wid,kid,name=None,role=None,enabled=None,capabilities=None):
         role=role if role is not None else row["role"]
         enabled=int(enabled) if enabled is not None else row["enabled"]
         caps=validate_caps(role,capabilities if capabilities is not None else (resolved_caps(row) if role==row["role"] else None))
+        if role=="send" and not authorized_highest:raise AccessError("授予消息发送权限需要管理员密码")
         if c.execute("SELECT 1 FROM mcp_keys WHERE workspace=? AND actor_kind='mcp' AND name=? AND id<>?",(wid,name,kid)).fetchone():raise AccessError("已有同名密钥")
         changed=(name,role,enabled,caps)!=(row["name"],row["role"],row["enabled"],resolved_caps(row))
         auth_changed=(role,enabled,caps)!=(row["role"],row["enabled"],resolved_caps(row))
         if changed:
-            c.execute("UPDATE mcp_keys SET name=?,role=?,enabled=?,caps=?,revision=revision+?,updated=? WHERE id=?",(name,role,enabled,json.dumps(caps),int(auth_changed),db.utcnow(),kid))
+            c.execute("UPDATE mcp_keys SET name=?,role=?,enabled=?,caps=?,reauthorize_required=CASE WHEN ?='send' THEN 0 ELSE reauthorize_required END,revision=revision+?,updated=? WHERE id=?",(name,role,enabled,json.dumps(caps),role,int(auth_changed),db.utcnow(),kid))
             if auth_changed:
                 if not enabled or role!="send" or "message_send" not in caps:c.execute("UPDATE mcp_keys SET standing_targets='[]' WHERE id=?",(kid,))
                 _revoke(c,wid,kid)
         return _public(c.execute("SELECT * FROM mcp_keys WHERE id=?",(kid,)).fetchone())
 
-def rotate_key(wid,kid):
+def rotate_key(wid,kid,*,authorized_highest=False):
     token=_secret(kid)
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE");_active(c,wid)
+        row=c.execute("SELECT * FROM mcp_keys WHERE workspace=? AND id=? AND actor_kind='mcp'",(wid,kid)).fetchone()
+        if not row:raise AccessError("密钥不存在")
+        if row["role"]=="send" and not authorized_highest:raise AccessError("轮换消息发送密钥需要管理员密码")
         if not c.execute("UPDATE mcp_keys SET key_hash=?,standing_targets='[]',revision=revision+1,updated=? WHERE workspace=? AND actor_kind='mcp' AND id=?",(_hash(token),db.utcnow(),wid,kid)).rowcount:
             raise AccessError("密钥不存在")
         _revoke(c,wid,kid)
@@ -169,7 +177,7 @@ def authenticate(token):
     if not match:return None
     with db.conn() as c:row=_key(c,match[1])
     if not row or row["actor_kind"]!="mcp" or not secrets.compare_digest(row["key_hash"],_hash(token)):return None
-    return {**{k:row[k] for k in ("id","workspace","name","role","revision")},"capabilities":resolved_caps(row),"standing_targets":standing_targets(row)}
+    return {**{k:row[k] for k in ("id","workspace","name","role","revision")},"capabilities":resolved_caps(row),"reauthorize_required":bool(row["reauthorize_required"])}
 
 def _subject_allowed(c,key,subject):
     kind=key["actor_kind"]
@@ -183,133 +191,78 @@ def _subject_allowed(c,key,subject):
         return cfg["bot_enabled"] and subject.isdigit() and int(subject) in cfg["allowed_ids"]
     return False
 
-def _state(row):
-    status=row["status"]
-    if row["expires"]<time.time():
-        if status=="pending":status="expired"
-        elif status=="executing":status="uncertain"
-    return status
 
-def _approval_public(row,review=False):
-    state=_state(row)
-    out={k:row[k] for k in ("id","action","created","expires","updated","key_id")}
-    out["status"]=state
-    out["standing_authorization"]=bool(row["direct_id"])
-    out["result"]=row["result"]
-    if review:
-        out["key_name"]=row["key_name"] if "key_name" in row.keys() else ""
-        if row["subject"] and row["subject"].isdigit():out["key_name"]+=" · 用户 "+row["subject"]
-        if state=="pending":out["preview"]=json.loads(row["payload"])
-    return out
-
-def list_approvals(wid):
-    with db.conn() as c:
-        rows=c.execute("""SELECT a.*,k.name key_name FROM mcp_approvals a JOIN mcp_keys k ON k.id=a.key_id
-            WHERE a.workspace=? ORDER BY a.created DESC LIMIT 30""",(wid,)).fetchall()
-    return [_approval_public(r,True) for r in rows]
-
-def approval_status(key,aid):
-    with db.conn() as c:
-        row=c.execute("SELECT * FROM mcp_approvals WHERE id=? AND workspace=? AND key_id=? AND subject=?",(aid,key["workspace"],key["id"],key.get("subject",""))).fetchone()
-    if not row:raise AccessError("审批请求不存在")
-    return _approval_public(row)
-
-def create_approval(key,action,payload):
-    wid=key["workspace"];kid=key["id"];subject=key.get("subject","");now=time.time()
-    payload=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"))
-    if len(payload.encode())>20000:raise AccessError("审批内容过大")
-    digest=_hash(action+"\x00"+payload);aid=secrets.token_hex(16)
-    with db.conn() as c:
-        c.execute("BEGIN IMMEDIATE");current=_key(c,kid)
-        if not current or not _subject_allowed(c,current,subject) or current["workspace"]!=wid or current["revision"]!=key["revision"] or (current["role"]!="send" or "message_send" not in resolved_caps(current)):raise AccessError("权限已变化")
-        # Lazy retention only on actual approval submission, never background.
-        c.execute("UPDATE mcp_approvals SET status='expired',payload='',updated=? WHERE key_id=? AND status='pending' AND expires<=?",(now,kid,now))
-        c.execute("DELETE FROM mcp_approvals WHERE workspace=? AND updated<? AND status<>'pending'",(wid,now-30*86400))
-        existing=c.execute("SELECT * FROM mcp_approvals WHERE key_id=? AND status='pending' AND payload_hash=? AND expires>? AND subject=?",(kid,digest,now,subject)).fetchone()
-        if existing:return _approval_public(existing)
-        if c.execute("SELECT COUNT(*) FROM mcp_approvals WHERE key_id=? AND status='pending' AND expires>?",(kid,now)).fetchone()[0]>=MAX_PENDING:
-            raise AccessError("待审批请求过多，请先处理")
-        c.execute("INSERT INTO mcp_approvals(id,workspace,key_id,key_revision,action,payload,payload_hash,status,created,expires,updated,subject) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?)",(aid,wid,kid,key["revision"],action,payload,digest,now,now+APPROVAL_SECONDS,now,subject))
-        return _approval_public(c.execute("SELECT * FROM mcp_approvals WHERE id=?",(aid,)).fetchone())
-
-def claim_approval(wid,aid):
-    now=time.time()
-    with db.conn() as c:
-        c.execute("BEGIN IMMEDIATE")
-        row=c.execute("SELECT * FROM mcp_approvals WHERE workspace=? AND id=?",(wid,aid)).fetchone()
-        if not row or row["status"]!="pending" or row["expires"]<=now:raise AccessError("审批已处理、过期或不存在")
-        current=_key(c,row["key_id"])
-        if not current or not _subject_allowed(c,current,row["subject"]) or current["workspace"]!=wid or (current["role"]!="send" or "message_send" not in resolved_caps(current)) or current["revision"]!=row["key_revision"]:raise AccessError("密钥权限已变化")
-        if not secrets.compare_digest(row["payload_hash"],_hash(row["action"]+"\x00"+row["payload"])):raise AccessError("审批内容已变化")
-        if not c.execute("UPDATE mcp_approvals SET status='executing',updated=? WHERE id=? AND status='pending'",(now,aid)).rowcount:raise AccessError("审批已处理")
-    return {"id":aid,"workspace":wid,"key_id":row["key_id"],"key_revision":row["key_revision"],"action":row["action"],"payload":json.loads(row["payload"])}
-
-def approval_guard(claim):
-    with db.conn() as c:
-        key=_key(c,claim["key_id"])
-        row=c.execute("SELECT status,expires,subject,direct_id FROM mcp_approvals WHERE id=? AND workspace=?",(claim["id"],claim["workspace"])).fetchone()
-        valid_subject=bool(row and key and _subject_allowed(c,key,row["subject"]) and (not row["direct_id"] or claim["payload"].get("target") in standing_targets(key)))
-    if not valid_subject or not row or row["status"]!="executing" or row["expires"]<=time.time() or not key or key["workspace"]!=claim["workspace"] or (key["role"]!="send" or "message_send" not in resolved_caps(key)) or key["revision"]!=claim["key_revision"]:
-        raise AccessError("审批或权限已变化，请重新申请")
-
-def finish_approval(claim,status,result):
-    if status not in ("done","failed","uncertain"):raise ValueError("invalid approval state")
-    with db.conn() as c:
-        c.execute("UPDATE mcp_approvals SET status=?,result=?,payload='',updated=? WHERE id=? AND workspace=? AND status='executing'",(status,str(result)[:300],time.time(),claim["id"],claim["workspace"]))
-    return {"id":claim["id"],"status":status,"result":str(result)[:300]}
-
-def reject_approval(wid,aid):
-    with db.conn() as c:
-        if not c.execute("UPDATE mcp_approvals SET status='rejected',payload='',updated=? WHERE id=? AND workspace=? AND status='pending'",(time.time(),aid,wid)).rowcount:
-            raise AccessError("审批已处理或不存在")
-    return {"ok":True}
-
-def standing_targets(row):
-    try:
-        if row["role"]!="send" or "message_send" not in resolved_caps(row) or not row["enabled"]:return []
-        values=json.loads(row["standing_targets"])
-        return _validate_targets(values)
-    except (ValueError,TypeError,AccessError,KeyError,IndexError):return []
-
-def _validate_targets(values):
-    if not isinstance(values,list) or len(values)>20 or any(not isinstance(x,str) or not re.fullmatch(r"-[1-9]\d{0,18}",x) for x in values):
-        raise AccessError("仅允许最多20个明确的群组/频道数字ID，不支持私聊或通配符")
-    return sorted(set(values))
-
-def set_standing(wid,kind,kid,targets):
-    targets=_validate_targets(targets)
-    if kind not in ("mcp","web_ai","bot_ai"):raise AccessError("入口无效")
-    with db.conn() as c:
-        c.execute("BEGIN IMMEDIATE");_active(c,wid)
-        if kind=="mcp":row=c.execute("SELECT * FROM mcp_keys WHERE workspace=? AND id=? AND actor_kind='mcp'",(wid,kid)).fetchone()
-        else:row=c.execute("SELECT * FROM mcp_keys WHERE workspace=? AND actor_kind=?",(wid,kind)).fetchone()
-        if not row:raise AccessError("入口或密钥不存在")
-        if targets and (not _key(c,row["id"]) or row["role"]!="send" or "message_send" not in resolved_caps(row)):
-            raise AccessError("需先启用消息发送权限")
-        if targets!=standing_targets(row):
-            c.execute("UPDATE mcp_keys SET standing_targets=?,revision=revision+1,updated=? WHERE id=?",(json.dumps(targets),db.utcnow(),row["id"]))
-            _revoke(c,wid,row["id"])
-        return {"standing_targets":targets}
+def migrate_permissions(c):
+    """One-time 1.1.0 -> 1.1.1 migration, never infer direct-send consent."""
+    c.execute("CREATE TABLE IF NOT EXISTS mcp_policy(version INTEGER PRIMARY KEY)")
+    if c.execute("SELECT 1 FROM mcp_policy WHERE version=111").fetchone():return
+    # The previous send role required per-operation approval or a limited
+    # allowlist. Broad direct send is a NEW permission, not inherited.
+    for row in c.execute("SELECT * FROM mcp_keys WHERE role='send' AND actor_kind='mcp'").fetchall():
+        caps=sorted(set(resolved_caps(row))&(MANAGE_CAPS|{"private_read"}))
+        c.execute("UPDATE mcp_keys SET role='manage',caps=?,standing_targets='[]',reauthorize_required=1,revision=revision+1 WHERE id=?",(json.dumps(caps),row["id"]))
+    # AI entry enablement stays independent. Merge both old role/capability
+    # sets conservatively, treating an absent entry as the default read role.
+    for wid, in c.execute("SELECT DISTINCT workspace FROM mcp_keys WHERE actor_kind IN ('web_ai','bot_ai')").fetchall():
+        rows={r["actor_kind"]:r for r in c.execute("SELECT * FROM mcp_keys WHERE workspace=? AND actor_kind IN ('web_ai','bot_ai')",(wid,))}
+        roles=[rows[k]["role"] if k in rows else "read" for k in ("web_ai","bot_ai")]
+        caps=[set(resolved_caps(rows[k])) if k in rows else set(READ_CAPS) for k in ("web_ai","bot_ai")]
+        role=min(roles,key=lambda r:ROLES[r])
+        needs_send="send" in roles
+        if role=="send":role="manage"
+        common=sorted(caps[0]&caps[1]&(PRESETS[role]|{"private_read"}))
+        notice="旧版网页与机器人权限已按共同范围合并。"
+        if needs_send:notice+="旧消息发送权限需管理员重新授予。"
+        c.execute("INSERT INTO ai_services(workspace,role,caps,migration_notice) VALUES(?,?,?,?) ON CONFLICT(workspace) DO UPDATE SET role=excluded.role,caps=excluded.caps,migration_notice=excluded.migration_notice",(wid,role,json.dumps(common),notice))
+        for row in rows.values():
+            c.execute("UPDATE mcp_keys SET role=?,caps=?,standing_targets='[]',reauthorize_required=?,revision=revision+1 WHERE id=?",(role,json.dumps(common),int(needs_send),row["id"]))
+    c.execute("UPDATE mcp_approvals SET status='revoked',payload='',updated=? WHERE status='pending'",(time.time(),))
+    c.execute("UPDATE mcp_approvals SET status='uncertain',payload='',updated=? WHERE status='executing'",(time.time(),))
+    c.execute("INSERT INTO mcp_policy VALUES(111)")
 
 def reserve_direct(key,action,payload,operation_id):
-    """Durable reservation first; never retry a possibly executed operation.
-    If the target is not currently allowlisted, return None for human review."""
-    if action not in ("send","forward") or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",operation_id):raise AccessError("直接操作编号无效")
+    """Commit a unique operation reservation before effects; never retry uncertain delivery."""
+    if action not in ("send","forward","enable") or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",operation_id):raise AccessError("操作编号无效")
     wid=key["workspace"];kid=key["id"];subject=key.get("subject","");now=time.time()
-    target=payload.get("target");encoded=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"))
-    if len(encoded.encode())>20000:raise AccessError("发送内容过大")
+    encoded=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"))
+    if len(encoded.encode())>20000:raise AccessError("操作内容过大")
     digest=_hash(action+"\x00"+encoded);aid=secrets.token_hex(16)
     with db.conn() as c:
         c.execute("BEGIN IMMEDIATE");current=_key(c,kid)
-        if not current or not _subject_allowed(c,current,subject) or current["workspace"]!=wid or current["revision"]!=key["revision"] or current["role"]!="send" or "message_send" not in resolved_caps(current):
-            raise AccessError("权限已变化")
+        if not current or not _subject_allowed(c,current,subject) or current["workspace"]!=wid or current["revision"]!=key["revision"] or current["role"]!="send" or "message_send" not in resolved_caps(current) or current["reauthorize_required"]:
+            raise AccessError("消息发送权限已变化")
         old=c.execute("SELECT * FROM mcp_approvals WHERE key_id=? AND subject=? AND direct_id=?",(kid,subject,operation_id)).fetchone()
         if old:
             if old["payload_hash"]!=digest:raise AccessError("操作编号已用于其他内容")
-            return {"previous":_approval_public(old)}
-        if target not in standing_targets(current):return None
-        # Keep the same conservative 30-day idempotency history as approvals.
+            return {"previous":_operation_public(old)}
+        # Preserve original durable ledger, including old completed sends.
         c.execute("DELETE FROM mcp_approvals WHERE workspace=? AND updated<? AND status<>'pending'",(wid,now-30*86400))
         c.execute("""INSERT INTO mcp_approvals(id,workspace,key_id,key_revision,action,payload,payload_hash,status,created,expires,updated,subject,direct_id)
-            VALUES(?,?,?,?,?,?,?,'executing',?,?,?,?,?)""",(aid,wid,kid,key["revision"],action,encoded,digest,now,now+APPROVAL_SECONDS,now,subject,operation_id))
+            VALUES(?,?,?,?,?,?,?,'executing',?,?,?,?,?)""",(aid,wid,kid,key["revision"],action,encoded,digest,now,now+300,now,subject,operation_id))
     return {"claim":{"id":aid,"workspace":wid,"key_id":kid,"key_revision":key["revision"],"action":action,"payload":payload}}
+
+def _operation_public(row):
+    state=row["status"]
+    if state=="executing" and row["expires"]<time.time():state="uncertain"
+    return {"id":row["id"],"status":state,"result":row["result"]}
+
+def operation_status(key,aid):
+    with db.conn() as c:
+        row=c.execute("SELECT * FROM mcp_approvals WHERE id=? AND workspace=? AND key_id=? AND subject=? AND direct_id<>''",(aid,key["workspace"],key["id"],key.get("subject",""))).fetchone()
+    if not row:raise AccessError("操作不存在")
+    return _operation_public(row)
+
+def operation_guard(claim):
+    encoded=json.dumps(claim["payload"],ensure_ascii=False,sort_keys=True,separators=(",",":"))
+    with db.conn() as c:
+        key=_key(c,claim["key_id"])
+        row=c.execute("SELECT * FROM mcp_approvals WHERE id=? AND workspace=?",(claim["id"],claim["workspace"])).fetchone()
+        valid=bool(row and key and _subject_allowed(c,key,row["subject"]))
+    if not valid or row["status"]!="executing" or not row["direct_id"] or row["expires"]<=time.time() or row["key_id"]!=claim["key_id"] or row["key_revision"]!=claim["key_revision"] or row["action"]!=claim["action"] or row["payload_hash"]!=_hash(claim["action"]+"\x00"+encoded) or key["workspace"]!=claim["workspace"] or key["role"]!="send" or "message_send" not in resolved_caps(key) or key["reauthorize_required"] or key["revision"]!=claim["key_revision"]:
+        raise AccessError("操作或权限已变化，不会继续执行")
+
+def finish_operation(claim,status,result):
+    if status not in ("done","failed","uncertain"):raise ValueError("invalid operation state")
+    with db.conn() as c:
+        c.execute("UPDATE mcp_approvals SET status=?,result=?,payload='',updated=? WHERE id=? AND workspace=? AND status='executing'",(status,str(result)[:300],time.time(),claim["id"],claim["workspace"]))
+    return {"id":claim["id"],"status":status,"result":str(result)[:300]}

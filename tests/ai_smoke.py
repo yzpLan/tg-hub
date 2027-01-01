@@ -30,20 +30,20 @@ class Model(BaseHTTPRequestHandler):
             assert last["role"]=="tool" and json.loads(last["content"])["total"]==0
             out["content"]="archive result"
         elif q=="botquery":
-            assert "archive_source_add" in tools and "request_send_message" not in tools
+            assert "archive_source_add" in tools and "send_message" not in tools
             out["content"]="bot result"
         elif q=="denied" and last["role"]=="user":
-            assert "request_send_message" not in tools
-            out={"role":"assistant","tool_calls":[{"id":"call2","type":"function","function":{"name":"request_send_message","arguments":json.dumps({"chat":"-123","text":"never"})}}]}
+            assert "send_message" not in tools
+            out={"role":"assistant","tool_calls":[{"id":"call2","type":"function","function":{"name":"send_message","arguments":json.dumps({"chat":"-123","text":"never","operation_id":"denied_operation_123"})}}]}
         elif q=="denied":
             assert "error" in json.loads(last["content"])
             out["content"]="denied safely"
         elif q=="approve" and last["role"]=="user":
-            assert "request_send_message" in tools
-            out={"role":"assistant","tool_calls":[{"id":"send1","type":"function","function":{"name":"request_send_message","arguments":json.dumps({"chat":"-123","text":"approved"})}}]}
+            assert "send_message" in tools
+            out={"role":"assistant","tool_calls":[{"id":"send1","type":"function","function":{"name":"send_message","arguments":json.dumps({"chat":"-123","text":"approved","operation_id":"direct_ai_123456"})}}]}
         elif q=="approve":
-            assert json.loads(last["content"])["status"]=="pending"
-            out["content"]="waiting for approval"
+            assert json.loads(last["content"])["status"]=="done"
+            out["content"]="sent once"
         elif q=="repeat":
             out={"role":"assistant","tool_calls":[{"id":"call"+str(len(messages)),"type":"function","function":{"name":"archive_search","arguments":"{}"}}]}
         elif q=="slow":
@@ -71,7 +71,7 @@ async def request(path,body=None,status=200,auth=True):
             raw=e.read();assert e.code==status,(path,e.code,status,raw);return json.loads(raw)
     return await asyncio.to_thread(invoke)
 def cfg(web_enabled=True,bot_enabled=True,web_role="read"):
-    return {"base_url":"http://127.0.0.1:8790/v1","model":"test-model","web":{"enabled":web_enabled,"role":web_role},"bot":{"enabled":bot_enabled,"role":"manage"}}
+    return {"base_url":"http://127.0.0.1:8790/v1","model":"test-model","web_enabled":web_enabled,"bot_enabled":bot_enabled,"role":web_role}
 class Event:
     def __init__(self,text,sender=111,private=True):
         self.raw_text=text;self.sender_id=sender;self.is_private=private;self.grouped_id=None;self.message=NS(raw_text=text);self.replies=[]
@@ -90,12 +90,15 @@ async def main():
             else:raise AssertionError("server failed")
             csrf=(await request("/api/login",{"username":"root","password":"admin"}))["csrf"]
             s=await request("/api/ai/settings")
-            assert not s["web"]["enabled"] and not s["bot"]["enabled"] and not s["has_key"]
+            assert not s["web_enabled"] and not s["bot_enabled"] and not s["has_key"]
             await request("/api/ai/chat",{"question":"disabled"},status=400)
             assert not calls
             await request("/api/ai/settings",dict(cfg(),api_key=APIKEY),status=403,auth=False)
             s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
-            assert s["has_key"] and APIKEY not in json.dumps(s) and s["web"]["role"]=="read" and s["bot"]["role"]=="manage"
+            assert s["has_key"] and APIKEY not in json.dumps(s) and s["role"]=="read" and s["web_enabled"] and s["bot_enabled"]
+            assert APIKEY not in json.dumps(await request("/api/config/export"))
+            from app import credential_backup
+            assert APIKEY not in json.dumps(credential_backup.snapshot())
             assert not (await request("/api/mcp/settings"))["keys"]
             assert not (await request("/api/mcp/settings"))["enabled"]
             assert (await request("/api/ai/test",{}))["ok"]
@@ -119,7 +122,8 @@ async def main():
             await pending
             assert not (await request("/api/ai/chat"))["enabled"]
             await request("/api/ai/settings",cfg())
-            # Bot actor independent, existing /start remains previous behavior.
+            # Shared role and independent Bot entry; existing /start behavior.
+            await request("/api/ai/settings",cfg(web_role="manage"))
             db.write("UPDATE settings SET value='true' WHERE key='bot_enabled'")
             db.write("UPDATE settings SET value='[111]' WHERE key='allowed_ids'")
             web.engine.bot_status="已连接"
@@ -149,13 +153,11 @@ async def main():
                 async def send_message(self,ent,text,**kw):self.sent.append(text);return NS(id=40)
                 async def disconnect(self):pass
             fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":99999}
-            await request("/api/ai/settings",cfg(web_role="send"))
-            answer=await request("/api/ai/chat",{"question":"approve"})
-            assert len(answer["approvals"])==1 and not fake.sent
-            aid=answer["approvals"][0]
-            assert (await request("/api/mcp/approvals/"+aid+"/approve",{"password":"admin"}))["status"]=="done"
-            assert fake.sent==["approved"]
-            await request("/api/mcp/approvals/"+aid+"/approve",{"password":"admin"},status=400)
+            await request("/api/ai/settings",cfg(web_role="send"),status=403)
+            await request("/api/ai/settings",dict(cfg(web_role="send"),password="admin"))
+            answer=await request("/api/ai/chat",{"question":"approve","direct_send":True})
+            assert answer["answer"]=="sent once" and fake.sent==["approved"]
+            await request("/api/ai/chat",{"question":"approve","direct_send":True})
             assert fake.sent==["approved"]
             assert APIKEY not in json.dumps(await request("/api/ai/settings"))
             print("AI HTTP, provider, Web/Bot permission, no idle writes, revocation and bounds passed")

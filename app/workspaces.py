@@ -75,7 +75,7 @@ def valid_folder(folder,uid):
 
 def upgrade_legacy_folder(wid):
     """One-time upgrade of the old 'user [ID]' fallback, before workers start.
-    Both directory trees are renamed without touching files; conflicts fail
+    Only the download directory is renamed; legacy TXT stays in place. Conflicts fail
     closed. If interrupted between mounts, retry can finish the remaining move.
     """
     row=get(wid)
@@ -86,7 +86,7 @@ def upgrade_legacy_folder(wid):
     if not valid_folder(old,row["user_id"]) or not valid_folder(new,row["user_id"]):raise WorkspaceError("账号目录异常")
     moves=[]
     try:
-        for base in base_paths():
+        for base in (base_paths()[1],):
             src,dst=checked_path(base,base/old),checked_path(base,base/new)
             if src.exists() and dst.exists():raise WorkspaceError("新旧账号目录同时存在，拒绝覆盖")
             if src.exists():
@@ -113,7 +113,7 @@ def _rename_paths(row,new,allow_partial=False):
     old=row["folder"];uid=row["user_id"]
     if old==new or not valid_folder(old,uid) or not valid_folder(new,uid):raise WorkspaceError("账号目录名称异常")
     pairs=[]
-    for base in base_paths():
+    for base in (base_paths()[1],):
         src,dst=checked_path(base,base/old),checked_path(base,base/new)
         if src.exists() and dst.exists():raise WorkspaceError("新目录已存在，未覆盖任何文件")
         if src.exists() and src.is_dir():pairs.append((src,dst))
@@ -122,7 +122,7 @@ def _rename_paths(row,new,allow_partial=False):
     return pairs
 
 def _complete_pending(row):
-    """Recoverable two-mount rename. Registry commits only after both moves."""
+    """Recoverable download-directory rename. Legacy TXT stays untouched."""
     new=row.get("folder_pending","")
     if not new:return
     pairs=_rename_paths(row,new,allow_partial=True)
@@ -147,7 +147,7 @@ def writes_allowed(wid):
     return bool(not row or not row.get("folder_pending"))
 
 def sync_folder(wid,db_mod,archives_mod,busy=False):
-    """Update the two roots without moving/copying individual files.
+    """Update only the download root without touching legacy archive files.
     Caller runs on the event loop, so a new download cannot begin between the
     busy check and the synchronous rename. File workers use the archive lock.
     """
@@ -161,7 +161,7 @@ def sync_folder(wid,db_mod,archives_mod,busy=False):
         _status(wid,"等待当前下载完成后同步目录")
         return folder_status(get(wid))
     if not archives_mod.LOCK.acquire(blocking=False):
-        _status(wid,"等待当前归档文件写入完成")
+        _status(wid,"等待当前存储操作完成")
         return folder_status(get(wid))
     try:
         row=get(wid)
@@ -175,15 +175,15 @@ def sync_folder(wid,db_mod,archives_mod,busy=False):
             _complete_pending(row)
         latest=get(wid)
         ar,dr=base_paths()
-        archives_mod.ROOT=ar/latest["folder"];db_mod.DOWNLOADS=dr/latest["folder"]
+        db_mod.DOWNLOADS=dr/latest["folder"]
         return folder_status(latest)
     except (OSError,WorkspaceError) as ex:
         latest=get(wid)
-        # Clear the journal only if both OLD roots are intact. If a crash or
+        # Clear the journal only if the old download root is intact. If a crash or
         # rollback left half a migration, keep the journal and block file writes.
         ar,dr=base_paths()
         old=row["folder"]
-        if latest and latest.get("folder_pending") and all((base/old).is_dir() and (base/old).resolve()==base/old for base in (ar,dr)):
+        if latest and latest.get("folder_pending") and all((base/old).is_dir() and (base/old).resolve()==base/old for base in (dr,)):
             main_db.write("UPDATE workspaces SET folder_pending='' WHERE id=? AND folder=?",(wid,old))
         message=str(ex) if isinstance(ex,WorkspaceError) else "目录改名失败，请检查挂载路径和权限"
         if get(wid).get("folder_pending"):message="目录改名尚未完成，已暂停文件写入："+message
@@ -210,14 +210,10 @@ def claim_bot(wid,token):
         if row and row["workspace"]!=wid:raise WorkspaceError("此机器人已分配给另一个工作空间，请使用不同的 Bot Token")
         c.execute("INSERT OR IGNORE INTO workspace_bots VALUES(?,?)",(bot_id,wid))
 
-_legacy_archive=Path(os.getenv("TG_HUB_DATA","/data"))/"archives"
-_default_archive=_legacy_archive if _legacy_archive.is_dir() else Path("/archives")
-
 def base_paths():
-    # New installations use the mounted archive root without extra environment
-    # variables. Older installations that never configured a mount still use
-    # their existing /data/archives; an explicit value always takes precedence.
-    return Path(os.getenv("TG_HUB_ARCHIVES",str(_default_archive))),Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
+    # The optional legacy archive path is retained as configuration only.
+    # DB-only archive never accesses this filesystem location.
+    return Path(os.getenv("TG_HUB_ARCHIVES","/archives")),Path(os.getenv("TG_HUB_DOWNLOADS","/downloads"))
 
 def locations(wid):
     a,d=base_paths()
@@ -227,7 +223,7 @@ def locations(wid):
 def prune_empty_pending(wid):
     """Only remove empty TG Hub staging directories, never files or unknown trees."""
     if wid==PRIMARY or not re.fullmatch(r"[0-9a-f]{16}",wid):return
-    for base,kinds in zip(base_paths(),(ARCHIVE_KINDS,DOWNLOAD_KINDS)):
+    for base,kinds in ((base_paths()[1],DOWNLOAD_KINDS),):
         parent=base/".pending";slot=parent/wid
         for p in (*(slot/k for k in kinds),slot,parent):
             try:
@@ -258,13 +254,13 @@ def move_storage(wid,db_mod,archives_mod):
     ar,dr=base_paths()
     newa,newd=ar/expected,dr/expected
     with archives_mod.LOCK:
-        if archives_mod.ROOT==newa and db_mod.DOWNLOADS==newd:
+        if db_mod.DOWNLOADS==newd:
             prune_empty_legacy_texts(newd)
             prune_empty_pending(wid)
             return
         moves=[]
         try:
-            for srcbase,dstbase,kinds in ((olda,newa,ARCHIVE_KINDS),(oldd,newd,DOWNLOAD_KINDS)):
+            for srcbase,dstbase,kinds in ((oldd,newd,DOWNLOAD_KINDS),):
                 dstbase.mkdir(mode=0o700,parents=True,exist_ok=True)
                 if dstbase.resolve()!=dstbase or srcbase.resolve()!=srcbase:raise WorkspaceError("目录不能使用符号链接")
                 for kind in kinds:
@@ -277,7 +273,7 @@ def move_storage(wid,db_mod,archives_mod):
                         if not src.is_dir():raise WorkspaceError("旧目录异常")
                         src.rename(dst);moves.append((dst,src))
                     elif kind!="texts":dst.mkdir(mode=0o700,exist_ok=True)
-            archives_mod.ROOT=newa;db_mod.DOWNLOADS=newd
+            db_mod.DOWNLOADS=newd
             prune_empty_legacy_texts(newd)
             prune_empty_pending(wid)
         except BaseException:
@@ -338,11 +334,9 @@ def purge(row,delete_downloads):
         if target.exists():raise WorkspaceError("保留下载目录已存在，拒绝覆盖")
         p.rename(target)
     if folder:
-        remove(ar,ar/folder)
         if delete_downloads:remove(dr,dr/folder)
         else:retain(dr,dr/folder)
     if wid==PRIMARY:
-        for kind in ARCHIVE_KINDS:remove(ar,ar/kind)
         for kind in DOWNLOAD_KINDS:
             if delete_downloads:remove(dr,dr/kind)
             else:retain(dr,dr/kind,kind)
@@ -363,7 +357,6 @@ def purge(row,delete_downloads):
         if backup.is_file() and not backup.is_symlink():backup.unlink()
         main_db.init(storage=False)
     else:
-        remove(ar,olda)
         if delete_downloads:remove(dr,oldd)
         else:retain(dr,oldd,"未登录下载")
         remove(main_db.DATA,main_db.DATA/"accounts"/wid)

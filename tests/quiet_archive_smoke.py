@@ -1,4 +1,4 @@
-"""No per-message INFO noise, single shared write interval, real projection summaries."""
+"""No per-message INFO noise, single shared write interval, real database commit summaries."""
 import asyncio,time
 from datetime import datetime,timedelta,timezone
 from unittest.mock import patch
@@ -35,15 +35,15 @@ async def run():
         assert not logs()
         db.save_settings({"archive_projection_minutes":1})
         assert not e.archive_projection_due(159) and e.archive_projection_due(160)
-        result=a.flush(100)
-        assert result==1 and result.changed_files==1 and result.message_count==3 and result.failed_files==0
+        result=a.flush()
+        assert result==3
         assert durable("archive_records")==3 and not db.pending_records
-        e._log_archive_projection(result)
-        assert len(logs())==1 and "涉及 3 条消息" in logs()[0]["detail"]
+        e._log_archive_commit(result)
+        assert len(logs())==1 and "保存 3 条消息" in logs()[0]["detail"]
         assert "private synthetic" not in logs()[0]["detail"]
         assert durable("events")==0 # ordinary summary still visible before commit
-        # No dirty files means no new successful log.
-        result=a.flush(100);e._log_archive_projection(result)
+        # No pending messages means no new successful log.
+        result=a.flush();e._log_archive_commit(result)
         assert len(logs())==1 and durable("events")==1
         # Real Telegram edit/deletion remains immediate; no per-message success log.
         assert not add(1,"edited",method="edit")
@@ -51,19 +51,18 @@ async def run():
         assert durable("archive_records")==2 and len(logs())==1
         assert add(4,"manual pending")
         result=await e.flush_archive_now()
-        assert result["ok"] and result["files_changed"]==1 and result["messages"]==3
+        assert result["ok"] and result["messages_written"]==1
         assert durable("archive_records")==3 and not db.pending_records
         assert len(logs())==2 and "立即归档完成" in logs()[-1]["detail"]
         result=await e.flush_archive_now()
-        assert result["ok"] and result["files_changed"]==0 and len(logs())==2
-        # Projection failures remain reported, never suppressed as normal noise.
+        assert result["ok"] and result["messages_written"]==0 and len(logs())==2
+        # DB failures preserve pending data and are reported, not suppressed.
         assert add(5,"retry pending")
-        with patch.object(a,"write_projection",side_effect=OSError("filesystem failure")):
-            failed=a.flush(100)
-            assert failed==0 and failed.failed_files==1
-            e._log_archive_projection(failed)
-        assert logs()[-1]["level"]=="warning" and "待重试" in logs()[-1]["detail"]
-        e._log_archive_projection(a.flush(100))
+        with patch.object(a,"commit_buffer",side_effect=OSError("synthetic DB failure")):
+            failed=await e.flush_archive_now()
+            assert not failed["ok"] and failed["messages_pending"]==1
+        assert logs()[-1]["level"]=="warning" and "未完成" in logs()[-1]["detail"]
+        e._log_archive_commit(a.flush())
         assert logs()[-1]["level"]=="info" and len(logs())==4
         # Pressure is the only autonomous early database flush.
         db.flush_pending()
@@ -78,4 +77,4 @@ async def run():
         assert a.pending()==0
     assert not db.pending_records and not db.pending_events
 asyncio.run(run())
-print("PASS quiet live archive: shared dynamic interval/pressure, immediate webpage, true projection summary/no-op, manual drain, warnings, edit/delete, graceful stop")
+print("PASS quiet live archive: shared dynamic interval/pressure, immediate webpage, DB commit summary/no-op, manual drain, warnings, edit/delete, graceful stop")

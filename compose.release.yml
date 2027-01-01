@@ -17,7 +17,6 @@ services:
     volumes:
       - "${TG_HUB_DATA_DIR:-./data}:/data"
       - "${TG_HUB_DOWNLOAD_DIR:-./downloads}:/downloads"
-      - "${TG_HUB_ARCHIVE_DIR:-./archives}:/archives"
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

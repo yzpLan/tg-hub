@@ -23,33 +23,9 @@ assert db.rows("SELECT value FROM settings WHERE key='io_qa_marker'")[0]["value"
 code="from app import db\nimport os\nwith db.runtime_wal():\n db.write('INSERT OR REPLACE INTO settings VALUES(?,?)',('io_qa_crash','1'))\n os._exit(0)\n"
 subprocess.run([sys.executable,"-c",code],check=True)
 assert db.rows("SELECT value FROM settings WHERE key='io_qa_crash'")[0]["value"]=="1"
-with tempfile.TemporaryDirectory(prefix="projection-smoke-") as tmp:
-    path=Path(tmp)/"day.txt"
-    old="x"*70000+"\n"
-    changed=old+"新消息\n"
-    with patch.object(archive_store,"log_text",lambda m,tz,include_date=False:m):
-        assert archive_store.write_projection(path,[old],None)=="rewrite"
-        inode=path.stat().st_ino
-        assert archive_store.write_projection(path,[old],None)=="unchanged"
-        assert path.stat().st_ino==inode
-        assert archive_store.write_projection(path,[old,"新消息\n"],None) in ("clone","rewrite")
-        assert path.read_text()==changed
-        with patch("fcntl.ioctl",side_effect=OSError("unsupported filesystem")):
-            assert archive_store.write_projection(path,[changed,"suffix\n"],None)=="rewrite"
-        assert path.read_text()==changed+"suffix\n"
-        assert archive_store.write_projection(path,["edited "+old],None)=="rewrite"
-        saved=path.read_bytes()
-        with patch.object(archive_store.os,"fsync",side_effect=OSError("synthetic failure")):
-            try:archive_store.write_projection(path,["edit again"],None)
-            except OSError:pass
-            else:raise AssertionError("failed fsync was not reported")
-        assert path.read_bytes()==saved
-        assert not list(Path(tmp).glob(".archive-*"))
-print("PASS: persistent idle WAL, FULL durability, crash replay, unchanged projection/CoW fallback, atomic failed write")
+print("PASS: persistent idle WAL, FULL durability and crash replay")
 
-# Candidate regression: authoritative counts and logs appear before TXT projection,
-# in-flight changes cannot be lost when a batch commits older file snapshots,
-# and a process crash after the message commit replays the durable dirty row.
+# DB-only batch concurrency, realtime counts and accepted local records.
 import asyncio
 import threading
 from datetime import datetime,timedelta,timezone
@@ -60,46 +36,20 @@ chat="-100700001001"
 gen=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
 stamp=datetime.now(timezone.utc)
 db.write("INSERT INTO sources(chat,title,enabled,archive_started_at,retention_days) VALUES(?,?,1,?,0)",(chat,"Synthetic QA source",gen))
-def source(ref=chat):
-    return next(r for r in store.source_rows() if r["chat"]==ref)
-def add(mid,text):
-    return store.put("live","",chat,"Synthetic QA source",mid,stamp+timedelta(seconds=mid),"QA",text,"texts",require_enabled=True,generation=gen,ingest_method="event")
-entered=threading.Event();release=threading.Event();errors=[]
-original=store.write_projection
-def stalled(*args,**kwargs):
-    entered.set()
-    assert release.wait(5),"projection test timed out"
-    return original(*args,**kwargs)
-def run_projection():
-    try:assert store.flush()==1
-    except BaseException as ex:errors.append(ex)
+def source(ref=chat):return next(r for r in store.source_rows() if r["chat"]==ref)
+def add(mid,text):return store.put("live","",chat,"Synthetic QA source",mid,stamp+timedelta(seconds=mid),"QA",text,"texts",require_enabled=True,generation=gen,ingest_method="event",replayable=True)
 with db.runtime_wal():
-    assert add(1,"first")
-    assert source()["live_count"]==1 and source()["live_files"]==0
-    assert store.pending()==1
-    with patch.object(store,"write_projection",stalled):
-        worker=threading.Thread(target=run_projection)
-        worker.start()
-        try:
-            assert entered.wait(5)
-            assert add(2,"second")
-            assert source()["live_count"]==2
-        finally:
-            release.set();worker.join(5)
-        assert not worker.is_alive() and not errors,errors
-    assert store.pending()==1, "new dirty generation was lost"
-    assert source()["live_count"]==2 and source()["live_files"]==1
-    assert store.flush()==1 and store.pending()==0
-    row=db.rows("SELECT * FROM archive_file_stats WHERE chat=?",(chat,))[0]
-    folder=db.rows("SELECT folder FROM archive_folders WHERE chat=?",(chat,))[0]["folder"]
-    path=store.file_path(row,folder)
-    assert "first" in path.read_text() and "second" in path.read_text()
-    assert db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"]==0
-code="from app import archive_store as s,db\nfrom datetime import datetime,timezone\nimport os\nwith db.runtime_wal():\n assert s.put('live','',"+repr(chat)+",'Synthetic QA source',3,datetime.now(timezone.utc),'QA','crash pending','texts',require_enabled=True,generation="+repr(gen)+",ingest_method='event')\n os._exit(0)\n"
-subprocess.run([sys.executable,"-c",code],check=True)
-assert source()["live_count"]==3 and store.pending()==1
-assert store.flush()==1 and "crash pending" in path.read_text()
-
+    assert add(1,"first") and source()["live_count"]==1 and store.pending()==1
+    assert not db.rows("SELECT * FROM archive_records",visible=False)
+    with patch.object(store,"commit_buffer",side_effect=OSError("synthetic failure")):
+        try:store.flush()
+        except OSError:pass
+        else:raise AssertionError("commit failure")
+    assert store.pending()==1 and source()["live_count"]==1
+    assert add(2,"second") and store.pending()==2
+    assert store.flush()==2 and not store.pending()
+    assert db.rows("SELECT body FROM archive_records ORDER BY mid")==[{"body":"first"},{"body":"second"}]
+    assert not store.ROOT.exists()
 # Live-only intake: no history request on restart, reconnect, permission
 # health or manual repair. Exact UTC-second boundary; old connection events
 # are ignored only for archive intake. Deferred health metadata is guarded
@@ -259,7 +209,7 @@ with patch.object(db,"conn",traced_conn),db.runtime_wal():
     verify_modes(lambda:db.finish("qa:normal-mode-test","sent"))
     verify_modes(lambda:db.enqueue("user",chat3,42,"files","qa.dat"))
     assert verify_modes(lambda:store.delete_live_message(chat3,2))==1
-    verify_modes(lambda:store.flush(100))
+    modes.clear();assert store.flush()==0 and not modes
     # A durable pending reply can be retried if its background enrichment
     # rolls back; it cannot create a new record.
     assert store.put("live","",chat3,"QA low write",5,datetime.now(timezone.utc),"QA","reply","texts",reply_id=999,reply_state="pending",require_enabled=True,generation=generation,ingest_method="event",replayable=True)
@@ -276,7 +226,7 @@ code="from app import archive_store as s,db\nfrom datetime import datetime,timez
 subprocess.run([sys.executable,"-c",code],check=True)
 assert store.has_live(chat3,99)
 assert not any("消息 #99" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE kind='archive'"))
-assert store.pending()>0 and store.flush(100)>0
+assert store.pending()==0 and store.has_live(chat3,99)
 
 # Exercise the actual manual and automatic health-check entry points with their
 # real transaction choices. The fake Telegram client never touches network.
@@ -323,16 +273,16 @@ async def interval_qa():
     async def sleep(seconds):
         try:ticks[0]=next(times)
         except StopIteration:raise asyncio.CancelledError
-    def projection(limit,**kwargs):
+    def projection(**kwargs):
         assert kwargs.get("durable") is False
         projected.append(ticks[0])
-        return 100 if ticks[0]==300 else 1
+        return 1
     fake_time=NS(monotonic=lambda:ticks[0])
     fake_asyncio=NS(to_thread=run_thread,sleep=sleep,CancelledError=asyncio.CancelledError)
-    with patch.object(m,"time",fake_time),patch.object(m,"asyncio",fake_asyncio),patch.object(store,"clean_retention",lambda **kwargs:0),patch.object(store,"refresh_file_presence",lambda:0),patch.object(store,"flush",projection):
+    with patch.object(m,"time",fake_time),patch.object(m,"asyncio",fake_asyncio),patch.object(store,"clean_retention",lambda **kwargs:0),patch.object(store,"flush",projection):
         try:await e.archive_projection_loop()
         except asyncio.CancelledError:pass
     assert m.ARCHIVE_PROJECTION_SECONDS==300
-    assert projected==[0,300,302,602],projected
+    assert projected==[0,300,601],projected
 asyncio.run(interval_qa())
-print("PASS: default selective WAL NORMAL, critical FULL paths, manual recovery, process crash replay, and five-minute TXT projection")
+print("PASS: default selective WAL NORMAL, critical FULL paths, manual recovery, process crash replay, and five-minute database commit")

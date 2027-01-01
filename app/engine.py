@@ -265,15 +265,9 @@ class Engine:
         if self.qr_task:await asyncio.gather(self.qr_task,return_exceptions=True)
         for cli in (self.user,self.bot):
             if cli:await cli.disconnect()
-        try:
-            # Graceful stop projects only local records. A remaining durable
-            # dirty key is safely replayed at next startup, without Telegram.
-            done=await asyncio.to_thread(archive_store.flush,500,settle_writeback=True,wait_lock=True)
-            self._log_archive_projection(done)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).warning("Local archive projection at shutdown did not complete")
-        finally:db.flush_pending(durable=True)
+        # Graceful shutdown drains accepted local records only. No history or
+        # filesystem projection, including when the legacy archive mount is absent.
+        db.flush_pending(durable=True)
     def state(self):
         return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None,"folder_sync":registry.folder_status(registry.get(db.WORKSPACE_ID))}
     def client(self,name,cfg):
@@ -331,7 +325,7 @@ class Engine:
             if self.busy and not registry.get(db.WORKSPACE_ID)["folder"]:raise registry.WorkspaceError("等待当前下载完成后绑定目录")
             registry.claim_user(db.WORKSPACE_ID,identity)
             row=registry.get(db.WORKSPACE_ID);ar,dr=registry.base_paths()
-            if not row.get("folder_pending") and (archive_store.ROOT!=ar/row["folder"] or db.DOWNLOADS!=dr/row["folder"]):
+            if not row.get("folder_pending") and db.DOWNLOADS!=dr/row["folder"]:
                 registry.move_storage(db.WORKSPACE_ID,db,archive_store)
         except (registry.WorkspaceError,OSError) as ex:raise UserError(str(ex) if isinstance(ex,registry.WorkspaceError) else "账号目录初始化失败，请检查挂载权限")
         self.identity_refresh_at=time.monotonic()+300
@@ -696,7 +690,7 @@ class Engine:
         return value if type(value) is int and 1<=value<=60 else ARCHIVE_PROJECTION_SECONDS//60
 
     def archive_projection_busy(self):
-        return self.archive_projection_lock.locked() or archive_store.LOCK.locked()
+        return self.archive_projection_lock.locked()
 
     def archive_projection_due(self,now):
         if self.archive_projection_busy():return False
@@ -706,73 +700,59 @@ class Engine:
         return now>=due
 
     @staticmethod
-    def _log_archive_projection(done):
-        files=getattr(done,"changed_files",0)
-        messages=getattr(done,"message_count",0)
-        failed=getattr(done,"failed_files",0)
-        if failed:db.log("archive",f"消息归档未完成：更新 {files} 个文件 · 涉及 {messages} 条消息 · {failed} 个文件待重试，请检查归档目录","warning")
-        elif files:db.log("archive",f"消息归档完成：更新 {files} 个文件 · 涉及 {messages} 条消息",replayable=True)
+    def _log_archive_commit(count):
+        if count:db.log("archive",f"消息归档完成：保存 {count} 条消息变更",replayable=True)
+
+    @staticmethod
+    def _archive_warning(detail):
+        # A failed batch must not be retried implicitly by writing its error.
+        # Only insert a FULL warning separately if no event ID is reserved in
+        # the ordinary buffer; otherwise the console preserves the diagnostic.
+        try:
+            with db.BUFFER_LOCK:
+                if db.pending_events:raise RuntimeError("buffered event IDs")
+                with db.conn() as c:db.log("archive",detail,"warning",connection=c)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("%s",detail)
 
     @staticmethod
     def _flush_archive_now():
-        # Snapshot just the current workspace's pending keys. Any messages
-        # received during this operation remain eligible for the next flush.
-        # The buffered implementation drains its accepted records in flush().
-        keys=lambda:{(r["scope"],r["batch"],r["chat"],r["day"]) for r in db.rows("SELECT scope,batch,chat,day FROM archive_dirty")}
-        before=keys()
-        done=archive_store.flush(max(100,len(before)),settle_writeback=True)
-        after=keys()
-        return {"files_written":int(done),"files_changed":getattr(done,"changed_files",0),"messages":getattr(done,"message_count",0),"files_pending":len(after),"ok":not bool(before&after) and not getattr(done,"failed_files",0)}
+        messages=archive_store.flush(durable=True)
+        return {"messages_written":messages,"messages_pending":archive_store.pending(),"ok":True}
 
     async def flush_archive_now(self):
         if self.archive_projection_busy():raise UserError("归档正在处理，请稍后重试")
         async with self.archive_projection_lock:
             try:result=await asyncio.to_thread(self._flush_archive_now)
-            except Exception:
-                # Avoid exposing raw filesystem paths or protected content.
-                result={"files_written":0,"files_changed":0,"messages":0,"files_pending":archive_store.pending(),"ok":False}
+            except Exception:result={"messages_written":0,"messages_pending":archive_store.pending(),"ok":False}
             if result["ok"]:
                 self.archive_projection_last=time.monotonic();self.archive_projection_retry_at=None
-                if result["files_changed"]:
-                    db.log("archive",f"立即归档完成：更新 {result['files_changed']} 个文件 · 涉及 {result['messages']} 条消息；仅同步本地已收消息")
-            else:
-                try:db.log("archive",f"立即归档未完成：已处理 {result['files_written']} 个文件，待处理 {result['files_pending']} 个；请检查归档目录或稍后重试","warning")
-                except Exception:
-                    import logging
-                    logging.getLogger(__name__).warning("Manual archive projection failed")
+                if result["messages_written"]:db.log("archive",f"立即归档完成：已持久保存 {result['messages_written']} 条消息变更；仅处理本地已收消息")
+            else:self._archive_warning("立即归档未完成：数据库写入异常，请稍后重试")
             return result
 
     async def archive_retention_tick(self,now=None):
         today=archive_store.retention_day(now)
         if getattr(self,"archive_retention_last_day",None)==today:return False
-        count=await asyncio.to_thread(archive_store.clean_retention,today=today)
+        await asyncio.to_thread(archive_store.clean_retention,today=today)
         self.archive_retention_last_day=today
-        # Real deletions create dirty projection work. Let it run now, rather
-        # than leave expired TXT until the next normal archive interval.
-        if count:self.archive_projection_retry_at=time.monotonic()
         return True
 
     async def archive_projection_loop(self):
-        next_file_check=0
+        # Keep the existing dynamic interval and pressure-trigger behavior.
+        # No file presence scans or derived projection jobs.
         while True:
             try:
                 await self.archive_retention_tick()
                 if self.archive_projection_due(time.monotonic()):
-                    # Recompute the deadline from the current global interval
-                    # on every tick so shortening or extending takes effect
-                    # without a restart. Explicit manual/history tasks flush now.
                     async with self.archive_projection_lock:
-                        done=await asyncio.to_thread(archive_store.flush,100,durable=False)
-                        self._log_archive_projection(done)
-                        self.archive_projection_last=time.monotonic()
-                        self.archive_projection_retry_at=self.archive_projection_last+2 if done>=100 else None
-                if time.monotonic()>=next_file_check:
-                    next_file_check=time.monotonic()+30
-                    await asyncio.to_thread(archive_store.refresh_file_presence)
+                        count=await asyncio.to_thread(archive_store.flush,durable=False)
+                        self._log_archive_commit(count)
+                        self.archive_projection_last=time.monotonic();self.archive_projection_retry_at=None
             except asyncio.CancelledError:raise
             except Exception as ex:
-                detail="归档目录不可用，请检查挂载或目录权限" if isinstance(ex,OSError) and str(ex)=="archive root unavailable" else diagnostic_reason(ex)
-                db.log("archive","归档维护异常："+detail+"（"+type(ex).__name__+"）","warning")
+                self._archive_warning("数据库归档维护异常："+diagnostic_reason(ex)+"（"+type(ex).__name__+"）")
             await asyncio.sleep(2)
     def _current_archive_source(self,src):
         rows=db.rows("SELECT * FROM sources WHERE chat=? AND enabled=1 AND archive_started_at=?",(src["chat"],src["archive_started_at"]))
@@ -1055,7 +1035,7 @@ class Engine:
                 if not actor:
                     await event.reply("此工作空间未启用机器人 AI。",parse_mode=None,link_preview=False);return
                 if not question:
-                    await event.reply("使用 /ai 问题 发起问答；查询结果可能发送给本账号配置的模型 API。/ai clear 清空会话；已授予指定目标的直接发送权限时，用 /ai send 明确发送请求。",parse_mode=None,link_preview=False);return
+                    await event.reply("使用 /ai 问题 发起问答；查询结果可能发送给本账号配置的模型 API。/ai clear 清空会话；消息发送权限开启时，用 /ai send 明确发送、转发或启用发送任务。",parse_mode=None,link_preview=False);return
                 try:
                     if question=="clear":
                         ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject);answer="已清空 AI 会话。"
@@ -1064,7 +1044,6 @@ class Engine:
                         if direct:question=question[5:].strip()
                         result=await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct)
                         answer=result["answer"]
-                        if result["approvals"]:answer+="\n\n待审批操作："+str(len(result["approvals"]))+" 项，请登录 TG Hub 系统设置查看。"
                 except ai_service.AIError as e:answer=str(e)
                 except Exception:answer="AI 问答未完成，请检查配置。"
                 current=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)

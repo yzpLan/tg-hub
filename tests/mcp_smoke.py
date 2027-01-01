@@ -36,7 +36,7 @@ try:
         except OSError:time.sleep(.1)
     else:raise AssertionError("server unavailable")
     csrf=req("/api/login",{"username":"root","password":"admin"})["csrf"]
-    assert req("/api/mcp/settings")=={"enabled":False,"keys":[],"approvals":[]}
+    assert req("/api/mcp/settings")=={"enabled":False,"keys":[]}
     key=req("/api/mcp/keys",{"name":"client","role":"read"})
     token=key["token"];kid=key["id"]
     assert token not in json.dumps(req("/api/mcp/settings"))
@@ -49,8 +49,8 @@ try:
     req("/mcp",{"jsonrpc":"2.0","method":"notifications/initialized"},token=token,code=202)
     req("/mcp",token=token,code=405)
     req("/mcp",{"jsonrpc":"2.0","id":1,"method":"ping"},token=token,origin="https://evil.example",code=403)
-    assert "archive_search" in names(token) and "request_send_message" not in names(token)
-    call(token,"request_send_message",{"chat":"-123","text":"test"},ok=False)
+    assert "archive_search" in names(token) and "send_message" not in names(token)
+    call(token,"send_message",{"chat":"-123","text":"test","operation_id":"test_operation_123"},ok=False)
     assert call(token,"archive_search")["total"]==0
     assert call(token,"list_chats")["total"]==0
     call(token,"system_status")
@@ -78,20 +78,19 @@ try:
     req(prefix+"/api/mcp/keys/"+kid+"/delete",{},code=400)
     req(prefix+"/mcp",{"jsonrpc":"2.0","id":1,"method":"ping"},token=token,code=404)
     # Granular ACL, stale discovery, rotation and deletion.
-    req("/api/mcp/keys/"+kid,{"name":"client","role":"send","enabled":True,"capabilities":["archive_read","message_send"]})
-    assert "request_send_message" in names(token) and "system_status" not in names(token)
+    highest={"name":"client","role":"send","enabled":True,"capabilities":["archive_read","message_send"]}
+    req("/api/mcp/keys/"+kid,highest,code=403)
+    req("/api/mcp/keys/"+kid,dict(highest,password="wrong"),code=403)
+    req("/api/mcp/keys/"+kid,dict(highest,password="admin"))
+    assert "send_message" in names(token) and "system_status" not in names(token)
     call(token,"system_status",ok=False)
     req("/api/mcp/keys/"+kid,{"name":"client","role":"read","enabled":True,"capabilities":["message_send"]},code=400)
-    actor=mcp_store.authenticate(token)
-    approval=mcp_store.create_approval(actor,"send",{"target":"-123","text":"test"})
-    aid=approval["id"];assert call(token,"approval_status",{"id":aid})["status"]=="pending"
-    req(prefix+"/api/mcp/approvals/"+aid+"/reject",{},code=400)
-    req("/api/mcp/approvals/"+aid+"/approve",{"password":"wrong"},code=403)
-    # No connected Telegram: approved request fails rather than sends.
-    assert req("/api/mcp/approvals/"+aid+"/approve",{"password":"admin"})["status"]=="failed"
-    req("/api/mcp/approvals/"+aid+"/approve",{"password":"admin"},code=400)
+    req("/api/mcp/keys/"+kid+"/rotate",{},code=400)
+    # Removed approval routes and no connected Telegram: no send.
+    req("/api/mcp/approvals/example/approve",{"password":"admin"},code=404)
+    call(token,"send_message",{"chat":"-123","text":"test","operation_id":"test_operation_123"},ok=False)
     req("/api/mcp/keys/"+kid,{"name":"client","role":"read","enabled":True})
-    assert "request_send_message" not in names(token)
+    assert "send_message" not in names(token)
     rotated=req("/api/mcp/keys/"+kid+"/rotate",{})["token"]
     rpc(token,"tools/list",code=401);names(rotated)
     req("/api/mcp/settings",{"enabled":False})

@@ -1,4 +1,4 @@
-"""Shared approval machinery checks internal entry role, subject, and independent MCP status."""
+"""Shared operation machinery checks internal entry role, subject, and independent MCP status."""
 import asyncio
 from datetime import datetime,timezone
 from types import SimpleNamespace as NS
@@ -8,8 +8,8 @@ assert not db.DB.exists()
 db.init()
 workspaces.claim_user("main",{"id":999,"name":"QA"})
 def cfg():
-    return {"base_url":"http://127.0.0.1:9999/v1","api_key":"test-only","model":"test","web":{"enabled":True,"role":"send"},"bot":{"enabled":True,"role":"send"}}
-ai_store.save("main",cfg())
+    return {"base_url":"http://127.0.0.1:9999/v1","api_key":"test-only","model":"test","web_enabled":True,"bot_enabled":True,"role":"send"}
+ai_store.save("main",cfg(),authorized_highest=True)
 token,_=db.new_session()
 subject=ai_store.web_subject(token)
 db.write("UPDATE settings SET value='true' WHERE key='bot_enabled'")
@@ -21,9 +21,9 @@ class Fake:
     async def send_message(self,ent,text,**kw):self.sent.append(text);return NS(id=42)
 fake=Fake();web.engine.user=fake;web.engine.user_identity={"id":999};web.engine.user_status="已连接"
 def actor(kind,sub):return ai_store.actor("main",kind,sub)
-def ctx(kind,sub):return mcp_tools.Context(web,lambda:actor(kind,sub),mcp_store.create_approval,mcp_store.approval_status)
-async def submit(kind,sub,text):
-    return await mcp_tools.execute(ctx(kind,sub),"request_send_message",{"chat":"-123","text":text})
+def ctx(kind,sub):return mcp_tools.Context(web,lambda:actor(kind,sub),direct_send=True)
+def reserve(kind,sub,text):
+    return mcp_store.reserve_direct(actor(kind,sub),"send",{"target":"-123","text":text},"test_operation_"+text.replace(" ","_"))["claim"]
 async def main():
     webactor=actor("web_ai",subject);botactor=actor("bot_ai","111")
     assert webactor["id"]!=botactor["id"] and not mcp_store.service_settings("main")["keys"]
@@ -31,32 +31,25 @@ async def main():
         try:action()
         except mcp_store.AccessError:pass
         else:raise AssertionError("internal key visible to MCP administration")
-    a=await submit("web_ai",subject,"web send")
-    assert not fake.sent
-    # Turning off external MCP does not affect independent AI entry or approvals.
+    c=reserve("web_ai",subject,"web send")
+    # External MCP status does not affect built-in AI.
     mcp_store.set_enabled("main",False)
-    assert mcp_store.approval_status(webactor,a["id"])["status"]=="pending"
-    claim=mcp_store.claim_approval("main",a["id"])
-    assert (await mcp_tools.execute_approval(web,claim))["status"]=="done" and fake.sent==["web send"]
-    a=await submit("bot_ai","111","bot send")
-    try:mcp_store.approval_status(actor("bot_ai","222"),a["id"])
+    assert (await mcp_tools.execute_operation(web,c))["status"]=="done" and fake.sent==["web send"]
+    c=reserve("bot_ai","111","bot send")
+    try:mcp_store.operation_status(actor("bot_ai","222"),c["id"])
     except mcp_store.AccessError:pass
-    else:raise AssertionError("another user accessed Bot approval")
-    c=mcp_store.claim_approval("main",a["id"])
+    else:raise AssertionError("another user accessed Bot operation")
     db.write("UPDATE settings SET value='[222]' WHERE key='allowed_ids'")
-    assert (await mcp_tools.execute_approval(web,c))["status"]=="failed" and len(fake.sent)==1
-    a=await submit("web_ai",subject,"logout send")
+    assert (await mcp_tools.execute_operation(web,c))["status"]=="failed" and len(fake.sent)==1
+    c=reserve("web_ai",subject,"logout send")
     db.logout(token)
-    try:mcp_store.claim_approval("main",a["id"])
-    except mcp_store.AccessError:pass
-    else:raise AssertionError("revoked Web session requested send")
+    assert (await mcp_tools.execute_operation(web,c))["status"]=="failed"
     token2,_=db.new_session();sub2=ai_store.web_subject(token2)
-    a=await submit("web_ai",sub2,"disabled send")
-    settings=cfg();settings["web"]={"enabled":False,"role":"send"}
-    ai_store.save("main",settings)
-    try:mcp_store.claim_approval("main",a["id"])
-    except mcp_store.AccessError:pass
-    else:raise AssertionError("disabled AI authorized send")
+    c=reserve("web_ai",sub2,"disabled send")
+    settings=cfg();settings["web_enabled"]=False
+    ai_store.save("main",settings,authorized_highest=True)
+    assert (await mcp_tools.execute_operation(web,c))["status"]=="failed"
+    assert actor("bot_ai","222")["role"]=="send" and actor("web_ai",sub2) is None
     assert len(fake.sent)==1
-    print("AI shared approval, internal-key isolation, Bot subject and Web logout revocation passed")
+    print("AI shared role, independent entry activation, internal-key isolation and live operation revocation passed")
 asyncio.run(main())

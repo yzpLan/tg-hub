@@ -51,7 +51,7 @@ async def run():
     with db.runtime_wal():
         await add(1,"old alpha")
         await add(2,"old beta")
-        assert a.flush()==1
+        assert a.flush()==2
         assert set(durable())=={1,2}
         await add(3,"new gamma")
         await edit(1,"edited alpha")
@@ -98,13 +98,13 @@ async def run():
             except OSError:pass
             else:raise AssertionError("write should fail")
             assert page()["total"]==3 and set(durable())=={1,2}
-        assert a.flush()==1
+        assert a.flush()==6
         stored=durable()
         assert set(stored)=={1,4,5} and stored[1]["body"]=="edited alpha" and stored[5]["reply_text"]=="remote quote synthetic"
         assert not db.pending_records
-        row=db.rows("SELECT * FROM archive_file_stats")[0];folder=db.rows("SELECT folder FROM archive_folders")[0]["folder"]
-        txt=a.file_path(row,folder).read_text()
-        assert "edited alpha" in txt and "remote quote synthetic" in txt and "old beta" not in txt and "new gamma" not in txt
+        exported=client.call("/api/messages/export",params={"format":"txt"},raw=True)
+        assert "edited alpha" in exported and "remote quote synthetic" in exported and "old beta" not in exported and "new gamma" not in exported
+        assert not a.ROOT.exists()
         # Pending edit of durable row, then explicit clear must drain and apply
         # FULL deletion; no stale pending reply/old event can recreate it.
         await edit(1,"manual clear target")

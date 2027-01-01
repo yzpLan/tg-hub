@@ -100,7 +100,7 @@ async def user_error(request,e):
     if request.method=="POST":
         route=getattr(request.scope.get("route"),"path","")
         kind=next((k for prefix,k in (("/api/sources","archive"),("/api/backfill","archive"),("/api/archive","archive"),("/api/download","download"),("/api/jobs","download"),("/api/rules","forward"),("/api/schedules","schedule"),("/api/account","account"),("/api/settings","config"),("/api/maintenance","maintenance")) if route.startswith(prefix)),None)
-        if kind and route not in ("/api/download/inspect","/api/jobs/{jid}"):
+        if kind and route not in ("/api/download/inspect","/api/jobs/{jid}","/api/archive/flush-now"):
             try:db.log(kind,f"操作未完成 {route}：{e}","warning")
             except Exception:pass
     return JSONResponse({"detail":str(e)},status_code=400)
@@ -179,7 +179,7 @@ async def save_admin_profile(body:ProfileChange,request:Request,csrf=Depends(aut
         r=JSONResponse(result);r.delete_cookie("tghub_session",path="/");return r
     return {**result,**await admin_profile(csrf)}
 def public_config():
-    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None);cfg.pop("archive_file_stats_v1",None);cfg.pop("log_maintenance_last_day",None)
+    cfg=db.settings();cfg.pop("password_hash",None);cfg.pop("admin_avatar",None);cfg.pop("archive_enabled",None);cfg.pop("retention_days",None);cfg.pop("archive_schema_v2",None);cfg.pop("archive_file_stats_v1",None);cfg.pop("archive_db_only_v1",None);cfg.pop("log_maintenance_last_day",None)
     for key in ("api_hash","bot_token","proxy"):
         cfg[key+"_configured"]=bool(cfg.pop(key,None))
     return cfg
@@ -314,12 +314,10 @@ class Toggle(BaseModel):enabled:bool
 class RemoveSource(BaseModel):erase:bool=False
 @app.get("/api/archive/info")
 async def archive_info(check:bool=False,csrf=Depends(auth)):
-    if check:
-        try:await asyncio.to_thread(archive_store.refresh_file_presence)
-        except (OSError,ValueError):pass
+    # The legacy check parameter is accepted but never accesses TXT files.
     return archive_metadata()
 def archive_metadata():
-    return {"directory":str(archive_store.ROOT),"default_retention":archive_store.default_days(),"pending_files":archive_store.pending(),"projection_minutes":engine.archive_projection_minutes(),"projection_busy":engine.archive_projection_busy(),"missing_files":archive_store.missing_count(),"connected":engine.user_status=="已连接"}
+    return {"storage":"database","legacy_txt_preserved":True,"default_retention":archive_store.default_days(),"pending_messages":archive_store.pending(),"projection_minutes":engine.archive_projection_minutes(),"projection_busy":engine.archive_projection_busy(),"connected":engine.user_status=="已连接"}
 @app.post("/api/archive/flush-now")
 async def archive_flush_now(csrf=Depends(auth)):
     # Deliberately independent of Telegram connection and history sync.
@@ -329,30 +327,11 @@ class ClearLive(BaseModel):
     chat:str=Field(min_length=1,max_length=150)
     start:date|None=None
     end:date|None=None
-class FileReconcile(BaseModel):
-    scope:str
-    batch:str=Field(default="",max_length=100)
-    chat:str=Field(min_length=1,max_length=150)
-    day:date
-    count:int=Field(ge=1)
-    action:str
 @app.post("/api/archive/clear-live")
 async def clear_live(body:ClearLive,csrf=Depends(auth)):
     if body.start and body.end and body.start>body.end:raise UserError("开始日期不能晚于结束日期")
     n=await asyncio.to_thread(archive_store.clear_live,body.chat,str(body.start or ""),str(body.end or ""))
-    await asyncio.to_thread(archive_store.flush,500)
-    return {"deleted_records":n,"files_pending":archive_store.pending()}
-@app.get("/api/archive/check-files")
-async def archive_check_files(csrf=Depends(auth)):
-    try:return await asyncio.to_thread(archive_store.check_files)
-    except (OSError,ValueError):raise UserError("归档目录不可用或路径异常，请检查 Compose 挂载")
-@app.post("/api/archive/reconcile-file")
-async def archive_reconcile_file(body:FileReconcile,csrf=Depends(auth)):
-    try:n=await asyncio.to_thread(archive_store.reconcile_file,body.scope,body.batch,body.chat,str(body.day),body.count,body.action)
-    except (OSError,ValueError):raise UserError("归档目录不可用或请求无效")
-    if n is None:raise UserError("文件状态已变化，请重新检查")
-    await asyncio.to_thread(archive_store.flush,100)
-    return {"deleted_records":n,"files_pending":archive_store.pending()}
+    return {"deleted_records":n}
 def source_snapshot():
     rows=archive_store.source_rows()
     for r in rows:
@@ -415,7 +394,6 @@ async def source_edit(chat:str,body:SourceEdit,csrf=Depends(auth)):
     if not body.title.strip():raise UserError("显示名称不能为空")
     if not db.write("UPDATE sources SET title=?,keyword=?,retention_days=? WHERE chat=?",(body.title.strip(),body.keyword,body.retention_days,chat)):raise UserError("来源不存在")
     await asyncio.to_thread(archive_store.clean_retention)
-    await asyncio.to_thread(archive_store.flush,100)
     db.log("archive",f"来源设置已保存：{body.title.strip()} ({chat})，保留 {body.retention_days} 天")
     return {"ok":True}
 @app.post("/api/sources/{chat}/toggle")
@@ -445,7 +423,6 @@ async def source_remove(chat:str,body:RemoveSource,csrf=Depends(auth)):
     n=archive_store.remove_source(chat,body.erase)
     if n is None:raise UserError("来源不存在")
     if n=="busy":raise UserError("此会话有正在运行的历史任务，请完成后再清理")
-    if body.erase:await asyncio.to_thread(archive_store.flush,500)
     db.log("archive",f"来源已移除：{before[0]['title'] if before else chat} ({chat})，{'清理本地记录 '+str(n)+' 条' if body.erase else '保留已有归档'}")
     return {"ok":True,"deleted_records":n}
 class SourceBatch(BaseModel):
@@ -479,7 +456,6 @@ async def batch_sources(body:SourceBatch,csrf=Depends(auth)):
         except UserError as ex:results.append({"chat":chat,"ok":False,"error":str(ex)})
         except Exception as ex:results.append({"chat":chat,"ok":False,"error":"操作失败："+type(ex).__name__})
     if body.action=="retention":await asyncio.to_thread(archive_store.clean_retention)
-    if body.action in ("retention","clear","remove"):await asyncio.to_thread(archive_store.flush,500)
     success=sum(x["ok"] for x in results);failed=len(results)-success
     labels={"enable":"开启","pause":"暂停","retention":"设置保留期","clear":"清理实时归档","remove":"移除"}
     db.log("archive",f"批量{labels[body.action]}来源：成功 {success}，失败 {failed}","warning" if failed else "info")
@@ -556,11 +532,8 @@ async def launch_history(task):
             last=p["scanned"]
     try:
         result.update(await engine.backfill(task,progress))
-        for _ in range(10):
-            if not archive_store.pending(jid):break
-            if not await asyncio.to_thread(archive_store.flush,100,jid):break
         archive_store.update_task(jid,result,"complete")
-        db.log("archive",f"{label} 完成：扫描 {result.get('scanned',0)} 条，新增 {result.get('new',0)}，已存在 {result.get('existing',0)}；待写文件 {archive_store.pending(jid)}")
+        db.log("archive",f"{label} 完成：扫描 {result.get('scanned',0)} 条，新增 {result.get('new',0)}，已存在 {result.get('existing',0)}")
     except asyncio.CancelledError:
         archive_store.update_task(jid,result,"interrupted","同步已中断，可重新同步");db.log("archive",f"{label} 中断，可重新同步","warning");raise
     except Exception as ex:
@@ -588,10 +561,8 @@ async def backfill_status(csrf=Depends(auth),include_task:str=""):
     if include_task and not any(r["id"]==include_task for r in rows):
         task=archive_store.task(include_task)
         if task:rows.append(task)
-    pending={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_dirty WHERE scope='history' GROUP BY batch")}
     stored={r["batch"]:r["n"] for r in db.rows("SELECT batch,count(*) n FROM archive_records WHERE scope='history' AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) GROUP BY batch")}
     for row in rows:
-        row["files_pending"]=pending.get(row["id"],0)
         row["stored_count"]=stored.get(row["id"],0)
     return rows
 @app.get("/api/backfill/list")
@@ -603,8 +574,6 @@ async def history_retry(jid:str,csrf=Depends(auth)):
     if history_active:raise UserError("已有历史同步任务运行")
     engine.require_user()
     if jid.startswith("legacy-"):raise UserError("旧版导入任务请通过新的历史同步重新读取")
-    try:await asyncio.to_thread(archive_store.refresh_file_presence)
-    except (OSError,ValueError):raise UserError("归档目录不可用")
     if history_active:raise UserError("已有历史同步任务运行")
     task=archive_store.retry_task(jid)
     if not task:raise UserError("任务不存在或正在运行")
@@ -615,9 +584,8 @@ async def history_delete(jid:str,csrf=Depends(auth)):
     n=archive_store.delete_task(jid)
     if n is None:raise UserError("任务不存在")
     if n=="busy":raise UserError("正在同步的任务不能删除")
-    await asyncio.to_thread(archive_store.flush,500,jid)
     db.log("archive",f"历史任务已删除 {jid[:12]}，移除记录 {n} 条")
-    return {"ok":True,"deleted_records":n,"files_pending":archive_store.pending(jid)}
+    return {"ok":True,"deleted_records":n}
 class Link(BaseModel):url:str=Field(min_length=1,max_length=4096)
 @app.get("/api/download/engines")
 async def download_engines(csrf=Depends(auth)):
@@ -894,7 +862,6 @@ async def clear_local_messages(body:LocalClear,request:Request,csrf=Depends(auth
     if not body.confirm:raise UserError("请确认清空当前工作空间聊天归档")
     async with backup_lock:
         creds=await verify_backup_admin(body,request,maintenance=True)
-        if not registry.writes_allowed(db.WORKSPACE_ID):raise UserError("工作空间目录正在同步，请稍后操作")
         async with engine.archive_health_lock:
             recheck_backup_admin(creds,request)
             if history_active:raise UserError("历史同步正在运行，请等待完成后再清空")
@@ -902,8 +869,6 @@ async def clear_local_messages(body:LocalClear,request:Request,csrf=Depends(auth
             except ValueError as e:raise UserError(str(e))
             # Clear transient backoff state from the previous source generation.
             engine.archive_retry.clear();engine.archive_failures.clear();engine.archive_manual_at.clear()
-        await asyncio.to_thread(archive_store.flush,500)
-        result["files_pending"]=archive_store.pending()
         db.log("archive",f"清空本地历史消息 · 实时归档 {result['live']} 条 · 历史同步 {result['history']} 条 · 历史任务 {result['tasks']} 个")
         return result
 
@@ -1028,16 +993,15 @@ class MCPKeyInput(BaseModel):
     name:str=Field(min_length=1,max_length=60)
     role:Literal["read","manage","send"]="read"
     capabilities:list[str]|None=Field(default=None,max_length=10)
+    password:str|None=Field(default=None,max_length=4096)
 class MCPKeyEdit(MCPKeyInput):
     enabled:bool=True
-class MCPApprove(BaseModel):
+class MCPPassword(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    password:str=Field(min_length=1,max_length=4096)
-class StandingGrant(MCPApprove):
-    targets:list[str]=Field(max_length=20)
+    password:str|None=Field(default=None,max_length=4096)
 
-def mcp_admin(fn,*args):
-    try:return fn(*args)
+def mcp_admin(fn,*args,**kwargs):
+    try:return fn(*args,**kwargs)
     except mcp_store.AccessError as e:raise HTTPException(400,str(e)) from None
 
 @app.get("/api/mcp/settings")
@@ -1049,16 +1013,19 @@ async def mcp_set_enabled(body:MCPEnabled,csrf=Depends(auth)):
     return mcp_admin(mcp_store.set_enabled,db.WORKSPACE_ID,body.enabled)
 
 @app.post("/api/mcp/keys")
-async def mcp_create(body:MCPKeyInput,csrf=Depends(auth)):
-    return mcp_admin(mcp_store.create_key,db.WORKSPACE_ID,body.name,body.role,body.capabilities)
+async def mcp_create(body:MCPKeyInput,request:Request,csrf=Depends(auth)):
+    if body.role=="send":await verify_mcp_admin(request,body.password or "")
+    return mcp_admin(mcp_store.create_key,db.WORKSPACE_ID,body.name,body.role,body.capabilities,authorized_highest=body.role=="send")
 
 @app.post("/api/mcp/keys/{kid}")
-async def mcp_update(kid:str,body:MCPKeyEdit,csrf=Depends(auth)):
-    return mcp_admin(mcp_store.update_key,db.WORKSPACE_ID,kid,body.name,body.role,body.enabled,body.capabilities)
+async def mcp_update(kid:str,body:MCPKeyEdit,request:Request,csrf=Depends(auth)):
+    if body.role=="send":await verify_mcp_admin(request,body.password or "")
+    return mcp_admin(mcp_store.update_key,db.WORKSPACE_ID,kid,body.name,body.role,body.enabled,body.capabilities,authorized_highest=body.role=="send")
 
 @app.post("/api/mcp/keys/{kid}/rotate")
-async def mcp_rotate(kid:str,csrf=Depends(auth)):
-    return mcp_admin(mcp_store.rotate_key,db.WORKSPACE_ID,kid)
+async def mcp_rotate(kid:str,request:Request,body:MCPPassword=MCPPassword(),csrf=Depends(auth)):
+    if body.password:await verify_mcp_admin(request,body.password)
+    return mcp_admin(mcp_store.rotate_key,db.WORKSPACE_ID,kid,authorized_highest=bool(body.password))
 
 @app.post("/api/mcp/keys/{kid}/delete")
 async def mcp_delete(kid:str,csrf=Depends(auth)):
@@ -1075,44 +1042,19 @@ async def verify_mcp_admin(request,password):
     if not shared_db.session(request.cookies.get("tghub_session","")):raise HTTPException(401,"请重新登录")
     _mcp_password_attempts.pop(addr,None)
 
-@app.post("/api/mcp/keys/{kid}/standing")
-async def mcp_standing(kid:str,body:StandingGrant,request:Request,csrf=Depends(auth)):
-    await verify_mcp_admin(request,body.password)
-    return mcp_admin(mcp_store.set_standing,db.WORKSPACE_ID,"mcp",kid,body.targets)
-
-@app.post("/api/ai/standing/{kind}")
-async def ai_standing(kind:Literal["web_ai","bot_ai"],body:StandingGrant,request:Request,csrf=Depends(auth)):
-    await verify_mcp_admin(request,body.password)
-    return mcp_admin(mcp_store.set_standing,db.WORKSPACE_ID,kind,"",body.targets)
-
-@app.post("/api/mcp/approvals/{aid}/approve")
-async def mcp_approve(aid:str,body:MCPApprove,request:Request,csrf=Depends(auth)):
-    import sys
-    from app.mcp_tools import execute_approval
-    await verify_mcp_admin(request,body.password)
-    claim=mcp_admin(mcp_store.claim_approval,db.WORKSPACE_ID,aid)
-    return await execute_approval(sys.modules[__name__],claim)
-
-@app.post("/api/mcp/approvals/{aid}/reject")
-async def mcp_reject(aid:str,csrf=Depends(auth)):
-    return mcp_admin(mcp_store.reject_approval,db.WORKSPACE_ID,aid)
-
-
 # Built-in optional AI; separate provider and permissions for each workspace.
 from app import ai_store,ai_service
-class AIRole(BaseModel):
-    model_config=ConfigDict(extra="forbid",strict=True)
-    enabled:bool=False
-    role:Literal["read","manage","send"]="read"
-    capabilities:list[str]|None=Field(default=None,max_length=10)
 class AISettingsInput(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     base_url:str=Field(default="",max_length=512)
     model:str=Field(default="",max_length=200)
     api_key:str|None=Field(default=None,max_length=2048)
     clear_key:bool=False
-    web:AIRole
-    bot:AIRole
+    web_enabled:bool=False
+    bot_enabled:bool=False
+    role:Literal["read","manage","send"]="read"
+    capabilities:list[str]|None=Field(default=None,max_length=10)
+    password:str|None=Field(default=None,max_length=4096)
 class AIQuestion(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     question:str=Field(min_length=1,max_length=3000)
@@ -1123,8 +1065,9 @@ async def ai_settings(csrf=Depends(auth)):
     return mcp_admin(ai_store.settings,db.WORKSPACE_ID)
 
 @app.post("/api/ai/settings")
-async def ai_settings_save(body:AISettingsInput,csrf=Depends(auth)):
-    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump())
+async def ai_settings_save(body:AISettingsInput,request:Request,csrf=Depends(auth)):
+    if body.role=="send":await verify_mcp_admin(request,body.password or "")
+    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump(exclude={"password"}),authorized_highest=body.role=="send")
 
 @app.post("/api/ai/test")
 async def ai_test(csrf=Depends(auth)):

@@ -8,9 +8,9 @@ assert not db.DB.exists()
 db.init()
 workspaces.claim_user("main",{"id":999900,"username":"synthetic","name":"QA"})
 mcp_store.set_enabled("main",True)
-key=mcp_store.create_key("main","test","send")
+key=mcp_store.create_key("main","test","send",authorized_highest=True)
 token=key["token"]
-ctx=mcp_tools.Context(web,lambda:mcp_store.authenticate(token),mcp_store.create_approval,mcp_store.approval_status)
+ctx=mcp_tools.Context(web,lambda:mcp_store.authenticate(token),direct_send=True)
 stamp=datetime.now(timezone.utc)
 def chat(uid,protected=False):
     return types.Chat(id=uid,title="QA group",photo=types.ChatPhotoEmpty(),participants_count=2,date=stamp,version=1,noforwards=protected)
@@ -59,7 +59,7 @@ async def main():
     assert x["target"]["attachments"][0]["kind"]=="photos" and x["reply_parent"]["message_id"]==1
     x=await call("telegram_message_replies",{"chat":"-123","message_id":1})
     assert [r["message_id"] for r in x["items"]]==[2]
-    mcp_store.update_key("main",key["id"],capabilities=sorted(mcp_store.SEND_CAPS|{"private_read"}))
+    mcp_store.update_key("main",key["id"],capabilities=sorted(mcp_store.SEND_CAPS|{"private_read"}),authorized_highest=True)
     x=await call("telegram_search",{"query":"QA"})
     assert any(r["chat"]=="456" for r in x["items"])
     h=fake.history
@@ -86,28 +86,23 @@ async def main():
     assert (await call("downloads_list"))["total"]==1
     s=await call("automation_save_schedule",{"name":"one","target":"-124","message":"test","cron":"0 10 * * *"})
     assert not s["enabled"] and not fake.sent
-    a=await call("request_enable_automation",{"id":s["id"],"kind":"schedule"})
-    assert not db.rows("SELECT enabled FROM schedules")[0]["enabled"]
-    assert (await mcp_tools.execute_approval(web,mcp_store.claim_approval("main",a["id"])))["status"]=="done"
-    assert db.rows("SELECT enabled FROM schedules")[0]["enabled"]
-    a=await call("request_send_message",{"chat":"-124","text":"approved text"})
-    assert not fake.sent
-    claim=mcp_store.claim_approval("main",a["id"])
-    assert (await mcp_tools.execute_approval(web,claim))["status"]=="done"
-    assert fake.sent==[(-124,"approved text")]
-    assert (await mcp_tools.execute_approval(web,claim))["status"]=="failed" and len(fake.sent)==1
-    a=await call("request_forward_message",{"chat":"-123","message_id":2,"target":"-124"})
-    fake.msgs[-123,2].raw_text="changed after preview"
-    assert (await mcp_tools.execute_approval(web,mcp_store.claim_approval("main",a["id"])))["status"]=="failed"
-    assert len(fake.sent)==1
-    a=await call("request_forward_message",{"chat":"-123","message_id":2,"target":"-124"})
-    assert (await mcp_tools.execute_approval(web,mcp_store.claim_approval("main",a["id"])))["status"]=="done"
-    assert len(fake.sent)==2
-    await call("request_forward_message",{"chat":"-125","message_id":1,"target":"-124"},False)
-    # A key revoked after claim cannot execute.
-    a=await call("request_send_message",{"chat":"-124","text":"never"})
-    c=mcp_store.claim_approval("main",a["id"])
+    a=await call("enable_automation",{"id":s["id"],"kind":"schedule","operation_id":"enable_automation_123"})
+    assert a["status"]=="done" and db.rows("SELECT enabled FROM schedules")[0]["enabled"]
+    assert (await call("enable_automation",{"id":s["id"],"kind":"schedule","operation_id":"enable_automation_123"}))["status"]=="done"
+    args={"chat":"-124","text":"direct text","operation_id":"direct_send_123456"}
+    a=await call("send_message",args)
+    assert a["status"]=="done" and fake.sent==[(-124,"direct text")]
+    assert (await call("send_message",args))["status"]=="done" and len(fake.sent)==1
+    # A forward source edit after reservation prevents sending.
+    msg=fake.msgs[-123,2]
+    c=mcp_store.reserve_direct(mcp_store.authenticate(token),"forward",{"source":"-123","target":"-124","message":{"message_id":2},"fingerprint":mcp_tools.fingerprint(msg)},"forward_stale_123")["claim"]
+    msg.raw_text="changed after preview"
+    assert (await mcp_tools.execute_operation(web,c))["status"]=="failed" and len(fake.sent)==1
+    a=await call("forward_message",{"chat":"-123","message_id":2,"target":"-124","operation_id":"forward_direct_123"})
+    assert a["status"]=="done" and len(fake.sent)==2
+    await call("forward_message",{"chat":"-125","message_id":1,"target":"-124","operation_id":"forward_protect_123"},False)
+    c=mcp_store.reserve_direct(mcp_store.authenticate(token),"send",{"target":"-124","text":"never"},"revoked_send_123")["claim"]
     mcp_store.update_key("main",key["id"],role="read")
-    assert (await mcp_tools.execute_approval(web,c))["status"]=="failed" and len(fake.sent)==2
+    assert (await mcp_tools.execute_operation(web,c))["status"]=="failed" and len(fake.sent)==2
     print("MCP fake Telegram tool smoke passed")
 asyncio.run(main())

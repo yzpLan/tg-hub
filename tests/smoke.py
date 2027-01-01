@@ -118,7 +118,7 @@ try:
     assert b"function navigate" in request("/static/app.js")
     assert b"function archiveSources" in request("/static/archive.js")
     assert json.loads(request("/api/archive/info"))["default_retention"]==9
-    assert "missing_files" in json.loads(request("/api/archive/source-state"))["meta"]
+    assert json.loads(request("/api/archive/source-state"))["meta"]["storage"]=="database"
     # Streaming state sends a snapshot immediately; opening without login is still forbidden.
     with opener.open(base+"/api/archive/source-events",timeout=4) as stream:
         assert stream.headers.get("X-Accel-Buffering")=="no"
@@ -126,7 +126,7 @@ try:
         assert b"data: " in stream.readline()
     assert json.loads(request("/api/messages/search?scope=live"))["total"]==1
     request("/api/archive/clear-live",{"chat":"-100123"},code=403)
-    assert json.loads(request("/api/archive/check-files"))["total"]==0
+    request("/api/archive/check-files",code=404)
     # Clear a non-matching date, then a specific source. The destructive APIs
     # are authenticated and do not touch unrelated data.
     assert json.loads(request("/api/archive/clear-live",{"chat":"-100123","start":"1900-01-01","end":"1900-01-01"},csrf=c))["deleted_records"]==0

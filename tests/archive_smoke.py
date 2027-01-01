@@ -41,13 +41,13 @@ async def main():
     assert result["skipped_restricted"]==1 and result["skipped_keyword"]==1
     store.update_task(task["id"],result,"complete")
     assert store.task(task["id"])["status"]=="complete"
-    store.flush(100)
+    store.flush()
     found,created=store.create_task_once(chat,"测试频道","alpha","2026-12-30","2026-12-30",5000)
     assert not created and found["id"]==task["id"]
     assert len(store.tasks())==1
-    files=list((store.ROOT/"history").rglob("*.txt"));assert len(files)==1
-    data=files[0].read_text();assert "alpha end" in data and "alpha start" in data and "alpha protected" not in data
-    assert "https://t.me/c/123/6" in data
+    assert not store.ROOT.exists()
+    data="".join(store.log_text(x,store.zone()) for x in query_messages(chat,scope="history",task=task["id"]))
+    assert "alpha end" in data and "alpha start" in data and "alpha protected" not in data and "https://t.me/c/123/6" in data
     items=query_messages(chat,"","2026-12-30","2026-12-30")
     assert {m["mid"] for m in items}=={3,6}
     asc=query_messages(chat,scope="history",sort="asc");assert [m["mid"] for m in asc]==[3,6]
@@ -70,18 +70,14 @@ async def main():
     old=stamp-timedelta(days=8)
     store.put("live","",chat,"测试频道",101,old,"123","expired live","texts")
     store.put("history",another["id"],chat,"测试频道",101,old,"123","retained history","texts")
-    store.flush(100)
+    store.flush()
     assert store.clean_retention()==1
-    store.flush(100)
+    store.flush()
     assert query_message_page(chat,scope="live")["total"]==1
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
-    sibling_files=[x for x in (store.ROOT/"history").rglob("*.txt") if another["id"] in str(x)]
-    assert sibling_files and all(x.is_file() for x in sibling_files)
     assert store.delete_task(task["id"])==2
-    store.flush(100)
-    assert all(x.is_file() for x in sibling_files)
-    assert store.source_rows()[0]["live_count"]==1 and store.source_rows()[0]["live_files"]==1
-    assert not any(task["id"] in str(x) for x in (store.ROOT/"history").rglob("*.txt"))
+    assert store.source_rows()[0]["live_count"]==1
+    assert not store.ROOT.exists()
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
     assert query_message_page(chat,scope="live")["total"]==1
     # Both directions must be inserted directly by the event handler. Outgoing
@@ -125,7 +121,7 @@ async def main():
     assert monotonic()-begin<.5
     row=query_messages(event_chat,q="remote reply")[0]
     assert row["reply_state"]=="pending" and not entered.is_set()
-    store.flush(100)
+    store.flush()
     assert "正在补齐" in store.reply_line(row)
     db.init() # durable pending state survives a restart
     assert len(store.pending_replies())==1
@@ -153,23 +149,15 @@ async def main():
     assert not store.finish_reply(job,"resolved","name","must not restore")
     assert not query_messages(event_chat)
 
-    store.flush(100)
-    # A missing clean TXT is diagnosed without implicit deletion. Regenerate and verify,
-    # then explicitly purge a live day; catch-up replay cannot restore a manual deletion.
-    live_file=next((store.ROOT/"live").rglob("*.txt"))
+    store.flush()
+    # Legacy TXT presence/content is never consulted or modified. Only explicit
+    # database clear removes the selected live record and suppresses replay.
+    live_file=store.ROOT/"old.txt";live_file.parent.mkdir(parents=True,exist_ok=True);live_file.write_text("legacy snapshot")
+    assert store.source_rows()[0]["live_count"]==1
     live_file.unlink()
-    assert store.refresh_file_presence()==1 and store.missing_count()==1
-    assert store.source_rows()[0]["live_count"]==0
-    missing=store.check_files()["missing"];assert len(missing)==1 and missing[0]["scope"]=="live"
-    assert query_message_page(chat,scope="live")["total"]==0
-    r=missing[0];args=[r[k] for k in ("scope","batch","chat","day","count")]
-    assert store.reconcile_file(*args,"regenerate")==0
-    assert store.check_files()["total"]==0 # still pending, not missing
-    store.flush(100);assert live_file.exists()
-    assert store.source_rows()[0]["live_count"]==1 and store.missing_count()==0
-    assert store.reconcile_file(*args,"delete") is None # stale check must not delete
-    live_file.unlink();assert store.reconcile_file(*args,"delete")==1
-    store.flush(100);assert query_message_page(chat,scope="live")["total"]==0
+    assert query_message_page(chat,scope="live")["total"]==1
+    assert store.clear_live(chat)==1
+    store.flush();assert query_message_page(chat,scope="live")["total"]==0
     assert store.put("live","",chat,"测试频道",100,stamp,"123","replay","texts") is False
     assert query_message_page(chat,scope="history",task=another["id"])["total"]==3
     store.put("live","",chat,"测试频道",102,stamp,"123","new live","texts")
@@ -177,20 +165,18 @@ async def main():
     assert store.clear_live(chat)==1
     store.put("live","",chat,"测试频道",103,stamp,"123","after cleanup","texts")
     store.put("live","",chat,"测试频道",104,stamp-timedelta(days=1),"123","previous day","texts")
-    store.flush(100)
-    assert store.source_rows()[0]["live_count"]==2 and store.source_rows()[0]["live_files"]==2
+    store.flush()
+    assert store.source_rows()[0]["live_count"]==2
     assert store.clear_live(chat,store.day_for(stamp-timedelta(days=1)),store.day_for(stamp-timedelta(days=1)))==1
-    store.flush(100)
-    assert store.source_rows()[0]["live_count"]==1 and store.source_rows()[0]["live_files"]==1
-    # External deletion hides only that file's previous snapshot. A newly
-    # arriving message creates a fresh file without resurrecting old records.
-    p=next((store.ROOT/"live").rglob("*.txt"));p.unlink()
-    store.put("live","",chat,"测试频道",105,stamp,"123","new after external deletion","texts")
-    store.flush(100)
+    store.flush()
     assert store.source_rows()[0]["live_count"]==1
-    assert [x["mid"] for x in query_messages(chat,scope="live")]==[105]
+    # Removing a legacy file cannot hide any authoritative database records.
+    store.put("live","",chat,"测试频道",105,stamp,"123","new after legacy deletion","texts")
+    store.flush()
+    assert store.source_rows()[0]["live_count"]==2
+    assert {x["mid"] for x in query_messages(chat,scope="live")}=={103,105}
     assert store.remove_source(chat,False)==0
-    assert query_message_page(chat)["total"]==4
+    assert query_message_page(chat)["total"]==5
     # Simulated interruption persists across restart and becomes retryable.
     pending=store.create_task(chat,"测试频道","","2026-12-30","2026-12-30",100)
     db.init();assert store.task(pending["id"])["status"]=="interrupted"
@@ -203,6 +189,6 @@ async def main():
     db.init();assert db.rows("SELECT enabled FROM sources WHERE chat=?",(legacy,))[0]["enabled"]==0
     assert query_message_page(legacy,scope="history")["total"]==1
     assert db.rows("SELECT count(*) n FROM messages")[0]["n"]==0
-    store.flush(100);assert store.pending()==0
-    print("PASS: independent source switches, UTC/day boundaries, history task persistence, duplicate handling, filters and sorting, independent files, retention, task/source deletion, legacy migration")
+    store.flush();assert store.pending()==0
+    print("PASS: independent source switches, UTC/day boundaries, history task persistence, duplicate handling, filters and sorting, independent database records, retention, task/source deletion, legacy migration")
 asyncio.run(main())

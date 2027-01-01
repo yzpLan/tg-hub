@@ -41,7 +41,7 @@ try:
     request("/api/workspaces",status=401)
     assert not any((reg.base_paths()[1]/kind).exists() for kind in reg.DOWNLOAD_KINDS)
     assert not (reg.base_paths()[1]/".pending").exists()
-    assert archive_store.refresh_file_presence()==0
+    assert not archive_store.ROOT.exists()
     from PIL import Image
     import io
     for name,size in (("favicon-192.png",192),("apple-touch-icon.png",180)):
@@ -76,11 +76,10 @@ try:
         assert request(prefix+"/rules")[0]["name"]==name
         assert request(prefix+"/schedules")[0]["name"]==name
     dm,am=modules(wid)
-    assert am.refresh_file_presence()==0
     assert not am.ROOT.exists()
     for d,a,msg in ((db,archive_store,"PRIMARY_ONLY"),(dm,am,"SECONDARY_ONLY")):
         a.put("live","","-100123","test",1,datetime.now(timezone.utc),"QA",msg,"texts")
-        a.flush(100)
+        a.flush()
         d.enqueue("user","-100123",1,"files",msg)
         d.log("qa",msg)
         (d.ensure_download_kind("files")/"existing.txt").write_text(msg)
@@ -115,17 +114,11 @@ for d,a in ((db,archive_store),(dm,am)):
     reg.move_storage(d.WORKSPACE_ID,d,a)
     reg.move_storage(d.WORKSPACE_ID,d,a)
     assert (d.DOWNLOADS/"files"/"existing.txt").is_file()
-    assert len(list((a.ROOT/"live").rglob("*.txt")))==1
-    assert a.refresh_file_presence()==0
-    live=a.ROOT/"live";gone=a.ROOT/"live-unavailable"
-    live.rename(gone)
-    try:
-        try:a.refresh_file_presence()
-        except OSError:pass
-        else:raise AssertionError("missing used archive scope was not diagnosed")
-        assert a.missing_count()==0
-    finally:gone.rename(live)
-assert "firstuser [1001]" in str(archive_store.ROOT) and "user [1002]" in str(am.ROOT)
+    assert not a.ROOT.exists()
+# Preexisting archive paths remain unchanged on account migration/rename/delete.
+ar,dr=reg.base_paths()
+legacy_main=ar/"firstuser [1001]"/"live"/"old.txt";legacy_main.parent.mkdir(parents=True);legacy_main.write_text("legacy primary")
+legacy_second=ar/"user [1002]"/"live"/"old.txt";legacy_second.parent.mkdir(parents=True);legacy_second.write_text("legacy secondary")
 assert not (db.DOWNLOADS/"texts").exists()
 assert (dm.DOWNLOADS/"texts"/"legacy.txt").read_text()=="legacy text"
 assert all((db.DOWNLOADS/k).is_dir() for k in reg.ACTIVE_DOWNLOAD_KINDS)
@@ -148,10 +141,10 @@ try:
     assert (dr/"兰 [1002]"/"files"/"existing.txt").is_file()
     assert (dr/"兰 [1002]"/"texts"/"legacy.txt").read_text()=="legacy text"
     assert not (dr/"firstuser [1001]"/"texts").exists()
-    assert len(list((ar/"兰 [1002]"/"live").rglob("*.txt")))==1
-    assert not (ar/"user [1002]").exists() and not (dr/"user [1002]").exists()
-    assert request("/api/archive/info")["directory"].endswith("firstuser [1001]")
-    assert request(path+"/archive/info")["directory"].endswith("兰 [1002]")
+    assert legacy_second.read_text()=="legacy secondary" and not (ar/"兰 [1002]").exists()
+    assert not (dr/"user [1002]").exists()
+    assert request("/api/archive/info")["storage"]=="database"
+    assert request(path+"/archive/info")["storage"]=="database"
     assert request("/api/messages/search")["total"]==1
     assert request(path+"/messages/search")["total"]==1
     request(path+"/archive/clear-live",{"chat":"-100123"},csrf)
@@ -174,18 +167,19 @@ try:
     assert not (dr/".pending").exists()
     (td.ensure_download_kind("files")/"remove.txt").write_text("temporary QA")
     ta.put("live","","-100123","QA",1,datetime.now(timezone.utc),"QA","temporary QA","texts")
-    ta.flush(100)
+    ta.flush()
+    legacy_third=ta.ROOT/"old.txt";legacy_third.parent.mkdir(parents=True);legacy_third.write_text("legacy third")
     delete="/api/workspaces/"+third+"/delete"
     request(delete,{"password":"wrong"},csrf,status=403)
     request(delete,{"password":"admin"},status=403)
     assert td.DB.exists()
     assert request(delete,{"password":"admin","delete_downloads":True},csrf)["ok"]
-    assert not td.DATA.exists() and not ta.ROOT.exists() and not td.DOWNLOADS.exists()
-    assert not (dr/".pending").exists() and not (ar/".pending").exists()
+    assert not td.DATA.exists() and legacy_third.read_text()=="legacy third" and not td.DOWNLOADS.exists()
+    assert not (dr/".pending").exists() and legacy_third.exists()
     request("/w/"+third+"/api/dashboard",status=404)
     # Primary account is deletable while another remains; global auth survives.
     assert request("/api/workspaces/main/delete",{"password":"admin"},csrf)["ok"]
-    assert not archive_store.ROOT.exists()
+    assert legacy_main.read_text()=="legacy primary"
     retained=reg.base_paths()[1]/"已保留下载"/"firstuser [1001] [main]"/"files"/"existing.txt"
     assert retained.is_file()
     assert request("/api/session")["csrf"]==csrf

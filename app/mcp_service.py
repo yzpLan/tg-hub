@@ -49,7 +49,7 @@ async def rpc(req,ctx,actor):
         if method=="initialize":
             v=p.get("protocolVersion")
             if not isinstance(v,str):return error(-32602,"Invalid protocol version")
-            result={"protocolVersion":v if v in VERSIONS else VERSIONS[-1],"serverInfo":{"name":"tg-hub","version":"1.1.0"},"capabilities":{"tools":{"listChanged":False}},"instructions":mcp_tools.UNTRUSTED}
+            result={"protocolVersion":v if v in VERSIONS else VERSIONS[-1],"serverInfo":{"name":"tg-hub","version":"1.1.1"},"capabilities":{"tools":{"listChanged":False}},"instructions":mcp_tools.UNTRUSTED}
         elif method=="ping":result={}
         elif method=="tools/list":result={"tools":mcp_tools.definitions(ctx.guard())}
         elif method=="tools/call":
@@ -115,7 +115,7 @@ async def handle(scope,receive,send,instances,inflight,deleting,primary):
     def authorize():
         if wid in deleting or instances.get(wid) is not module:return None
         return mcp_store.authenticate(token)
-    ctx=mcp_tools.Context(module,authorize,mcp_store.create_approval,mcp_store.approval_status,direct_send=True)
+    ctx=mcp_tools.Context(module,authorize,direct_send=True)
     ACTIVE[kid]=ACTIVE.get(kid,0)+1;inflight[wid]=inflight.get(wid,0)+1
     try:
         try:result=await rpc(req,ctx,actor)

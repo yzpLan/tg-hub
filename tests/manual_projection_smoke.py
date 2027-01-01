@@ -1,4 +1,4 @@
-"""Offline real ASGI/HTTP manual TXT projection + global interval."""
+"""Offline real ASGI/HTTP manual database archive + global interval."""
 import asyncio,http.cookiejar,json,threading,urllib.request,urllib.error
 from datetime import datetime,timezone
 from pathlib import Path
@@ -68,8 +68,8 @@ async def main():
         for module,label in ((web,"primary_only"),(secondary,"secondary_only")):
             module.db.write("INSERT INTO sources(chat,title,enabled,keyword,retention_days,archive_started_at) VALUES(?,?,1,'',0,?)",("-100888",label,stamp.isoformat()))
             assert module.archive_store.put("live","","-100888",label,1,stamp,"QA",label,"texts",require_enabled=True,generation=stamp.isoformat(),ingest_method="event",replayable=True)
-        assert (await request(path+"/archive/info"))["pending_files"]==1
-        assert (await request("/api/archive/info"))["pending_files"]==1
+        assert (await request(path+"/archive/info"))["pending_messages"]==1
+        assert (await request("/api/archive/info"))["pending_messages"]==1
         # Deliberately replace Telegram client with guard; local flush never
         # consults it, even while user_status is disconnected.
         class NoTelegram:
@@ -82,9 +82,9 @@ async def main():
             with patch.object(secondary.engine,"require_user",side_effect=AssertionError("Telegram access")),patch.object(secondary.engine,"_check_archive_source",side_effect=AssertionError("source check")):
                 result=await request(path+"/archive/flush-now",{})
         finally:secondary.engine.user=original_user
-        assert result["ok"] and result["files_written"]==1 and result["files_pending"]==0,result
-        assert (await request("/api/archive/info"))["pending_files"]==1
-        assert any("secondary_only" in f.read_text() for f in secondary.archive_store.ROOT.rglob("*.txt"))
+        assert result["ok"] and result["messages_written"]==1 and result["messages_pending"]==0,result
+        assert (await request("/api/archive/info"))["pending_messages"]==1
+        assert secondary.db.rows("SELECT body FROM archive_records",visible=False)==[{"body":"secondary_only"}] and not secondary.archive_store.ROOT.exists()
         # Hold the operation inside a worker to prove busy state and duplicate refusal.
         entered=threading.Event();release=threading.Event()
         original=archive_store.flush
@@ -100,17 +100,17 @@ async def main():
                 await request("/api/archive/flush-now",{},status=400)
             finally:release.set()
             result=await run
-        assert result["ok"] and result["files_written"]==1
+        assert result["ok"] and result["messages_written"]==1
         assert not (await request("/api/archive/info"))["projection_busy"]
-        assert any("primary_only" in f.read_text() for f in archive_store.ROOT.rglob("*.txt"))
+        assert db.rows("SELECT body FROM archive_records",visible=False)==[{"body":"primary_only"}] and not archive_store.ROOT.exists()
         assert archive_store.put("live","","-100888","primary",2,stamp,"QA","failure test","texts",require_enabled=True,generation=stamp.isoformat(),ingest_method="event",replayable=True)
-        with patch.object(archive_store,"write_projection",side_effect=OSError("synthetic write failure")):
+        with patch.object(archive_store,"commit_buffer",side_effect=OSError("synthetic write failure")):
             result=await request("/api/archive/flush-now",{})
-        assert not result["ok"] and result["files_pending"]==1,result
+        assert not result["ok"] and result["messages_pending"]==1,result
         assert any("立即归档未完成" in r["detail"] for r in db.rows("SELECT detail FROM events WHERE level='warning'"))
         assert (await request("/api/archive/flush-now",{}))["ok"]
         result=await request("/api/archive/flush-now",{})
-        assert result=={"ok":True,"files_written":0,"files_changed":0,"messages":0,"files_pending":0}
+        assert result=={"ok":True,"messages_written":0,"messages_pending":0}
         assert (await request("/api/settings"))["archive_projection_minutes"]==2
         assert "立即归档".encode() in await request("/static/archive.js",raw=True)
         assert "消息归档间隔（分钟）".encode() in await request("/static/app.js",raw=True)
@@ -121,5 +121,5 @@ async def main():
     # Persist setting across DB re-init as an upgrade/restart would.
     db.init()
     assert db.settings()["archive_projection_minutes"]==2
-    print("PASS manual projection HTTP auth/CSRF, global interval validation/persistence/deadline, account isolation, busy, failure/retry, UI assets")
+    print("PASS manual database archive HTTP auth/CSRF, global interval validation/persistence/deadline, account isolation, busy, failure/retry, UI assets")
 asyncio.run(main())

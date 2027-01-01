@@ -40,13 +40,12 @@ with TemporaryDirectory(prefix="tghub-archive-list-qa-") as tmp:
             '{"count":2}', "", "2026-12-01T00:00:%04d" % i, "2026-12-01T00:00:%04d" % i
         ) for i in range(523)]
         c.executemany("INSERT INTO archive_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
-        c.execute("INSERT INTO archive_dirty(scope,batch,chat,day) VALUES('history','t0522','removed','2026-02-01')")
         c.executemany("INSERT INTO archive_records(scope,batch,chat,mid,title,date,day,sender,body,kind) VALUES('history','t0522','removed',?,'已移除来源','2026-02-01','2026-02-01','A','hi','text')", [(1,), (2,)])
         c.execute("INSERT INTO archive_hidden VALUES('history','t0522','removed',2)")
     result = archive_lists.history_page(limit=10, offset=0)
     assert result["total"] == 523 and result["busy"]
     assert result["items"][0]["id"] == "t0522"
-    assert result["items"][0]["files_pending"] == 1 and result["items"][0]["stored_count"] == 1
+    assert "files_pending" not in result["items"][0] and result["items"][0]["stored_count"] == 1
     assert result["source_options"] == [{"chat":"removed","title":"已移除来源"},{"chat":"active","title":"当前名称"}]
     older = archive_lists.history_page(limit=20, offset=520)
     assert len(older["items"]) == 3 and older["items"][-1]["id"] == "t0000"

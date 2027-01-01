@@ -9,8 +9,8 @@ export TG_HUB_ADMIN_USERNAME=qa-admin TG_HUB_ADMIN_PASSWORD=qa-fresh-install
 export PUID="$(id -u)" PGID="$(id -g)"
 tmp="$(mktemp -d -t tg-hub-release-XXXXXX)"
 project="tghubqa$(date +%s)$$"
-export TG_HUB_DATA_DIR="$tmp/data" TG_HUB_DOWNLOAD_DIR="$tmp/downloads" TG_HUB_ARCHIVE_DIR="$tmp/archives"
-mkdir -p "$TG_HUB_DATA_DIR" "$TG_HUB_DOWNLOAD_DIR" "$TG_HUB_ARCHIVE_DIR"
+export TG_HUB_DATA_DIR="$tmp/data" TG_HUB_DOWNLOAD_DIR="$tmp/downloads"
+mkdir -p "$TG_HUB_DATA_DIR" "$TG_HUB_DOWNLOAD_DIR"
 cleanup(){
   docker compose -p "$project" -f compose.release.yml down --remove-orphans >/dev/null 2>&1 || true
   case "$tmp" in /tmp/tg-hub-release-*|/var/tmp/tg-hub-release-*) rm -rf -- "$tmp";; esac
@@ -29,12 +29,12 @@ req=urllib.request.Request(base+"/api/login",data=json.dumps({"username":"qa-adm
 assert json.load(op.open(req))["username"]=="qa-admin"
 assert json.load(op.open(base+"/api/dashboard"))["stats"]["messages"]==0
 assert json.load(op.open(base+"/api/workspaces"))[0]["user_id"]==""
-assert json.load(op.open(base+"/api/archive/info"))["directory"]=="/archives"
+assert json.load(op.open(base+"/api/archive/info"))["storage"]=="database"
 from app import archive_store
-assert archive_store.refresh_file_presence()==0
+assert archive_store.pending()==0
 from app import db
 assert not db.rows("SELECT 1 FROM events WHERE kind='archive' AND level='warning' AND detail LIKE '%归档维护异常%'")
-assert not list(Path("/downloads").iterdir()) and not list(Path("/archives").iterdir())
+assert not list(Path("/downloads").iterdir()) and not Path("/archives").exists()
 assert Path("/data/hub.sqlite3").is_file()
 print("PASS: fresh pull-only Compose, first login, empty independent mounts, dashboard")
 PY

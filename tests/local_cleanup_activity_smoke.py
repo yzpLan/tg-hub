@@ -37,8 +37,8 @@ assert len(db.rows("SELECT * FROM events"))==before_n+1
 task=store.create_task(chat,title,"","2026-12-31","2026-12-31",100)
 assert store.put("history",task["id"],chat,title,8,stamp,"fake",body,"texts")
 store.update_task(task["id"],store.STAT_DEFAULT,"complete")
-assert store.flush(100)>0
-assert list(store.ROOT.rglob("*.txt"))
+store.flush()
+legacy=store.ROOT/"old.txt";legacy.parent.mkdir(parents=True,exist_ok=True);legacy.write_text("preserved legacy")
 # File download is unrelated to local archive cleanup.
 file=db.DOWNLOADS/"files"/"keep.txt";file.write_text("do not remove")
 j=db.enqueue("user",chat,777,"files","keep.txt",12)
@@ -91,7 +91,7 @@ try:
     for _ in range(60):
         if not store.pending():break
         time.sleep(.1)
-    assert not store.pending() and not list(store.ROOT.rglob("*.txt"))
+    assert not store.pending() and legacy.read_text()=="preserved legacy"
     assert not db.rows("SELECT * FROM archive_records") and not db.rows("SELECT * FROM archive_tasks")
     assert db.rows("SELECT enabled FROM sources")==[{"enabled":1}] and file.is_file() and db.rows("SELECT id FROM jobs")==[{"id":j["id"]}]
     assert put(1,body) is None # old generation cannot reappear
@@ -106,6 +106,6 @@ try:
     assert db.rows("SELECT COUNT(*) n FROM archive_records")[0]["n"]==1 and file.is_file()
     assert lm.recent_activity() # independent copy store preserved
     with sqlite3.connect(otherdb) as c:assert c.execute("SELECT COUNT(*) FROM events WHERE detail='QA other activity'").fetchone()[0]==1
-    print("PASS detailed message metadata, connection transitions, independent activity deletion, authenticated archive+log clear, real projected file cleanup, new-message continuity, isolated other workspace")
+    print("PASS detailed message metadata, connection transitions, independent activity deletion, authenticated archive+log clear, legacy TXT preserved, new-message continuity, isolated other workspace")
 finally:
     proc.terminate();proc.wait(timeout=10)
