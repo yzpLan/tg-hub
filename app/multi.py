@@ -125,6 +125,9 @@ async def app(scope,receive,send):
         if event["type"]=="lifespan.shutdown":await send({"type":"lifespan.shutdown.complete"})
         return
     path=scope.get("path","")
+    if path in ("/mcp","/mcp/"):
+        from app import mcp_service
+        await mcp_service.handle(scope,receive,send,instances,inflight,deleting,primary);return
     wid="main"
     if path.startswith("/w/"):
         match=re.fullmatch(r"/w/([^/]+)(/api(?:/.*)?)",path)

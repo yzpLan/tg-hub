@@ -25,6 +25,8 @@ def init_registry(c):
     for key in ("folder_pending","folder_sync_status"):
         if key not in cols:c.execute(f"ALTER TABLE workspaces ADD COLUMN {key} TEXT NOT NULL DEFAULT ''")
     c.execute("INSERT OR IGNORE INTO workspaces(id,created) VALUES(?,?)",(PRIMARY,main_db.utcnow()))
+    from app import mcp_store
+    mcp_store.init(c)
 
 def rows():
     return main_db.rows("SELECT * FROM workspaces WHERE state!='deleted' ORDER BY CASE id WHEN 'main' THEN 0 ELSE 1 END,created,id")
@@ -300,6 +302,8 @@ def finish_delete(wid):
     with main_db.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         c.execute("DELETE FROM workspace_bots WHERE workspace=?",(wid,))
+        from app import mcp_store
+        mcp_store.purge(c,wid)
         if wid==PRIMARY:
             c.execute("UPDATE workspaces SET state='deleted',label='',folder='',user_id='',username='',name='',folder_pending='',folder_sync_status='' WHERE id=?",(wid,))
         else:c.execute("DELETE FROM workspaces WHERE id=? AND state='deleting'",(wid,))

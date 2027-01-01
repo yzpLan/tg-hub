@@ -1,0 +1,165 @@
+"""Actual ASGI HTTP and OpenAI-compatible HTTP loopback test; synthetic Telegram bot."""
+import asyncio,json,threading,time,urllib.request,urllib.error,http.cookiejar
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+from pathlib import Path
+from app import db,web,multi,ai_store,ai_service,mcp_store
+import uvicorn
+assert not db.DB.exists()
+APIKEY="synthetic-provider-secret"
+calls=[]
+class Model(BaseHTTPRequestHandler):
+    def log_message(self,*args):pass
+    def do_POST(self):
+        assert self.path=="/v1/chat/completions"
+        assert self.headers.get("Authorization")=="Bearer "+APIKEY
+        raw=self.rfile.read(int(self.headers["Content-Length"]));assert APIKEY.encode() not in raw
+        d=json.loads(raw);calls.append(d)
+        assert d["model"]=="test-model" and d["stream"] is False
+        assert d["max_tokens"]<=1200
+        messages=d["messages"];last=messages[-1]
+        q=next((m["content"] for m in messages[::-1] if m["role"]=="user"),"")
+        tools={t["function"]["name"] for t in d.get("tools",[])}
+        text="OK"
+        out={"role":"assistant","content":text}
+        if q=="toolquery" and last["role"]=="user":
+            assert "archive_search" in tools
+            out={"role":"assistant","content":None,"tool_calls":[{"id":"call1","type":"function","function":{"name":"archive_search","arguments":"{}"}}]}
+        elif q=="toolquery":
+            assert last["role"]=="tool" and json.loads(last["content"])["total"]==0
+            out["content"]="archive result"
+        elif q=="botquery":
+            assert "archive_source_add" in tools and "request_send_message" not in tools
+            out["content"]="bot result"
+        elif q=="denied" and last["role"]=="user":
+            assert "request_send_message" not in tools
+            out={"role":"assistant","tool_calls":[{"id":"call2","type":"function","function":{"name":"request_send_message","arguments":json.dumps({"chat":"-123","text":"never"})}}]}
+        elif q=="denied":
+            assert "error" in json.loads(last["content"])
+            out["content"]="denied safely"
+        elif q=="approve" and last["role"]=="user":
+            assert "request_send_message" in tools
+            out={"role":"assistant","tool_calls":[{"id":"send1","type":"function","function":{"name":"request_send_message","arguments":json.dumps({"chat":"-123","text":"approved"})}}]}
+        elif q=="approve":
+            assert json.loads(last["content"])["status"]=="pending"
+            out["content"]="waiting for approval"
+        elif q=="repeat":
+            out={"role":"assistant","tool_calls":[{"id":"call"+str(len(messages)),"type":"function","function":{"name":"archive_search","arguments":"{}"}}]}
+        elif q=="slow":
+            time.sleep(.8);out["content"]="revoked result"
+        elif q=="leak":
+            out["content"]="echo "+APIKEY
+        body=json.dumps({"choices":[{"message":out}]}).encode()
+        self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+model=ThreadingHTTPServer(("127.0.0.1",8790),Model)
+threading.Thread(target=model.serve_forever,daemon=True).start()
+base="http://127.0.0.1:8789"
+op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+csrf=""
+async def request(path,body=None,status=200,auth=True):
+    def invoke():
+        h={}
+        if body is not None:
+            h["Content-Type"]="application/json"
+            if csrf and auth:h["X-CSRF-Token"]=csrf
+        r=urllib.request.Request(base+path,json.dumps(body).encode() if body is not None else None,h)
+        try:
+            with op.open(r,timeout=12) as x:
+                assert x.status==status,(path,x.status,status);return json.loads(x.read())
+        except urllib.error.HTTPError as e:
+            raw=e.read();assert e.code==status,(path,e.code,status,raw);return json.loads(raw)
+    return await asyncio.to_thread(invoke)
+def cfg(web_enabled=True,bot_enabled=True,web_role="read"):
+    return {"base_url":"http://127.0.0.1:8790/v1","model":"test-model","web":{"enabled":web_enabled,"role":web_role},"bot":{"enabled":bot_enabled,"role":"manage"}}
+class Event:
+    def __init__(self,text,sender=111,private=True):
+        self.raw_text=text;self.sender_id=sender;self.is_private=private;self.grouped_id=None;self.message=NS(raw_text=text);self.replies=[]
+    async def reply(self,text,**kw):self.replies.append(text)
+
+async def main():
+    global csrf
+    async def idle():await asyncio.Event().wait()
+    server=uvicorn.Server(uvicorn.Config(multi.app,host="127.0.0.1",port=8789,access_log=False,log_level="warning"))
+    with patch.object(web.engine,"manage",side_effect=idle):
+        task=asyncio.create_task(server.serve())
+        try:
+            for _ in range(100):
+                if server.started:break
+                await asyncio.sleep(.05)
+            else:raise AssertionError("server failed")
+            csrf=(await request("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            s=await request("/api/ai/settings")
+            assert not s["web"]["enabled"] and not s["bot"]["enabled"] and not s["has_key"]
+            await request("/api/ai/chat",{"question":"disabled"},status=400)
+            assert not calls
+            await request("/api/ai/settings",dict(cfg(),api_key=APIKEY),status=403,auth=False)
+            s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
+            assert s["has_key"] and APIKEY not in json.dumps(s) and s["web"]["role"]=="read" and s["bot"]["role"]=="manage"
+            assert not (await request("/api/mcp/settings"))["keys"]
+            assert not (await request("/api/mcp/settings"))["enabled"]
+            assert (await request("/api/ai/test",{}))["ok"]
+            assert len(calls)==1 and not calls[0].get("tools")
+            wal=Path(str(db.DB)+"-wal");before=wal.stat().st_size
+            assert (await request("/api/ai/chat",{"question":"toolquery"}))["answer"]=="archive result"
+            assert wal.stat().st_size==before
+            assert len((await request("/api/ai/chat"))["messages"])==2
+            assert (await request("/api/ai/chat",{"question":"denied"}))["answer"]=="denied safely"
+            assert (await request("/api/ai/chat",{"question":"leak"}))["answer"]=="echo [凭据已隐藏]"
+            assert (await request("/api/ai/clear",{}))["ok"]
+            assert not (await request("/api/ai/chat"))["messages"]
+            # Per-workspace config does not leak or implicitly enable.
+            wid=(await request("/api/workspaces",{"label":"second"}))["id"]
+            assert not (await request("/w/"+wid+"/api/ai/settings"))["has_key"]
+            await request("/w/"+wid+"/api/ai/chat",{"question":"test"},status=400)
+            # Disable during outstanding model response; result must not escape.
+            pending=asyncio.create_task(request("/api/ai/chat",{"question":"slow"},status=400))
+            await asyncio.sleep(.2)
+            await request("/api/ai/settings",cfg(web_enabled=False))
+            await pending
+            assert not (await request("/api/ai/chat"))["enabled"]
+            await request("/api/ai/settings",cfg())
+            # Bot actor independent, existing /start remains previous behavior.
+            db.write("UPDATE settings SET value='true' WHERE key='bot_enabled'")
+            db.write("UPDATE settings SET value='[111]' WHERE key='allowed_ids'")
+            web.engine.bot_status="已连接"
+            before=len(calls)
+            for e in (Event("/ai botquery",999),Event("/ai botquery",111,False)):
+                await web.engine.on_bot(e);assert not e.replies
+            assert len(calls)==before
+            e=Event("/start");await web.engine.on_bot(e);assert "下载链接" in e.replies[0]
+            assert len(calls)==before
+            e=Event("/ai botquery");await web.engine.on_bot(e);assert e.replies==["bot result"]
+            e=Event("/ai clear");await web.engine.on_bot(e);assert "清空" in e.replies[0]
+            assert not ai_service.history("main","bot_ai","111")["messages"]
+            # Revoking allowed IDs prevents AI and all old commands.
+            db.write("UPDATE settings SET value='[]' WHERE key='allowed_ids'")
+            e=Event("/ai botquery");await web.engine.on_bot(e);assert not e.replies
+            # Model loop is bounded, no persisted chat.
+            await request("/api/ai/chat",{"question":"repeat"},status=400)
+            assert len(calls)<25
+            from app import workspaces
+            from telethon import types
+            from datetime import datetime,timezone
+            workspaces.claim_user("main",{"id":99999,"name":"Synthetic"})
+            class Fake:
+                def __init__(self):self.sent=[]
+                def is_connected(self):return True
+                async def get_entity(self,r):return types.Chat(id=abs(r),title="QA",photo=types.ChatPhotoEmpty(),participants_count=1,date=datetime.now(timezone.utc),version=1)
+                async def send_message(self,ent,text,**kw):self.sent.append(text);return NS(id=40)
+                async def disconnect(self):pass
+            fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":99999}
+            await request("/api/ai/settings",cfg(web_role="send"))
+            answer=await request("/api/ai/chat",{"question":"approve"})
+            assert len(answer["approvals"])==1 and not fake.sent
+            aid=answer["approvals"][0]
+            assert (await request("/api/mcp/approvals/"+aid+"/approve",{"password":"admin"}))["status"]=="done"
+            assert fake.sent==["approved"]
+            await request("/api/mcp/approvals/"+aid+"/approve",{"password":"admin"},status=400)
+            assert fake.sent==["approved"]
+            assert APIKEY not in json.dumps(await request("/api/ai/settings"))
+            print("AI HTTP, provider, Web/Bot permission, no idle writes, revocation and bounds passed")
+        finally:
+            server.should_exit=True;await task
+try:asyncio.run(main())
+finally:model.shutdown()

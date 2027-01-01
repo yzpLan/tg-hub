@@ -2,6 +2,7 @@ import asyncio, base64, binascii, html, io, json, os, re, time, secrets, sqlite3
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request, Depends, Query
@@ -87,6 +88,8 @@ async def security(request,call_next):
     return response
 @app.exception_handler(RequestValidationError)
 async def validation_error(request,e):
+    if request.url.path.startswith(("/api/mcp/","/api/ai/")):
+        return JSONResponse({"detail":"MCP请求内容无效"},status_code=422)
     if request.url.path.startswith("/api/automation/test/"):
         return JSONResponse({"detail":"测试请求无效，请检查任务配置"},status_code=422)
     if request.url.path.startswith(("/api/config/backup/","/api/config/credentials/","/api/settings/clear-")):
@@ -1012,6 +1015,137 @@ async def credential_backup_restore(body:CredentialBackupRestore,request:Request
                 raise UserError("恢复未完成，请检查存储权限后重试") from None
         db.log("config","恢复加密备份，所有连接与任务保持关闭")
         return result
+
+
+# MCP administration only, ordinary cookie and CSRF authorization.
+from app import mcp_store
+from pydantic import ConfigDict
+class MCPEnabled(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    enabled:bool
+class MCPKeyInput(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    name:str=Field(min_length=1,max_length=60)
+    role:Literal["read","manage","send"]="read"
+    capabilities:list[str]|None=Field(default=None,max_length=10)
+class MCPKeyEdit(MCPKeyInput):
+    enabled:bool=True
+class MCPApprove(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    password:str=Field(min_length=1,max_length=4096)
+class StandingGrant(MCPApprove):
+    targets:list[str]=Field(max_length=20)
+
+def mcp_admin(fn,*args):
+    try:return fn(*args)
+    except mcp_store.AccessError as e:raise HTTPException(400,str(e)) from None
+
+@app.get("/api/mcp/settings")
+async def mcp_settings(csrf=Depends(auth)):
+    return mcp_admin(mcp_store.service_settings,db.WORKSPACE_ID)
+
+@app.post("/api/mcp/settings")
+async def mcp_set_enabled(body:MCPEnabled,csrf=Depends(auth)):
+    return mcp_admin(mcp_store.set_enabled,db.WORKSPACE_ID,body.enabled)
+
+@app.post("/api/mcp/keys")
+async def mcp_create(body:MCPKeyInput,csrf=Depends(auth)):
+    return mcp_admin(mcp_store.create_key,db.WORKSPACE_ID,body.name,body.role,body.capabilities)
+
+@app.post("/api/mcp/keys/{kid}")
+async def mcp_update(kid:str,body:MCPKeyEdit,csrf=Depends(auth)):
+    return mcp_admin(mcp_store.update_key,db.WORKSPACE_ID,kid,body.name,body.role,body.enabled,body.capabilities)
+
+@app.post("/api/mcp/keys/{kid}/rotate")
+async def mcp_rotate(kid:str,csrf=Depends(auth)):
+    return mcp_admin(mcp_store.rotate_key,db.WORKSPACE_ID,kid)
+
+@app.post("/api/mcp/keys/{kid}/delete")
+async def mcp_delete(kid:str,csrf=Depends(auth)):
+    return mcp_admin(mcp_store.delete_key,db.WORKSPACE_ID,kid)
+
+_mcp_password_attempts={}
+async def verify_mcp_admin(request,password):
+    addr=request.client.host;now=time.monotonic()
+    recent=[t for t in _mcp_password_attempts.get(addr,[]) if now-t<300]
+    if len(recent)>=5:raise HTTPException(429,"密码错误次数过多，请五分钟后重试")
+    cred=shared_db.admin_credentials()
+    if not await asyncio.to_thread(shared_db.verify_password,password,cred["password_hash"]) or cred!=shared_db.admin_credentials():
+        _mcp_password_attempts[addr]=recent+[now];raise HTTPException(403,"管理员密码错误或已改变")
+    if not shared_db.session(request.cookies.get("tghub_session","")):raise HTTPException(401,"请重新登录")
+    _mcp_password_attempts.pop(addr,None)
+
+@app.post("/api/mcp/keys/{kid}/standing")
+async def mcp_standing(kid:str,body:StandingGrant,request:Request,csrf=Depends(auth)):
+    await verify_mcp_admin(request,body.password)
+    return mcp_admin(mcp_store.set_standing,db.WORKSPACE_ID,"mcp",kid,body.targets)
+
+@app.post("/api/ai/standing/{kind}")
+async def ai_standing(kind:Literal["web_ai","bot_ai"],body:StandingGrant,request:Request,csrf=Depends(auth)):
+    await verify_mcp_admin(request,body.password)
+    return mcp_admin(mcp_store.set_standing,db.WORKSPACE_ID,kind,"",body.targets)
+
+@app.post("/api/mcp/approvals/{aid}/approve")
+async def mcp_approve(aid:str,body:MCPApprove,request:Request,csrf=Depends(auth)):
+    import sys
+    from app.mcp_tools import execute_approval
+    await verify_mcp_admin(request,body.password)
+    claim=mcp_admin(mcp_store.claim_approval,db.WORKSPACE_ID,aid)
+    return await execute_approval(sys.modules[__name__],claim)
+
+@app.post("/api/mcp/approvals/{aid}/reject")
+async def mcp_reject(aid:str,csrf=Depends(auth)):
+    return mcp_admin(mcp_store.reject_approval,db.WORKSPACE_ID,aid)
+
+
+# Built-in optional AI; separate provider and permissions for each workspace.
+from app import ai_store,ai_service
+class AIRole(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    enabled:bool=False
+    role:Literal["read","manage","send"]="read"
+    capabilities:list[str]|None=Field(default=None,max_length=10)
+class AISettingsInput(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    base_url:str=Field(default="",max_length=512)
+    model:str=Field(default="",max_length=200)
+    api_key:str|None=Field(default=None,max_length=2048)
+    clear_key:bool=False
+    web:AIRole
+    bot:AIRole
+class AIQuestion(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    question:str=Field(min_length=1,max_length=3000)
+    direct_send:bool=False
+
+@app.get("/api/ai/settings")
+async def ai_settings(csrf=Depends(auth)):
+    return mcp_admin(ai_store.settings,db.WORKSPACE_ID)
+
+@app.post("/api/ai/settings")
+async def ai_settings_save(body:AISettingsInput,csrf=Depends(auth)):
+    return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump())
+
+@app.post("/api/ai/test")
+async def ai_test(csrf=Depends(auth)):
+    try:return await ai_service.test_connection(db.WORKSPACE_ID)
+    except (ai_service.AIError,mcp_store.AccessError,asyncio.TimeoutError) as e:
+        raise HTTPException(400,str(e) or "模型测试超时") from None
+
+@app.get("/api/ai/chat")
+async def ai_chat_history(request:Request,csrf=Depends(auth)):
+    return ai_service.history(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
+
+@app.post("/api/ai/chat")
+async def ai_chat(body:AIQuestion,request:Request,csrf=Depends(auth)):
+    import sys
+    try:return await ai_service.ask(sys.modules[__name__],"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),body.question,direct_send=body.direct_send)
+    except (ai_service.AIError,mcp_store.AccessError) as e:raise HTTPException(400,str(e)) from None
+
+@app.post("/api/ai/clear")
+async def ai_chat_clear(request:Request,csrf=Depends(auth)):
+    try:return ai_service.reset(db.WORKSPACE_ID,"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")))
+    except ai_service.AIError as e:raise HTTPException(400,str(e)) from None
 
 app.mount("/static",StaticFiles(directory=Path(__file__).resolve().parent.parent/"static"),name="static")
 @app.get("/")

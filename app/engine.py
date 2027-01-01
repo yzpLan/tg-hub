@@ -1044,6 +1044,36 @@ class Engine:
             await event.reply("TG Hub 已连接。发送文件、图片、视频、音频，或粘贴下载链接。确认后保存到 NAS。");return
         if restricted(event.message):return
         if not download_kinds(event.message):
+
+            text=(event.raw_text or "").strip()
+            if text=="/ai" or text.startswith("/ai "):
+                from app import ai_service,ai_store
+                import sys
+                question=text[3:].strip()
+                subject=str(event.sender_id)
+                actor=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
+                if not actor:
+                    await event.reply("此工作空间未启用机器人 AI。",parse_mode=None,link_preview=False);return
+                if not question:
+                    await event.reply("使用 /ai 问题 发起问答；查询结果可能发送给本账号配置的模型 API。/ai clear 清空会话；已授予指定目标的直接发送权限时，用 /ai send 明确发送请求。",parse_mode=None,link_preview=False);return
+                try:
+                    if question=="clear":
+                        ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject);answer="已清空 AI 会话。"
+                    else:
+                        direct=question.startswith("send ")
+                        if direct:question=question[5:].strip()
+                        result=await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct)
+                        answer=result["answer"]
+                        if result["approvals"]:answer+="\n\n待审批操作："+str(len(result["approvals"]))+" 项，请登录 TG Hub 系统设置查看。"
+                except ai_service.AIError as e:answer=str(e)
+                except Exception:answer="AI 问答未完成，请检查配置。"
+                current=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
+                if self.allowed(event) and current and current["revision"]==actor["revision"]:
+                    # Plain text only; never interpret model-generated HTML, links or commands.
+                    for pos in range(0,min(len(answer),8000),3500):
+                        if not self.allowed(event) or not ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject):break
+                        await event.reply(answer[pos:pos+3500],parse_mode=None,link_preview=False)
+                return
             links=link_tasks.extract_links(event.raw_text or "")
             links=list(dict.fromkeys(links+[x.url for x in (getattr(event.message,"entities",None) or []) if isinstance(x,types.MessageEntityTextUrl) and isinstance(x.url,str)]))
             if not links:return

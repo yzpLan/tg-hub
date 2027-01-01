@@ -1,0 +1,143 @@
+"""Standing send authorization: actual HTTP Web/API and synthetic Telegram/AI only."""
+import asyncio,json,urllib.request,urllib.error,http.cookiejar
+from datetime import datetime,timezone
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+import uvicorn
+from app import db,web,multi,workspaces,mcp_store,mcp_tools,ai_store,ai_service
+from telethon import types
+assert not db.DB.exists()
+base="http://127.0.0.1:8788"
+browser=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+csrf=""
+async def req(path,body=None,status=200,token=None,csrf_header=True):
+    def work():
+        h={"Accept":"application/json"}
+        if token:h["Authorization"]="Bearer "+token
+        if body is not None:h["Content-Type"]="application/json"
+        if csrf and csrf_header:h["X-CSRF-Token"]=csrf
+        r=urllib.request.Request(base+path,json.dumps(body).encode() if body is not None else None,h)
+        try:
+            with browser.open(r,timeout=10) as x:
+                assert x.status==status,(path,x.status,status);return json.loads(x.read())
+        except urllib.error.HTTPError as e:
+            data=e.read();assert e.code==status,(path,e.code,status,data);return json.loads(data)
+    return await asyncio.to_thread(work)
+async def rpc(token,method,params={}):
+    return (await req("/mcp",{"jsonrpc":"2.0","id":1,"method":method,"params":params},token=token))["result"]
+async def call(token,name,args,ok=True):
+    r=await rpc(token,"tools/call",{"name":name,"arguments":args})
+    assert bool(r.get("isError"))!=ok,(name,r)
+    return r.get("structuredContent",{})
+async def names(token):return {v["name"] for v in (await rpc(token,"tools/list"))["tools"]}
+class Fake:
+    def __init__(self):self.sent=[]
+    def is_connected(self):return True
+    async def disconnect(self):pass
+    async def get_entity(self,r):return types.Chat(id=abs(r),title="QA",photo=types.ChatPhotoEmpty(),participants_count=1,date=datetime.now(timezone.utc),version=1,noforwards=r==-126)
+    async def get_messages(self,ent,ids):return NS(id=ids,peer_id=types.PeerChat(ent.id),raw_text="forward QA",sender_id=1,date=datetime(2027,1,1,tzinfo=timezone.utc))
+    async def send_message(self,ent,text,**kw):self.sent.append((-ent.id,text));return NS(id=100)
+    async def forward_messages(self,ent,msg):self.sent.append((-ent.id,msg.id));return NS(id=101)
+class Event:
+    def __init__(self,text):
+        self.raw_text=text;self.sender_id=111;self.is_private=True;self.grouped_id=None;self.message=NS(raw_text=text);self.replies=[]
+    async def reply(self,text,**kw):self.replies.append(text)
+def aid(i):return "operation_id_"+str(i).zfill(8)
+def model(cfg,messages,tools,max_tokens=1200):
+    q=next(m["content"] for m in messages[::-1] if m["role"]=="user")
+    name_set={x["function"]["name"] for x in tools}
+    last=messages[-1]
+    if last["role"]=="user":
+        if q=="normal":assert "send_message" not in name_set
+        if q in ("web direct","bot direct","after read"):
+            assert "send_message" in name_set and len(messages)==2
+        tool="archive_search" if q=="after read" else "send_message"
+        args={} if tool=="archive_search" else {"chat":"-123","text":q,"operation_id":aid(q.replace(" ","_"))}
+        out={"tool_calls":[{"id":"first","type":"function","function":{"name":tool,"arguments":json.dumps(args)}}]}
+    elif q=="after read" and last["tool_call_id"]=="first":
+        assert "send_message" not in name_set
+        out={"tool_calls":[{"id":"second","type":"function","function":{"name":"send_message","arguments":json.dumps({"chat":"-123","text":"never after read","operation_id":aid(99)})}}]}
+    else:
+        result=json.loads(last["content"])
+        if q in ("normal","after read"):assert "error" in result
+        elif q in ("web direct","bot direct"):assert result["status"]=="done"
+        out={"content":"done"}
+    return {"choices":[{"message":out}]}
+async def main():
+    global csrf
+    async def idle():await asyncio.Event().wait()
+    server=uvicorn.Server(uvicorn.Config(multi.app,host="127.0.0.1",port=8788,access_log=False,log_level="warning"))
+    with patch.object(web.engine,"manage",side_effect=idle),patch.object(ai_service,"_transport",side_effect=model):
+        task=asyncio.create_task(server.serve())
+        try:
+            for _ in range(100):
+                if server.started:break
+                await asyncio.sleep(.05)
+            else:raise AssertionError("startup")
+            csrf=(await req("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            workspaces.claim_user("main",{"id":123999,"name":"QA"})
+            fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":123999}
+            await req("/api/mcp/settings",{"enabled":True})
+            k=await req("/api/mcp/keys",{"name":"standing","role":"send"});kid=k["id"];token=k["token"]
+            assert "send_message" not in await names(token)
+            args={"chat":"-123","text":"default","operation_id":aid(1)}
+            a=await call(token,"request_send_message",{"chat":"-123","text":"default"})
+            assert a["status"]=="pending" and not fake.sent
+            path="/api/mcp/keys/"+kid+"/standing"
+            await req(path,{"targets":["-123"],"password":"wrong"},status=403)
+            await req(path,{"targets":["-123"],"password":"admin"},status=403,csrf_header=False)
+            await req(path,{"targets":["*"],"password":"admin"},status=400)
+            await req(path,{"targets":["123"],"password":"admin"},status=400)
+            await req(path,{"targets":["-123"],"password":"admin"})
+            assert "send_message" in await names(token)
+            x=await call(token,"send_message",args)
+            assert x["status"]=="done" and fake.sent==[(-123,"default")]
+            assert (await call(token,"send_message",args))["status"]=="done" and len(fake.sent)==1
+            await call(token,"send_message",dict(args,text="changed"),False)
+            assert len(fake.sent)==1
+            r=await call(token,"send_message",{"chat":"-124","text":"outside","operation_id":aid(2)})
+            assert r["status"]=="pending" and len(fake.sent)==1
+            r=await call(token,"forward_message",{"chat":"-124","message_id":4,"target":"-123","operation_id":aid(3)})
+            assert r["status"]=="done" and fake.sent[-1]==(-123,4)
+            await call(token,"forward_message",{"chat":"-126","message_id":4,"target":"-123","operation_id":aid(4)},False)
+            wid=(await req("/api/workspaces",{"label":"other"}))["id"]
+            await req("/w/"+wid+path,{"targets":["-124"],"password":"admin"},status=400)
+            assert mcp_store.authenticate(token)["standing_targets"]==["-123"]
+            actor=mcp_store.authenticate(token)
+            pending=mcp_store.reserve_direct(actor,"send",{"target":"-123","text":"revoke"},aid(5))["claim"]
+            await req(path,{"targets":[],"password":"admin"})
+            assert (await mcp_tools.execute_approval(web,pending))["status"]=="failed" and len(fake.sent)==2
+            assert "send_message" not in await names(token)
+            await req(path,{"targets":["-123"],"password":"admin"})
+            await req("/api/mcp/keys/"+kid,{"name":"standing","role":"read","enabled":True})
+            assert mcp_store.authenticate(token)["standing_targets"]==[]
+            await call(token,"send_message",args,False)
+            # Independent Web/Bot settings and explicit current-request flags.
+            settings={"base_url":"https://model.example/v1","model":"test","web":{"enabled":True,"role":"send"},"bot":{"enabled":True,"role":"send"}}
+            await req("/api/ai/settings",settings)
+            await req("/api/ai/standing/web_ai",{"targets":["-123"],"password":"admin"})
+            assert (await req("/api/ai/settings"))["web"]["standing_targets"]==["-123"]
+            assert not (await req("/api/ai/settings"))["bot"]["standing_targets"]
+            assert (await req("/api/ai/chat",{"question":"normal"}))["answer"]=="done"
+            assert len(fake.sent)==2
+            assert (await req("/api/ai/chat",{"question":"web direct","direct_send":True}))["answer"]=="done"
+            assert fake.sent[-1]==(-123,"web direct")
+            assert (await req("/api/ai/chat",{"question":"after read","direct_send":True}))["answer"]=="done"
+            assert len(fake.sent)==3
+            db.write("UPDATE settings SET value='true' WHERE key='bot_enabled'")
+            db.write("UPDATE settings SET value='[111]' WHERE key='allowed_ids'")
+            web.engine.bot_status="已连接"
+            e=Event("/ai send bot direct");await web.engine.on_bot(e);assert "未配置" in e.replies[0]
+            assert len(fake.sent)==3
+            await req("/api/ai/standing/bot_ai",{"targets":["-123"],"password":"admin"})
+            e=Event("/ai normal");await web.engine.on_bot(e);assert e.replies==["done"] and len(fake.sent)==3
+            e=Event("/ai send bot direct");await web.engine.on_bot(e);assert e.replies==["done"] and fake.sent[-1]==(-123,"bot direct")
+            await req("/api/ai/standing/web_ai",{"targets":[],"password":"admin"})
+            await req("/api/ai/chat",{"question":"web direct","direct_send":True},status=400)
+            assert (await req("/api/ai/settings"))["bot"]["standing_targets"]==["-123"]
+            settings["bot"]={"enabled":True,"role":"read"}
+            await req("/api/ai/settings",settings)
+            assert not (await req("/api/ai/settings"))["bot"]["standing_targets"]
+            print("PASS standing sends default review, password gate, target scope, idempotency, revoke/downgrade, AI explicit action + post-read blocking and isolation")
+        finally:server.should_exit=True;await task
+asyncio.run(main())

@@ -317,3 +317,8 @@ label.square-check:not(.check):not(.switch),label.batch-select-all:not(.check):n
 .automation-live-toolbar{align-items:center;gap:8px}.automation-live-toolbar>input{width:min(290px,100%);min-width:0;margin:0}.automation-test-message{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;margin:8px 0;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--input);font:inherit;color:var(--text)}
 
 .archive-source-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+.mcp-preview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;font-size:.875rem}
+#mcp-settings .info-strip{margin-top:12px} #mcp-caps .square-check{margin:10px 0}
+
+#ai-chat-list{display:flex;flex-direction:column;gap:14px;margin:16px 0} .ai-chat-bubble{padding:14px 16px;max-width:min(90%,56rem);border:1px solid var(--border);border-radius:14px;overflow-wrap:anywhere} .ai-chat-bubble p{white-space:pre-wrap;margin:8px 0 0} .ai-user{align-self:flex-end;background:rgba(124,85,231,.13)} .ai-assistant{align-self:flex-start;background:rgba(125,135,160,.10)} #ai-settings .info-strip{margin:12px 0} #ai-settings details .square-check{margin:10px 0}
