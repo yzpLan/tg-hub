@@ -323,7 +323,8 @@ async def interval_qa():
     async def sleep(seconds):
         try:ticks[0]=next(times)
         except StopIteration:raise asyncio.CancelledError
-    def projection(limit):
+    def projection(limit,**kwargs):
+        assert kwargs.get("durable") is False
         projected.append(ticks[0])
         return 100 if ticks[0]==300 else 1
     fake_time=NS(monotonic=lambda:ticks[0])

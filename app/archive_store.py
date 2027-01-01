@@ -69,6 +69,8 @@ def initialize(create_dirs=True):
         CREATE TABLE IF NOT EXISTS archive_dirty(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
         CREATE TABLE IF NOT EXISTS archive_file_stats(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,count INTEGER NOT NULL,last_date TEXT NOT NULL,last_mid INTEGER NOT NULL,written_at TEXT NOT NULL,present INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope,batch,chat,day));
         CREATE INDEX IF NOT EXISTS archive_file_source ON archive_file_stats(scope,chat,present);
+        CREATE TABLE IF NOT EXISTS archive_projection_signatures(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,day TEXT NOT NULL,content_bytes INTEGER NOT NULL,content_digest TEXT NOT NULL,
+            PRIMARY KEY(scope,batch,chat,day),FOREIGN KEY(scope,batch,chat,day) REFERENCES archive_file_stats(scope,batch,chat,day) ON DELETE CASCADE) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS archive_hidden(scope TEXT NOT NULL,batch TEXT NOT NULL,chat TEXT NOT NULL,mid INTEGER NOT NULL,PRIMARY KEY(scope,batch,chat,mid));
         CREATE TABLE IF NOT EXISTS archive_suppressed(chat TEXT NOT NULL,mid INTEGER NOT NULL,day TEXT NOT NULL,PRIMARY KEY(chat,mid));
         CREATE TABLE IF NOT EXISTS archive_tasks(id TEXT PRIMARY KEY,chat TEXT NOT NULL,title TEXT NOT NULL,keyword TEXT NOT NULL DEFAULT '',start TEXT NOT NULL,end TEXT NOT NULL,scan_limit INTEGER NOT NULL,status TEXT NOT NULL,result TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,updated TEXT NOT NULL);
@@ -117,7 +119,7 @@ def initialize(create_dirs=True):
                 try:
                     present=int(path.is_file());written=datetime.fromtimestamp(path.stat().st_mtime,timezone.utc).isoformat() if present else ""
                 except FileNotFoundError:present=0;written=""
-                c.execute("INSERT OR IGNORE INTO archive_file_stats VALUES(?,?,?,?,?,?,?,?,?)",(r["scope"],r["batch"],r["chat"],r["day"],r["n"],r["last_date"],r["last_mid"],written,present))
+                c.execute("INSERT OR IGNORE INTO archive_file_stats(scope,batch,chat,day,count,last_date,last_mid,written_at,present) VALUES(?,?,?,?,?,?,?,?,?)",(r["scope"],r["batch"],r["chat"],r["day"],r["n"],r["last_date"],r["last_mid"],written,present))
                 if not present:hide_projection(c,r,r["last_mid"])
             c.execute("INSERT INTO settings VALUES('archive_file_stats_v1','true')")
         # Enrich older replies only from records still present in the same archive.
@@ -129,6 +131,7 @@ def initialize(create_dirs=True):
                 dirty(c,r["scope"],r["batch"],r["chat"],r["day"])
             c.execute("INSERT INTO settings VALUES('archive_context_v1','true')")
         c.execute("UPDATE archive_tasks SET status='interrupted',error='服务重启，同步已中断，可重新同步',updated=? WHERE status='running'",(db.utcnow(),))
+        verify_projection_signatures(c)
 
 def local_reply(c,scope,batch,chat,mid):
     row=c.execute("""SELECT sender,body,filename,kind FROM archive_records r WHERE scope=? AND batch=? AND chat=? AND mid=?
@@ -569,9 +572,93 @@ PROJECTION_CLONE_MIN=64*1024
 # Process-local identity cache: after restart the first changed file is rebuilt.
 # This also prevents a partial append retry from using an incomplete prefix.
 _APPEND_STATES={}
+# Recently changed automatic files are settled only on explicit archive-now
+# or graceful exit. Ordinary running uses OS writeback, not global sync.
+_WRITEBACK_PATHS={}
 
 def _file_identity(st):
     return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+
+def _snapshot_signature(messages,tz):
+    digest=hashlib.sha256();size=0
+    for m in messages:
+        chunk=log_text(m,tz,False).encode("utf-8")
+        digest.update(chunk);size+=len(chunk)
+    return size,digest.hexdigest()
+
+def _file_signature(path):
+    import stat
+    flags=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)
+    with os.fdopen(os.open(path,flags),"rb") as fp:
+        before=os.fstat(fp.fileno())
+        if not stat.S_ISREG(before.st_mode):raise OSError("archive path is not a regular file")
+        digest=hashlib.sha256()
+        while True:
+            chunk=fp.read(1024*1024)
+            if not chunk:break
+            digest.update(chunk)
+        after=os.fstat(fp.fileno())
+        if _file_identity(after)!=_file_identity(before) or _file_identity(path.stat(follow_symlinks=False))!=_file_identity(before):
+            raise OSError("archive changed during verification")
+        return before.st_size,digest.hexdigest()
+
+def verify_projection_signatures(c):
+    """Requeue tracked, existing live files that differ from committed bytes.
+
+    Missing files remain governed by the manual-delete/hide policy. Only
+    surviving local records are used on retry, never Telegram history.
+    """
+    rows=c.execute("""SELECT f.*,a.folder,s.content_bytes,s.content_digest FROM archive_file_stats f
+        JOIN archive_projection_signatures s ON s.scope=f.scope AND s.batch=f.batch AND s.chat=f.chat AND s.day=f.day
+        JOIN archive_folders a ON a.chat=f.chat
+        WHERE f.scope='live' AND f.present=1 AND s.content_digest<>''
+        AND NOT EXISTS(SELECT 1 FROM archive_dirty d WHERE d.scope=f.scope AND d.batch=f.batch AND d.chat=f.chat AND d.day=f.day)""").fetchall()
+    for row in rows:
+        try:
+            path=file_path(row,row["folder"])
+            if not path.is_file():continue
+            if path.stat().st_size==row["content_bytes"] and _file_signature(path)==(row["content_bytes"],row["content_digest"]):continue
+        except FileNotFoundError:
+            continue
+        except (OSError,ValueError):
+            # Retry via the normal safe path; errors are reported by projection.
+            pass
+        dirty(c,row["scope"],row["batch"],row["chat"],row["day"])
+
+def _note_writeback(path,durable):
+    if durable:
+        _WRITEBACK_PATHS.pop(path,None)
+        return
+    _WRITEBACK_PATHS[path]=_file_identity(path.stat(follow_symlinks=False))
+    if len(_WRITEBACK_PATHS)>512:_WRITEBACK_PATHS.pop(next(iter(_WRITEBACK_PATHS)))
+
+def _settle_writeback():
+    """Called under LOCK: sync only recent unchanged files, no global fsync."""
+    import stat
+    failed=0
+    for path,identity in list(_WRITEBACK_PATHS.items()):
+        try:
+            if path.resolve()!=path or not path.is_relative_to(ROOT.resolve()):
+                _WRITEBACK_PATHS.pop(path,None);continue
+            flags=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)
+            with os.fdopen(os.open(path,flags),"rb") as fp:
+                current=os.fstat(fp.fileno())
+                if not stat.S_ISREG(current.st_mode) or _file_identity(current)!=identity:
+                    _WRITEBACK_PATHS.pop(path,None);continue
+                os.fsync(fp.fileno())
+            _WRITEBACK_PATHS.pop(path,None)
+        except FileNotFoundError:
+            _WRITEBACK_PATHS.pop(path,None)
+        except OSError:
+            failed+=1
+    return failed
+
+def _sync_removed_parent(path):
+    # Deletion of the last projected record is rare, but a resurrected
+    # directory entry after a filesystem crash must not retain old text.
+    fd=os.open(path.parent,os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0))
+    try:os.fsync(fd)
+    finally:os.close(fd)
 
 def _projection_payload(messages,tz):
     """Bound memory use; large/history projections keep the streaming path."""
@@ -590,7 +677,7 @@ def _remember_projection(path,count):
         _APPEND_STATES.pop(path,None)
 
 
-def _append_projection(path,before,old,payload):
+def _append_projection(path,before,old,payload,*,durable=True):
     """Append only a verified suffix to the exact file observed before opening.
 
     The caller has durably committed the dirty row before opening this file.
@@ -608,7 +695,7 @@ def _append_projection(path,before,old,payload):
             n=fp.write(tail)
             if not n:raise OSError("incomplete archive append")
             tail=tail[n:]
-        os.fsync(fp.fileno())
+        if durable:os.fsync(fp.fileno())
         written=os.fstat(fp.fileno())
         fp.seek(0)
         content=fp.read(len(payload)+1)
@@ -617,8 +704,8 @@ def _append_projection(path,before,old,payload):
             raise OSError("archive changed during append")
 
 
-def write_projection(path,messages,tz,allow_clone=True,append_count=None):
-    """Write exactly the desired snapshot with an atomic replace and fsync.
+def write_projection(path,messages,tz,allow_clone=True,append_count=None,*,durable=True):
+    """Write exactly the desired snapshot; ordinary files may use OS writeback.
 
     A verified identical projection needs no file write. A live-only,
     complete suffix can append directly after a durable dirty checkpoint,
@@ -659,8 +746,9 @@ def write_projection(path,messages,tz,allow_clone=True,append_count=None):
                 pass
         if isinstance(prefix,tuple):
             before,old=prefix
-            _append_projection(path,before,old,payload)
+            _append_projection(path,before,old,payload,durable=durable)
             _remember_projection(path,len(messages))
+            _note_writeback(path,durable)
             return "append"
         with tempfile.NamedTemporaryFile(mode="w+b",dir=path.parent,prefix=".archive-",delete=False) as fp:
             temp=Path(fp.name)
@@ -683,9 +771,11 @@ def write_projection(path,messages,tz,allow_clone=True,append_count=None):
                 if payload is None:
                     for m in messages:fp.write(log_text(m,tz,False).encode("utf-8"))
                 else:fp.write(payload)
-            fp.flush();os.fsync(fp.fileno())
+            fp.flush()
+            if durable:os.fsync(fp.fileno())
         os.replace(temp,path);temp=None
         _remember_projection(path,len(messages))
+        _note_writeback(path,durable)
         return mode
     finally:
         if src is not None:src.close()
@@ -702,10 +792,10 @@ class ProjectionResult(int):
         result.failed_files=failed_files
         return result
 
-def flush(limit=100,batch=None):
+def flush(limit=100,batch=None,*,durable=True,settle_writeback=False,wait_lock=False):
     """Project a source/day; generation checks preserve concurrent changes."""
-    if batch is None:db.flush_pending()
-    if not LOCK.acquire(blocking=False):return 0
+    if batch is None:db.flush_pending(durable=durable)
+    if not LOCK.acquire(blocking=wait_lock):return 0
     completed=[];failed=0
     try:
         if not writes_allowed(db.WORKSPACE_ID):return 0
@@ -714,12 +804,12 @@ def flush(limit=100,batch=None):
         select_args=(batch,limit) if batch is not None else (limit,)
         select_sql="SELECT * FROM archive_dirty"+where+" ORDER BY scope,batch,chat,day LIMIT ?"
         items=db.rows(select_sql,select_args,visible=False)
-        # A direct append must never start with an unprotected SQLite intent.
-        # Advance selected live revisions in one FULL transaction before any
-        # in-place file change, ensuring previously NORMAL WAL writes survive
-        # a power failure. Completed metadata is still committed together.
-        append_ready=bool(_APPEND_STATES and any(r["scope"]=="live" for r in items))
-        if append_ready:
+        # Before any asynchronous live write (or in-place append), persist
+        # the local records and dirty revision with one FULL intent transaction.
+        # If later derived metadata rolls back, this intent remains replayable.
+        live_items=any(r["scope"]=="live" for r in items)
+        append_ready=bool(_APPEND_STATES and live_items)
+        if append_ready or (not durable and live_items):
             with db.conn() as c:
                 c.execute("BEGIN IMMEDIATE")
                 items=[dict(r) for r in c.execute(select_sql,select_args)]
@@ -734,7 +824,7 @@ def flush(limit=100,batch=None):
                     f=c.execute("SELECT folder FROM archive_folders WHERE chat=?",(row["chat"],)).fetchone()
                     if not f:raise ValueError("archive folder missing")
                     path=file_path(row,f["folder"])
-                    old=c.execute("SELECT present,last_mid,count,last_date FROM archive_file_stats WHERE scope=? AND batch=? AND chat=? AND day=?",args).fetchone()
+                    old=c.execute("SELECT f.present,f.last_mid,f.count,f.last_date,s.content_bytes,s.content_digest FROM archive_file_stats f                          LEFT JOIN archive_projection_signatures s ON s.scope=f.scope AND s.batch=f.batch AND s.chat=f.chat AND s.day=f.day                          WHERE f.scope=? AND f.batch=? AND f.chat=? AND f.day=?",args).fetchone()
                     previous_present=bool(old and old["present"])
                     if previous_present and not path.is_file():
                         hide_projection(c,row,old["last_mid"])
@@ -742,14 +832,17 @@ def flush(limit=100,batch=None):
                     messages=[dict(x) for x in c.execute("""SELECT * FROM archive_records WHERE scope=? AND batch=? AND chat=? AND day=?
                         AND NOT EXISTS(SELECT 1 FROM archive_hidden h WHERE h.scope=archive_records.scope AND h.batch=archive_records.batch AND h.chat=archive_records.chat AND h.mid=archive_records.mid) ORDER BY date,mid""",args)]
                 unchanged=False;changed=False
+                file_durable=durable or row["scope"]!="live"
+                signature=_snapshot_signature(messages,tz) if messages and row["scope"]=="live" else (-1,"")
                 if messages:
                     append_count=old["count"] if append_ready and previous_present and row["scope"]=="live" else None
-                    unchanged=write_projection(path,messages,tz,allow_clone=row["scope"]=="live",append_count=append_count)=="unchanged"
+                    unchanged=write_projection(path,messages,tz,allow_clone=row["scope"]=="live",append_count=append_count,durable=file_durable)=="unchanged"
                     changed=not unchanged
                 else:
-                    _APPEND_STATES.pop(path,None)
+                    _APPEND_STATES.pop(path,None);_WRITEBACK_PATHS.pop(path,None)
                     changed=path.is_file()
                     path.unlink(missing_ok=True)
+                    if changed:_sync_removed_parent(path)
                     parent=path.parent;stop=ROOT.resolve()/row["scope"]
                     while parent!=stop and parent.is_relative_to(stop):
                         try:parent.rmdir()
@@ -758,17 +851,19 @@ def flush(limit=100,batch=None):
                 stats=(len(messages),messages[-1]["date"],max(m["mid"] for m in messages),db.utcnow()) if messages else None
                 same_stats=bool(previous_present and unchanged and stats is not None and
                                 (old["count"],old["last_date"],old["last_mid"])==stats[:3])
-                completed.append((args,row["revision"],stats,previous_present,same_stats,changed,len(messages)))
+                same_signature=bool(old and (old["content_bytes"],old["content_digest"])==signature)
+                completed.append((args,row["revision"],stats,previous_present,same_stats,changed,len(messages),signature,same_signature))
             except (OSError,ValueError):
                 # Leave outbox entry pending; retry on a subsequent worker pass.
                 failed+=1
                 continue
-        # Commit derived file metadata in one durable transaction per batch.
-        # On interruption the entire uncommitted outbox remains replayable.
+        # Pure automatic live metadata is derived, so NORMAL is appropriate.
+        # A surviving dirty intent or the stored signature repairs an existing
+        # interrupted file at startup; manual/history commits remain FULL.
         if completed:
-            with db.conn() as c:
+            with db.conn(replayable=not durable and all(x[0][0]=="live" for x in completed)) as c:
                 c.execute("BEGIN IMMEDIATE")
-                for args,revision,stats,previous_present,same_stats,changed,rows in completed:
+                for args,revision,stats,previous_present,same_stats,changed,rows,signature,same_signature in completed:
                     if stats is not None and previous_present:
                         # Do not rewrite the (scope,chat,present) index on
                         # every append. present=1 is unchanged.
@@ -778,7 +873,11 @@ def flush(limit=100,batch=None):
                         c.execute("""INSERT INTO archive_file_stats VALUES(?,?,?,?,?,?,?,?,1)
                             ON CONFLICT(scope,batch,chat,day) DO UPDATE SET count=excluded.count,last_date=excluded.last_date,last_mid=excluded.last_mid,written_at=excluded.written_at,present=1""",(*args,*stats))
                     else:c.execute("DELETE FROM archive_file_stats WHERE scope=? AND batch=? AND chat=? AND day=?",args)
+                    if stats is not None and args[0]=="live" and not same_signature:
+                        c.execute("""INSERT INTO archive_projection_signatures VALUES(?,?,?,?,?,?)
+                            ON CONFLICT(scope,batch,chat,day) DO UPDATE SET content_bytes=excluded.content_bytes,content_digest=excluded.content_digest""",(*args,*signature))
                     c.execute("DELETE FROM archive_dirty WHERE scope=? AND batch=? AND chat=? AND day=? AND revision=?",(*args,revision))
+        if settle_writeback:failed+=_settle_writeback()
     finally:LOCK.release()
     return ProjectionResult(len(completed),sum(int(x[5]) for x in completed),sum(x[6] for x in completed if x[5]),failed)
 

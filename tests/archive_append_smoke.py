@@ -57,7 +57,7 @@ with db.runtime_wal():
     project("rewrite")
     # Failed writes never clear the durable intent or reuse the stale cache.
     assert add(6,50,"partial write")
-    def interrupted(path,before,old,payload):
+    def interrupted(path,before,old,payload,**kwargs):
         with path.open("ab") as fp:
             fp.write(payload[len(old):len(old)+3]);fp.flush();os.fsync(fp.fileno())
         raise OSError("simulated interrupted append")
@@ -79,13 +79,13 @@ gen=%r
 stamp=datetime.fromisoformat(%r)
 def add(mid,offset):
     assert a.put('live','',chat,'synthetic',mid,stamp+timedelta(seconds=offset),'QA','child crash','texts',require_enabled=True,generation=gen,ingest_method='event',replayable=True)
-def abrupt(path,before,old,payload):
+def abrupt(path,before,old,payload,**kwargs):
     with path.open('ab') as fp:
         fp.write(payload[len(old):len(old)+5]);fp.flush();os.fsync(fp.fileno())
     os._exit(17)
 with db.runtime_wal():
     add(8,70);assert a.flush()==1
-    add(9,80);a._append_projection=abrupt;a.flush()
+    add(9,80);a._append_projection=abrupt;a.flush(durable=False)
 raise RuntimeError("append not attempted")
 """%(chat,gen,stamp.isoformat())
     done=subprocess.run([sys.executable,"-c",code])

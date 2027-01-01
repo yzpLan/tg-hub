@@ -399,9 +399,13 @@ async def source_resolve(body:ResolveSource,csrf=Depends(auth)):return await eng
 @app.post("/api/sources")
 async def source_add(body:Source,csrf=Depends(auth)):
     v=await engine.resolve(body.ref)
-    n=db.write("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled,retention_days,archive_started_at) VALUES(?,?,?,0,?,'')",(v["chat"],body.title.strip() or v["title"],body.keyword,archive_store.default_days()))
+    # Manual add is an explicit request to start collecting subsequent live
+    # events. Resolve/check permission first; insert enabled + generation
+    # atomically, and never change an existing or imported source on conflict.
+    generation=db.utcnow()
+    n=db.write("INSERT OR IGNORE INTO sources(chat,title,keyword,enabled,retention_days,archive_started_at) VALUES(?,?,?,1,?,?)",(v["chat"],body.title.strip() or v["title"],body.keyword,archive_store.default_days(),generation))
     if not n:raise UserError("该来源已存在，请在列表中编辑")
-    db.log("archive",f"添加来源：{body.title.strip() or v['title']} ({v['chat']})，默认暂停")
+    db.log("archive",f"添加来源：{body.title.strip() or v['title']} ({v['chat']})，已开启实时归档，仅采集后续新消息")
     return v
 @app.post("/api/sources/{chat}/edit")
 async def source_edit(chat:str,body:SourceEdit,csrf=Depends(auth)):

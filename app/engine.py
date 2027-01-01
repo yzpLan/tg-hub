@@ -268,12 +268,12 @@ class Engine:
         try:
             # Graceful stop projects only local records. A remaining durable
             # dirty key is safely replayed at next startup, without Telegram.
-            done=await asyncio.to_thread(archive_store.flush,500)
+            done=await asyncio.to_thread(archive_store.flush,500,settle_writeback=True,wait_lock=True)
             self._log_archive_projection(done)
         except Exception:
             import logging
             logging.getLogger(__name__).warning("Local archive projection at shutdown did not complete")
-        finally:db.flush_pending()
+        finally:db.flush_pending(durable=True)
     def state(self):
         return {"user":self.user_status,"bot":self.bot_status,"qr":self.qr,"active_job":self.busy,"user_identity":self.user_identity if self.user_status=="已连接" else None,"bot_identity":self.bot_identity if self.bot_status=="已连接" else None,"folder_sync":registry.folder_status(registry.get(db.WORKSPACE_ID))}
     def client(self,name,cfg):
@@ -720,9 +720,9 @@ class Engine:
         # The buffered implementation drains its accepted records in flush().
         keys=lambda:{(r["scope"],r["batch"],r["chat"],r["day"]) for r in db.rows("SELECT scope,batch,chat,day FROM archive_dirty")}
         before=keys()
-        done=archive_store.flush(max(100,len(before)))
+        done=archive_store.flush(max(100,len(before)),settle_writeback=True)
         after=keys()
-        return {"files_written":int(done),"files_changed":getattr(done,"changed_files",0),"messages":getattr(done,"message_count",0),"files_pending":len(after),"ok":not bool(before&after)}
+        return {"files_written":int(done),"files_changed":getattr(done,"changed_files",0),"messages":getattr(done,"message_count",0),"files_pending":len(after),"ok":not bool(before&after) and not getattr(done,"failed_files",0)}
 
     async def flush_archive_now(self):
         if self.archive_projection_busy():raise UserError("归档正在处理，请稍后重试")
@@ -762,7 +762,7 @@ class Engine:
                     # on every tick so shortening or extending takes effect
                     # without a restart. Explicit manual/history tasks flush now.
                     async with self.archive_projection_lock:
-                        done=await asyncio.to_thread(archive_store.flush,100)
+                        done=await asyncio.to_thread(archive_store.flush,100,durable=False)
                         self._log_archive_projection(done)
                         self.archive_projection_last=time.monotonic()
                         self.archive_projection_retry_at=self.archive_projection_last+2 if done>=100 else None

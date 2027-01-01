@@ -1,5 +1,6 @@
 """Synthetic Telethon session WAL comparison; no real accounts or network."""
 from pathlib import Path
+from unittest.mock import patch
 import os,time,json,sqlite3,datetime
 from telethon.sessions import SQLiteSession
 from telethon import types
@@ -20,9 +21,13 @@ start=io()
 for minute in range(60):
     users=[types.User(id=i,access_hash=1000+i,first_name="Synthetic",last_name=str(i),username=f"qa{i}") for i in range(1,31)]
     obj=types.contacts.ResolvedPeer(peer=types.PeerUser(1),users=users,chats=[])
-    s.process_entities(obj)
+    # Advance the entity recency clock by a real simulated minute rather
+    # than accidentally measuring all rows in the same wall-clock second.
+    stamp=datetime.datetime(2026,1,1,tzinfo=datetime.timezone.utc)+datetime.timedelta(minutes=minute)
+    with patch("telethon.sessions.sqlite.time.time",return_value=stamp.timestamp()):
+        s.process_entities(obj)
     for i in range(1,15):
-        s.set_update_state(i,types.updates.State(pts=minute,qts=0,date=datetime.datetime.now(datetime.timezone.utc),seq=minute,unread_count=0))
+        s.set_update_state(i,types.updates.State(pts=minute,qts=0,date=stamp,seq=minute,unread_count=0))
     s.save()
 s.close()
 time.sleep(1)
@@ -31,5 +36,6 @@ r=cls(str(p))
 assert r.auth_key.key==b"x"*256 and r.dc_id==2
 assert r.get_entity_rows_by_id(30)==(30,1030)
 assert r.get_update_state(14).pts==59
+assert r._conn.execute("SELECT date FROM entities WHERE id=30").fetchone()[0]==int(stamp.timestamp())
 r.close()
 print(json.dumps({"mode":mode,"bytes":{k:v-start.get(k,0) for k,v in after.items()}}))

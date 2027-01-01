@@ -49,6 +49,7 @@ async def workload():
     if hasattr(e,"_archive_ready"):
         e._archive_ready(e.user,force=True);e.archive_live_since=base
     next_tick=0;pending=[]
+    use_writeback=hasattr(a,"_settle_writeback") and os.getenv("PROJECTION_WRITEBACK","1")=="1"
     def project_through(at):
         nonlocal next_tick
         global flushes,next_batch
@@ -57,7 +58,8 @@ async def workload():
                 clock_at(next_batch);db.flush_pending();next_batch+=batch_interval
         while next_tick<=at:
             clock_at(next_tick)
-            done=a.flush(100);flushes+=done
+            done=a.flush(100,durable=False) if use_writeback else a.flush(100)
+            flushes+=done
             if shared_interval:e._log_archive_projection(done)
             next_tick+=interval
     for minute in range(60):
@@ -96,7 +98,8 @@ async def workload():
         if hasattr(e,"_commit_archive_checks") and (minute%cp_every==0 or minute==59):e._commit_archive_checks(pending)
     project_through(3600)
     clock_at(3600)
-    done=a.flush(100);flushes+=done
+    done=a.flush(100,settle_writeback=True) if use_writeback else a.flush(100)
+    flushes+=done
     if shared_interval:e._log_archive_projection(done)
     assert db.rows("SELECT count(*) n FROM archive_records")[0]["n"]==420-deleted
     assert db.rows("SELECT count(*) n FROM archive_dirty")[0]["n"]==0
@@ -116,4 +119,4 @@ with db.runtime_wal():
     t=time.monotonic();before=io();asyncio.run(workload())
 time.sleep(2)
 after=io()
-print(json.dumps({"records":420-deleted,"ingested":420,"edits":30,"deleted":deleted,"unrelated_deletes":unrelated_deletes,"events":db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"],"low_write":low_write,"projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
+print(json.dumps({"records":420-deleted,"ingested":420,"edits":30,"deleted":deleted,"unrelated_deletes":unrelated_deletes,"events":db.rows("SELECT count(*) n FROM events WHERE kind='archive'")[0]["n"],"low_write":low_write,"writeback":hasattr(a,"_settle_writeback") and os.getenv("PROJECTION_WRITEBACK","1")=="1","projected_files":flushes,"interval":interval,"checkpoint_minutes":cp_every,"batch_seconds":batch_interval if hasattr(db,"flush_pending") else 0,"seconds":time.monotonic()-t,"bytes":{k:v-before.get(k,0) for k,v in after.items()}}))
