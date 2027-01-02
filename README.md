@@ -61,9 +61,11 @@ AI 与 MCP 默认关闭，分别按当前工作空间授权。AI 需要用户自
 
 ## 快速部署
 
-支持 Linux amd64 / arm64，Docker + Compose 即可运行。
+支持 Linux amd64 / arm64，只需 Docker 即可运行。
 
-以下两种部署方式任选其一，使用同一份 Compose 配置。先将两个宿主机目录替换为实际路径，提前创建目录并允许容器用户（UID 1000、GID 1001）写入。
+以下两种部署方式任选其一。先将示例中的两个宿主机目录替换为实际路径，提前创建目录并允许容器用户（UID 1000、GID 1001）写入。
+
+### 方式一：Docker Compose（推荐）
 
 ~~~yaml
 services:
@@ -80,25 +82,33 @@ services:
       - TZ=Asia/Shanghai
 ~~~
 
-### 方式一：Portainer（图形界面）
-
-新建 Stack，粘贴上面的 Compose 配置，点击 Deploy the stack 即可。
-
-### 方式二：Docker Compose（命令行）
-
-在服务器上新建部署目录，将上面的配置保存为 `compose.yaml`，然后在该目录执行：
+- **图形界面**：在 Portainer、飞牛等支持 Compose 的容器管理器中创建项目或 Stack，粘贴配置并部署。
+- **命令行**：将配置保存为 `compose.yaml`，在该文件所在目录执行：
 
 ~~~bash
 docker compose up -d
 ~~~
 
-无需安装 Portainer。
+### 方式二：Docker Run
+
+无需 Compose，在服务器终端直接执行：
+
+~~~bash
+docker run -d \
+  --name tg-hub \
+  --restart always \
+  -p 8786:8786 \
+  -v /path/to/tg-hub/data:/data \
+  -v /path/to/tg-hub/downloads:/downloads \
+  -e TZ=Asia/Shanghai \
+  ghcr.io/yzplan/tg-hub:latest
+~~~
 
 ### 首次登录
 
 部署成功后访问 `http://服务器IP:8786`，默认用户名为 `root`。首次登录密码二选一：
 
-- **自己设置**：在 Compose 的 environment 中添加 `TG_HUB_ADMIN_PASSWORD=你自己的密码`，首次安装直接使用指定密码，不生成文件。
+- **自己设置**：Compose 的 environment 中添加 `TG_HUB_ADMIN_PASSWORD=你自己的密码`；Docker Run 则在镜像名称之前追加 `-e 'TG_HUB_ADMIN_PASSWORD=你自己的密码'`。首次安装直接使用指定密码，不生成文件。
 - **不设置**：系统自动生成随机密码，在宿主机 data 目录打开 `initial-admin-password.txt`；也可用命令 `docker exec tg-hub cat /data/initial-admin-password.txt` 查看（Portainer 用户可在容器 Console 执行 `cat /data/initial-admin-password.txt`）。密码不会显示在日志里，第一次修改密码后文件自动删除。
 
 > 仅在可信局域网使用，不要直接向公网开放端口。自设密码不要求最少长度或字符组合，但不能使用旧固定默认密码 `admin`，建议选用强密码。升级保留原有非默认密码；仍使用旧固定默认密码的实例会自动安全轮换。
@@ -123,12 +133,14 @@ docker compose up -d
 
 ### 更新
 
-先停止服务并备份上述两个持久挂载。Portainer 更新原 Stack、重新拉取镜像即可；命令行在原目录执行：
+先停止服务并备份上述两个持久挂载。Portainer 等图形界面可更新原项目、重新拉取镜像；Docker Compose 命令行在原目录执行：
 
 ~~~bash
 docker compose pull
 docker compose up -d
 ~~~
+
+使用 Docker Run 部署时，先执行 `docker pull ghcr.io/yzplan/tg-hub:latest`，停止并移除原容器（不要删除挂载数据），再用原来的 `docker run` 命令重新创建容器。
 
 使用完整 release Compose 时，命令加上 `-f compose.release.yml`。不要更换或删除旧挂载、随意更改 Stack 名称或执行会删除数据卷的命令；固定版本用户应先修改镜像版本。不要同时运行两个会执行同一 Telegram 自动化的实例。
 
