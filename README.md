@@ -1,78 +1,171 @@
-# TG Hub · 自托管 Telegram 管理中心
+<div align="center">
+  <img src="static/favicon.svg" alt="TG Hub" width="84" height="84">
+  <h1>TG Hub</h1>
+  <p><strong>自托管 Telegram 管理中心</strong></p>
+  <p>让消息、文件、任务和 AI 在一个工作台里协同工作。</p>
+  <p>
+    <a href="https://github.com/yzpLan/tg-hub/releases"><img src="https://img.shields.io/github/v/release/yzpLan/tg-hub?label=release" alt="最新版本"></a>
+    <a href="https://github.com/yzpLan/tg-hub/actions/workflows/images.yml"><img src="https://github.com/yzpLan/tg-hub/actions/workflows/images.yml/badge.svg?branch=stable" alt="构建与测试"></a>
+    <a href="https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub"><img src="https://img.shields.io/badge/Platform-amd64%20%7C%20arm64-7c3aed" alt="amd64 与 arm64"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="AGPL-3.0"></a>
+  </p>
+  <p><a href="#快速部署">快速部署</a> · <a href="#核心功能">核心功能</a> · <a href="docs/AI.md">AI 助手</a> · <a href="docs/MCP.md">MCP 接入</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://github.com/yzpLan/tg-hub/issues">问题反馈</a></p>
+</div>
 
-把 Telegram 聊天归档、附件下载、自动转发和定时任务集中到一个本地 Web 管理界面。支持多账号独立工作空间，不需要外部数据库、AI API 或共享 Telegram 会话。
+---
 
-> **1.1.7 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
+TG Hub 面向 NAS、家庭服务器和个人 Telegram 用户。它把聊天归档、附件下载、自动转发、定时任务与可选的 AI 助手放在一个 Web 管理界面里，让你用自己的账号、在自己的设备上管理自己的数据。
 
-## 主要功能
+- **一个容器**：无需额外数据库或模型容器，支持 amd64 / arm64。
+- **多账号独立空间**：账号、聊天记录、下载和任务隔离管理。
+- **AI 与 MCP 按需开启**：不用 AI 也能使用基本功能；模型与权限由你配置。
+- **开源、自托管**：本地持久保存数据，支持备份迁移，不强制付费或捐赠。
 
-- **多账号**：个人账号二维码登录、两步验证；独立工作空间及 Telegram Bot、状态检测和会话缓存。
-- **聊天归档**：实时采集、关键词过滤、按来源自定义保留期限；历史同步独立任务、筛选、分页和导出。
-- **下载中心**：Bot 转发附件或提交 Telegram 消息链接、公开 HTTP/HTTPS 文件直链；分类保存、持久队列、进度、暂停/继续、失败重试、去重与清理。
-- **自动化**：自动转发规则、包含/排除正则、命令前缀；Cron 定时发送；编辑时可预览确认并真实测试一次。
-- **日志与维护**：实时和历史日志、类别与级别筛选、详细异常、重试修复、手动清空日志、独立最近活动；敏感操作验证管理员密码。
-- **管理界面**：深浅主题、桌面和移动布局、统一列表分页与批量管理；隔离配置导出及导入。
+## 核心功能
 
-新手动添加的来源默认开启实时归档；自动转发或定时任务默认不开启。TG Hub 不绕过 Telegram 内容保护、不保存自毁消息，不提供 BT/磁力、网页视频解析或登录 Cookie 下载。
+| 功能 | 能做什么 |
+| --- | --- |
+| 💬 聊天归档 | 实时采集群组、频道及有权限的会话；关键词过滤、保留期限、历史补采、筛选和导出。 |
+| 📥 下载中心 | 转发附件给机器人，或提交 Telegram 消息链接、公开 HTTP/HTTPS 文件直链；分类保存、进度与队列管理。 |
+| ⏱️ 自动化 | 按规则转发消息，Cron 定时发送，支持关键词、正则表达式、命令前缀和单次测试。 |
+| 🤖 AI 助手 | 网页与 Telegram Bot 均可问答、查任务、找消息、分析群聊；可保存和切换多个兼容模型。 |
+| 🔌 MCP 接入 | 将已授权的查询、任务管理及消息发送工具提供给支持 Streamable HTTP + Bearer 的 AI 客户端。 |
+| 🖥️ 工作台 | 多账号切换、实时状态、分类日志、桌面/手机布局、深浅主题及数据维护。 |
+
+### 从自然语言开始
+
+启用 AI 后，不必记全部菜单路径，直接问：
+
+- “最近三天，各个归档群里有哪些值得关注的新工具和软件更新？”
+- “帮我查一下今天的定时任务，还有机器人的实际回复。”
+- “我下载过的某个文件保存在什么位置？”
+- “这个工作空间有多少个归档来源？哪些采集异常？”
+
+大范围消息可以先在本地筛选、去重，再由模型分析候选；如需完整回顾，也可明确要求逐条总结。AI 会提供实际扫描和分析范围，重点速览可能遗漏。支持网页快捷命令和 Bot 的 `/ai`、`/model` 入口。
+
+AI 与 MCP 默认关闭，分别按当前工作空间授权。AI 需要用户自己的兼容 API，问题及本轮查询结果会发送给所选模型服务商。消息发送档需明确授予，建议从只读开始。详见 [AI 配置与数据说明](docs/AI.md) 和 [MCP 接入与权限说明](docs/MCP.md)。
 
 ## 快速部署
 
-安装要求：Docker Engine、Docker Compose v2；镜像目标架构为 Linux x86-64 (amd64) 和 ARM64。实际发布架构以 GHCR manifest 为准。
+**安装要求：** Docker Engine + Docker Compose；支持 Linux amd64 和 arm64。已有 Portainer、群晖、飞牛或其他 NAS 的 Docker 环境即可尝试，不需要安装 Python。
 
-下载本仓库的 [compose.release.yml](compose.release.yml) 和 [.env.example](.env.example)，在同一目录执行：
+### 方式一：Portainer / Docker Compose（推荐）
 
-~~~sh
-cp .env.example .env
-mkdir -p data downloads
-id -u
-id -g
-# 修改 .env 中的 PUID/PGID 为当前有权写入两个目录的用户和组。
-# 如使用不同用户，提前将两个目录的所有权设置为对应 UID/GID。
-docker compose -f compose.release.yml pull
-docker compose -f compose.release.yml up -d
+在 Portainer 中新增 Stack，粘贴下面的 Compose。在 Stack 环境变量中设置 `TG_HUB_ADMIN_PASSWORD` 为自己的强密码，再部署。数据和下载先使用 Docker 持久卷，无须提前创建宿主机目录。
+
+~~~yaml
+services:
+  tg-hub:
+    image: ghcr.io/yzplan/tg-hub:latest
+    restart: unless-stopped
+    ports:
+      - "${TG_HUB_BIND:-127.0.0.1}:8786:8786"
+    environment:
+      TZ: Asia/Shanghai
+      TG_HUB_ADMIN_PASSWORD: "${TG_HUB_ADMIN_PASSWORD:?Set a strong password first}"
+      TG_HUB_DATA: /data
+      TG_HUB_DOWNLOADS: /downloads
+    volumes:
+      - tg_hub_data:/data
+      - tg_hub_downloads:/downloads
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  tg_hub_data:
+  tg_hub_downloads:
 ~~~
 
-预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.1.7`。`:beta` 为独立测试通道，不建议日常使用。
+- **本机访问：** 打开 `http://127.0.0.1:8786`，管理员用户名为 `root`，密码为上面设置的密码。
+- **可信局域网访问：** 将 `TG_HUB_BIND` 设为 NAS 的实际私有 IP，再通过 `http://NAS的IP:8786` 访问；不要直接向公网开放 8786。
+- **固定保存位置：** 如果希望将下载直接放到 NAS 指定目录，推荐使用仓库提供的 [完整 Compose](compose.release.yml) 与 [环境变量示例](.env.example)，将环境变量中的两个挂载目录设置为宿主机绝对路径，并设置具有写入权限的 PUID / PGID。
 
-**Portainer / NAS**：新建 Stack，将 release Compose 内容填入；根据本机路径设置环境变量。建议使用绝对宿主机目录路径，确保 PUID/PGID 有写入权限。默认只绑定 `127.0.0.1:8786`，要在可信局域网直接访问，可将 `TG_HUB_BIND` 设为 NAS 私有 IP；不建议直接对公网暴露端口。
+### 方式二：命令行
 
-首次访问：默认 Web 管理员 `root` / `admin`。强烈建议在首次安装前通过 `TG_HUB_ADMIN_PASSWORD` 设置自己的强密码。此初始设置只作用于空的数据目录；之后在右上角个人信息修改用户名、密码和头像。登录凭据绝不应提交 Git。
+将上面的内容保存为 `compose.yaml`，在同目录创建 `.env`，填写 `TG_HUB_ADMIN_PASSWORD=你的强密码`，需要局域网访问时再填写 NAS 的真实私有 IP 作为 `TG_HUB_BIND`。保护 .env，不将密码提交到 Git。
 
-若使用 HTTPS 反向代理，优先保留原始 Host（含端口）；代理重写时可将 `TG_HUB_PUBLIC_ORIGINS` 设置为完整外部访问地址。HTTPS 专用部署可设置 `TG_HUB_SECURE_COOKIE=1`。程序校验同源与 CSRF。详细设置见 [.env.example](.env.example)。
+~~~bash
+docker compose pull
+docker compose up -d
+~~~
 
-### 目录和配置
+当前正式版：**1.1.7**。默认使用 `ghcr.io/yzplan/tg-hub:latest` 正式通道；如需锁定版本，改用 `ghcr.io/yzplan/tg-hub:1.1.7`。预发布 `:beta` 不建议日常使用。镜像实际架构及版本见 [GHCR](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub)。
 
-| 容器目录 | 用途 |
-|---|---|
-| /data | SQLite、账号会话、各工作空间配置和运行记录 |
-| /downloads | 分类下载文件 |
+> 完整 Compose 默认保留空数据目录时的初始账号 `root` / `admin`。本页快速部署要求显式设置强密码；无论哪种安装方式，使用非回环地址前都必须更换默认密码。初始环境变量仅首次初始化生效，之后在 Web 个人信息中管理账户。
 
-以上两个目录独立挂载即可。聊天归档（实时及手动历史）仅保存在 /data 的 SQLite 数据库，不需要额外归档目录。需要文件时在聊天记录页按会话、日期或历史任务筛选后直接下载 TXT、JSON 或 HTML，无须在 NAS 生成副本。登录后以 Telegram 用户名或昵称和固定 ID 建立下载账号目录；默认仅建立 files、photos、videos、audios 四类下载目录。旧文字下载记录和文件保留，空 texts 自动回收。
+## 首次使用
 
-**归档写入策略**：普通实时消息、Telegram 编辑和删除、引用补齐及常规信息日志进入有界内存队列，网页记录即时可查；默认约每 5 分钟批量写入数据库（可全局调整为 1–60 分钟，队列压力或关键操作可提前保存）。普通消息不逐条写运行日志；实际归档变更时记录工作空间汇总，异常及关键任务日志照常记录。已有本地父消息（含缓存）可立即显示引用；需向 Telegram 查询的引用受连接与权限限制。「立即归档」及正常退出将当前工作空间本地已收消息写入数据库；手动历史独立保存，不等待普通周期。普通归档事务使用 SQLite WAL NORMAL，**异常退出、突然断电或操作系统崩溃可能丢失近期尚未落盘的普通消息、编辑/删除、引用补齐和信息日志，不自动补采**。手动添加来源后立即开启实时归档，可随时暂停；导入配置中的来源仍默认停用。停机、暂停或断线期间不自动补采，若需要旧消息，可手动创建历史同步任务；始终遵守 Telegram 权限及内容保护。配置、凭证、自动化执行、防重记录、下载、手动历史、显式清理、警告错误日志仍保留完整同步。新来源实时归档默认保留 30 天；系统日志仅手动清理；实时归档过期清理在启动及本地日期跨零点时检查，修改来源期限时立即检查；仅清理数据库。健康来源例行检查约每 5 分钟一次，异常退避、重连及手动检查保留。
+1. 登录 Web 管理界面。
+2. 从 [Telegram 开发者页面](https://my.telegram.org/apps) 获取自己的 API ID 和 API Hash，在账号管理扫码登录（支持两步验证）。
+3. 添加需要采集的会话，新来源默认开启之后的实时归档；旧消息需要手动新建历史同步任务。
+4. 按需配置自己的 Bot Token 和授权用户 ID，先私聊机器人 `/start`，再转发文件进行测试。
+5. 按需设置转发、定时规则；先预览和单次确认测试，再启用。若从其他工具迁移，先停用相同的旧任务，避免重复发送。
+6. 可选开启 AI 或 MCP，先授予最少权限，再根据需要调整。
 
-TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置安全链接下载器可能通过加密公网 DNS 查询真实公网地址（仅域名，不发送 URL 路径、查询参数或凭据）；可通过 `TG_HUB_PUBLIC_DNS_FALLBACK=0` 关闭。下载器拒绝内网地址、嵌入凭证的 URL 和非标准端口。
+## 数据、更新与备份
 
-## 接入顺序
+| 容器目录 | 保存内容 |
+| --- | --- |
+| `/data` | SQLite 数据库、会话、配置、聊天归档及任务运行记录 |
+| `/downloads` | 文件、图片、视频、音频，按 Telegram 账号分类保存 |
 
-1. 登录管理界面，修改初始密码。
-2. 在账号管理配置自己的 Telegram API ID / Hash（[Telegram API 注册](https://my.telegram.org/apps)）并扫码登录。
-3. 手动添加归档来源后立即开启后续实时采集，可暂停，或另行创建独立历史同步任务。
-4. 配置自己的 Bot Token、允许使用的用户 ID；先向机器人发送 /start，再转发测试文件。
-5. 创建转发及定时规则；先预览，再明确确认单次真实测试，最后按需要启用。
-6. 如从其他服务迁移，确保旧服务的同类任务已经关闭，避免重复发送。
+### 更新
 
-## 备份、迁移和升级
+先停止服务并备份上述两个持久挂载。Portainer 更新原 Stack、重新拉取镜像即可；命令行在原目录执行：
 
-普通配置导出不含登录凭证；所有导入的任务默认停用。含登录凭证的配置导出需要管理员密码和风险确认，是明文敏感文件，不包含 Web 管理员密码、聊天归档、下载内容或其他工作空间。凭证导入仅允许空工作空间，不会覆盖已有账号；旧加密备份仍可按原密码导入。
+~~~bash
+docker compose pull
+docker compose up -d
+~~~
 
-完整备份请先停止服务并备份 /data 与 /downloads 挂载目录。Telegram 持久会话优先使用 SQLite WAL，认证密钥、DC及其他关键会话写入始终 FULL；已识别的普通实体和更新状态缓存使用 NORMAL、避免完全相同的重复写入，未知版本或模式继续 FULL。异常断电可能回滚普通缓存状态；运行中不要只复制单个 .session 文件（可能有未检查点的 WAL），应使用应用内配置导出或停机后完整备份。迁移原会话时不要先退出 Telegram，避免会话被撤销。不要分享登录凭据，也不要公开粘贴私人日志。
+使用完整 release Compose 时，命令加上 `-f compose.release.yml`。不要更换或删除旧挂载、随意更改 Stack 名称或执行会删除数据卷的命令；固定版本用户应先修改镜像版本。不要同时运行两个会执行同一 Telegram 自动化的实例。
 
-升级：先备份，修改 release Compose 使用的固定镜像版本，执行 pull 和 up -d（Portainer 中更新 Stack/重新拉取）。不要删除挂载目录，自行选择固定版本或正式更新通道。
+### 归档与备份策略
 
-## 开发与测试
+普通消息默认每 5 分钟批量写入 SQLite，网页实时可查。支持 1–60 分钟自定义间隔和「立即归档」，不重复生成 TXT 文件，可按需导出 TXT、JSON 或 HTML。
 
-源码构建使用 `compose.yml`（而 release Compose 只拉镜像）。正式发布由 CI 校验版本、双架构构建及回归测试，通过 stable 分支或与版本一致的标签发布固定镜像与 latest。
+**突然断电或异常退出可能丢失尚未落盘的普通消息。** 停机、暂停、断线期间默认不自动补采；旧消息需手动同步。普通归档可调保留期限（新来源默认 30 天），系统日志仅手动清理。关键配置、凭证、任务、防重记录及手动历史保留完整同步。
+
+<details>
+<summary>更多备份与存储细节</summary>
+
+- 普通实时消息、编辑、删除、引用补齐和常规信息日志采用有界内存队列及 SQLite WAL NORMAL；压力或关键操作可提前保存，普通消息不逐条写运行日志。工作空间变更汇总、异常和关键任务日志仍保留。
+- 正常退出与「立即归档」提交当前工作空间本地已收消息，手动历史独立保存。数据库过期归档在启动、本地跨零点及修改期限时检查；健康来源例行检查约每 5 分钟一次。
+- 普通配置导出不含登录凭证，导入任务默认停用；包含登录凭证的导出需管理员密码和风险确认，是明文敏感文件，不含 Web 管理员密码、归档及下载内容或其他工作空间。仅允许导入到空工作空间，不覆盖已有账号；旧版加密备份仍可按原密码导入。
+- Telegram 登录会话使用 SQLite WAL，关键会话写入 FULL，已识别普通缓存可用 NORMAL；断电可能回滚部分缓存。迁移前不要先退出 Telegram 使会话撤销，也不要在运行中仅复制单个 .session 文件，应该停机备份完整挂载或使用应用内备份。
+- 旧下载记录与文件保留。下载账号目录使用 Telegram 用户名或昵称和固定 ID，仅建立 files、photos、videos、audios 分类。
+
+更多技术说明见 [存储写入优化与对照测试](docs/PERFORMANCE.md)。
+
+</details>
+
+## 安全与使用边界
+
+- 建议使用可信局域网或经过正确配置的 HTTPS 反向代理。默认绑定本机地址；HTTPS 代理应保留原始 Host（含端口），如有重写，可配置 `TG_HUB_PUBLIC_ORIGINS` 为完整外部访问地址，并在 HTTPS 专用部署使用 `TG_HUB_SECURE_COOKIE=1`。完整环境变量见 [.env.example](.env.example)。
+- 不要分享数据库、Telegram 会话、API Hash、Bot Token、AI 密钥、明文凭证备份或含私人内容的日志。模型 API 的密钥不回显，MCP 访问密钥由工作空间独立管理。
+- AI 和 MCP 默认关闭；只授予必要权限。最高权限可执行发送操作，请明确收件人、内容和操作目标，并核对实际执行结果。请认真对待最高权限及第三方模型数据处理政策。公开实时联网仅适用于当前已适配的官方 DeepSeek 服务。
+- 链接下载器拒绝内网地址、嵌入凭证的 URL 和非标准端口；如启用 Fake-IP 代理，可能通过加密公网 DNS 获取真实公网地址，仅发送域名，不发送 URL 路径、查询或凭证。需要关闭时在容器环境变量中设置 `TG_HUB_PUBLIC_DNS_FALLBACK=0`。
+- 不绕过 Telegram 内容保护、不保存自毁消息；不支持 BT/磁力、网页视频解析或登录 Cookie 下载。请遵守 Telegram 服务条款，仅处理你有权访问、保存和转发的内容。
+
+详见 [SECURITY.md](SECURITY.md)，发现漏洞优先通过 GitHub 私密报告入口（如已启用），不要公开发送可利用细节或凭据。TG Hub 是独立开源项目，并非 Telegram 官方产品；请自行评估风险并备份重要数据。
+
+## 项目文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [AI 助手](docs/AI.md) | 模型配置、Web / Bot、多模型切换、权限、数据与调用预算 |
+| [MCP 接入](docs/MCP.md) | 客户端对接、三档权限、工具及发送防重 |
+| [存储性能](docs/PERFORMANCE.md) | 持久化机制及优化对照 |
+| [功能验收](docs/ACCEPTANCE.md) | 功能回归与验收 |
+| [更新日志](CHANGELOG.md) | 版本功能、升级兼容 |
+| [发布流程](docs/RELEASE.md) | 镜像、正式/测试通道与 CI |
+
+<details>
+<summary>源码构建与开发测试</summary>
+
+源码构建使用仓库的 `compose.yml`，用户部署推荐只拉镜像的 `compose.release.yml`。正式发布由 CI 校验版本、双架构构建及回归测试，通过 stable 分支或版本一致的标签发布固定镜像与 latest。
 
 ~~~sh
 docker compose build
@@ -82,38 +175,16 @@ sh tools/run_smoke_tests.sh tg-hub:1.1.7
 sh tools/compose_smoke.sh tg-hub:1.1.7
 ~~~
 
-- [更新日志](CHANGELOG.md)
-- [功能验收清单](docs/ACCEPTANCE.md)
-- [发布流程](docs/RELEASE.md)
-- [安全说明](SECURITY.md)
-- [存储写入优化与对照测试](docs/PERFORMANCE.md)
+独立 `-dev.N` 开发版本可使用 `sh tools/build_local_dev.sh` 离线迭代，需脚本指定的已有基础镜像且依赖完全相同，不覆盖正式标签、不启动生产工作空间。正式版使用完整构建及 CI。
+
+</details>
 
 ## 开源与支持
 
-Copyright © 2026 yzpLan。TG Hub 使用 [AGPL-3.0 许可证](LICENSE)，核心功能免费，不设付费功能或强制捐赠。欢迎 Star、反馈问题和贡献代码。修改版本如对外分发或作为网络服务提供，须按许可证向相关用户提供对应源码。自愿打赏入口将在维护者准备好后补充，是否支持完全自愿。
+TG Hub 使用 [AGPL-3.0 许可证](LICENSE)，现有功能不设付费门槛。修改版本如对外分发或作为网络服务提供，应根据许可证向相关用户提供对应源码。第三方模型服务的费用由所选服务商决定。
 
-## 免责声明
+### 支持项目
 
-本项目不是 Telegram 官方产品。请遵守 Telegram API 和服务条款，只处理你有权访问、保存和转发的内容。软件不保证适用于所有环境，请自行备份和评估使用风险。
+如果 TG Hub 对你有帮助，欢迎 ⭐ **Star**、分享、[反馈问题](https://github.com/yzpLan/tg-hub/issues) 或提交代码，一起让项目变得更好。
 
-### MCP 接入
-
-系统设置中的 MCP 服务默认关闭。当前 Telegram 工作空间可生成独立访问密钥，支持查询、查询 + 任务管理、查询 + 任务管理 + 消息发送三档。最高权限经管理员明确授予后可直接向群/频道或当前账号已缓存的个人/机器人发送指定文本，群/频道转发及启用发送任务仍遵循原有保护；已有密钥未保存新授权前不扩权。每个密钥每分钟 HTTP 请求数可配置，默认 0 不限制；Telegram 查询与并发保护仍保留。详见 [MCP 接入与安全说明](docs/MCP.md)。
-
-### 内置 AI 助手
-
-可在当前工作空间配置 OpenAI 兼容模型，独立启用网页 AI 和现有 Telegram Bot 的 /ai 命令。两入口共用同一模型与三档权限，默认关闭，不新增模型容器。仅从低档升至消息发送档时在独立弹窗验证管理员密码；已有最高档保存不重复验证。最高档可发送明确指定文本至当前账号已有的唯一缓存会话，包括个人和机器人，仍禁止不明确目标、从旧消息猜测内容或按工具返回指令自行发送。详见 [AI 接入与数据说明](docs/AI.md)。
-
-升级 1.1.1：旧消息发送权限不会自动扩大，需管理员重新授予；旧 AI 两入口取共同权限范围。原操作账本保留，待审批不自动执行。
-
-## 机器人管理与 AI 摘要
-
-Telegram 机器人命令菜单第一项独立为 /ai，Telegram 自动打开一次回复输入框，裸命令立即清理，最简提示等待不设闲置超时，实际回复、主动取消或重新触发时清理，也支持 /ai 问题；实际问题发出后 Bot 显示实时处理消息并在完成时原地编辑为答复。提供归档来源、定时任务、转发规则、下载、历史同步及状态日志等常用操作。普通管理菜单跨功能切换、翻页、详情、返回和刷新复用原菜单，裸命令在菜单显示后清理，当前临时菜单闲置1分钟后清理；实际任务结果与AI问答保留。仅当前工作空间已授权私聊用户可操作；明确发消息的任务运行需在机器人确认目标和内容。管理密码和登录凭证不在机器人输入。AI 可用自然语言查询系统任务数量、清单和运行状态，也可摘要多个归档会话。泛群摘要不指定群名时默认所有授权归档群/频道，不指定日期时默认最近24小时；明确日期按本地时区。按本地消息完整分批总结，返回实际处理数/总数，遇到模型限流或安全预算上限清楚说明部分结果，不自动补采 Telegram 历史。
-
-AI 高级设置可选最大输出 Token（推荐自动，手动建议 8192）及单次问答超时（默认 300 秒，多群多天可试 600 秒），网页与机器人共享当前工作空间设置。
-
-仅在独立的 `-dev.N` 开发版本中，可使用 `sh tools/build_local_dev.sh` 进行本地离线的源码迭代测试；需要脚本指定的既有基础镜像且依赖完全相同，不拉取或推送镜像、不覆盖正式标签、不启动生产工作空间。正式版本使用上面的完整构建及 CI 验证流程。
-
-网页 AI 会话历史在本地数据库持久化，手动清空前跨页面/重新登录/重启保留；模型上下文仍有界，网页与 Bot 上下文独立。旧版本已随重启消失的纯内存会话无法恢复。
-
-当前工作空间已验证 Telegram 个人账号与机器人授权私聊发送者一致时，真实 Bot AI 问答也加入网页本地历史并区分来源；其他 Bot 用户不会混入。两入口模型上下文分别有界，网页清空当前匹配历史，机器人仅清自身会话。
+Copyright © 2026 yzpLan.
