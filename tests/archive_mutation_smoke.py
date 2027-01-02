@@ -44,7 +44,7 @@ for _ in range(100):
 else:raise AssertionError("server startup")
 client=Client()
 client.call("/api/messages/search",status=401)
-csrf=client.call("/api/login",body={"username":"root","password":"admin"})["csrf"]
+csrf=client.call("/api/login",body={"username":"root","password":"qa-test-admin"})["csrf"]
 headers={"X-CSRF-Token":csrf,"Origin":"http://127.0.0.1:8786"}
 def page(**params):return client.call("/api/messages/search",params=params)
 def durable():

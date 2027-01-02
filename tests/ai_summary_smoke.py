@@ -132,7 +132,7 @@ async def main():
                 if server.started:break
                 await asyncio.sleep(.05)
             assert server.started
-            csrf=(await req("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await req("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             await req("/api/ai/settings",config())
             chat1="-1001234567890";chat2="-1001234567891"
             today=seed(web,[(chat1,"4K影视群"),(chat2,"XP Chat")],45)

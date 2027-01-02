@@ -52,7 +52,7 @@ try:
         try:api("/healthz");break
         except OSError:time.sleep(.1)
     else:raise AssertionError("server unavailable")
-    csrf=api("/api/login",{"username":"root","password":"admin"})["csrf"]
+    csrf=api("/api/login",{"username":"root","password":"qa-test-admin"})["csrf"]
     assert api("/api/mcp/settings")=={"enabled":False,"requests_per_minute":0,"keys":[]}
     api("/api/mcp/settings",{"enabled":True})
     a=api("/api/mcp/keys",{"name":"qa-a","role":"read"})

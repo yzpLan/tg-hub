@@ -37,7 +37,7 @@ async def main():
             for _ in range(100):
                 if server.started:break
                 await asyncio.sleep(.03)
-            fixture.csrf=(await fixture.api("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            fixture.csrf=(await fixture.api("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             base={"base_url":DS,"model":"deepseek-qa","api_key":"qa-deepseek-key","role":"read","web_enabled":True,"bot_enabled":True}
             a=await fixture.api("/api/ai/settings",base);ds=a["active_profile"];assert ds and len(a["profiles"])==1
             e,b=fixture.setup(web,111,[111,222],70001)
@@ -89,7 +89,7 @@ async def main():
             assert updated["active_profile"]==ds and len(updated["profiles"])==3
             assert ai_store.draft_provider("main",{"profile_id":oid,"base_url":"https://example.org/v1","model":"qa-edited"})["api_key"]=="other-key"
             await fixture.api("/api/ai/policy",{"role":"send","web_enabled":True,"bot_enabled":True},403)
-            policy=await fixture.api("/api/ai/policy",{"role":"send","web_enabled":True,"bot_enabled":True,"password":"admin"})
+            policy=await fixture.api("/api/ai/policy",{"role":"send","web_enabled":True,"bot_enabled":True,"password":"qa-test-admin"})
             assert policy["role"]=="send" and policy["active_profile"]==ds and len(policy["profiles"])==3
             policy=await fixture.api("/api/ai/policy",{"role":"send","web_enabled":True,"bot_enabled":True})
             assert policy["role"]=="send" and ai_store.provider("main")["api_key"]=="qa-deepseek-key"

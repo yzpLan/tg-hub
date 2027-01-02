@@ -197,16 +197,7 @@ def init(storage=True, lazy_unbound=False):
         c.execute("UPDATE dispatch SET status='uncertain' WHERE status='sending'")
         for k,v in DEFAULTS.items(): c.execute("INSERT OR IGNORE INTO settings VALUES(?,?)",(k,json.dumps(v)))
         c.execute("INSERT OR IGNORE INTO settings VALUES('admin_avatar',?)",(json.dumps(""),))
-        if not c.execute("SELECT 1 FROM settings WHERE key='password_hash'").fetchone():
-            username=os.getenv("TG_HUB_ADMIN_USERNAME") or "root"
-            if not valid_username(username):raise RuntimeError("Invalid initial administrator username")
-            initial=os.getenv("TG_HUB_ADMIN_PASSWORD")
-            values={"admin_username":username,"password_hash":hash_password(initial or "admin"),"password_is_default":(initial or "admin")=="admin"}
-            c.executemany("INSERT OR IGNORE INTO settings VALUES(?,?)",[(k,json.dumps(v)) for k,v in values.items()])
-        else:
-            # Upgrade older password-only databases without resetting their password.
-            c.execute("INSERT OR IGNORE INTO settings VALUES('admin_username',?)",(json.dumps("root"),))
-            c.execute("INSERT OR IGNORE INTO settings VALUES('password_is_default',?)",(json.dumps(False),))
+        _init_administrator(c)
     os.chmod(DB,0o600)
     if storage:
         from . import archive_store
@@ -221,12 +212,115 @@ def ensure_download_kind(kind):
     if folder.resolve()!=folder or not folder.is_dir():raise ValueError("Invalid download directory")
     return folder
 
+MAX_ADMIN_PASSWORD=4096
+INITIAL_PASSWORD_FILE="initial-admin-password.txt"
+
+def _configured_initial_password():
+    # Only installation/known old default migration uses this value. A saved
+    # non-default password is never reset by an environment variable.
+    v=os.getenv("TG_HUB_ADMIN_PASSWORD") or ""
+    strong=12<=len(v)<=MAX_ADMIN_PASSWORD and len(set(v))>=4 and v.casefold() not in {
+        "admin","administrator","password","admin123456","admin12345678","password1234","password123456","123456789012"}
+    return v if strong else ""
+
+def _publish_initial_password(value):
+    # Never log/return the bootstrap secret. Write a 0600 temporary file on
+    # the same mount, fsync it, and atomically replace the final path before
+    # committing the corresponding DB password hash. A crash before the DB
+    # commit can safely generate another bootstrap password on next start.
+    path=DATA/INITIAL_PASSWORD_FILE
+    tmp=DATA/("."+INITIAL_PASSWORD_FILE+"."+secrets.token_hex(8))
+    fd=None
+    try:
+        fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        os.fchmod(fd,0o600)
+        with os.fdopen(fd,"w",encoding="utf-8") as out:
+            fd=None
+            out.write(value+"\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp,path)
+        directory=os.open(DATA,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+    finally:
+        if fd is not None:os.close(fd)
+        tmp.unlink(missing_ok=True)
+
+def _remove_initial_password():
+    path=DATA/INITIAL_PASSWORD_FILE
+    try:
+        mode=path.lstat().st_mode
+        if stat.S_ISREG(mode) or stat.S_ISLNK(mode):path.unlink()
+    except FileNotFoundError:pass
+
+def _remember_checked_admin(c,password_hash):
+    # Store only a fingerprint of the already-salted hash, never the actual
+    # bootstrap secret. A rollback that changes the hash invalidates the
+    # marker and is checked once on the next upgrade.
+    fingerprint=hashlib.sha256(password_hash.encode()).hexdigest()
+    c.execute("CREATE TABLE IF NOT EXISTS auth_security_migrations(id INTEGER PRIMARY KEY CHECK(id=1),checked_hash TEXT NOT NULL)")
+    c.execute("INSERT INTO auth_security_migrations(id,checked_hash) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET checked_hash=excluded.checked_hash",(fingerprint,))
+
+def _init_administrator(c):
+    current={r["key"]:json.loads(r["value"]) for r in c.execute(
+        "SELECT key,value FROM settings WHERE key IN ('admin_username','password_hash','password_is_default')")}
+    if WORKSPACE_ID!="main":
+        # The single Web administrator is authenticated by main's database.
+        # Secondary workspaces keep dormant compatibility fields but never
+        # create a bootstrap secret file of their own.
+        if "password_hash" not in current:
+            c.executemany("INSERT OR IGNORE INTO settings VALUES(?,?)",[(k,json.dumps(v)) for k,v in {
+                "admin_username":"root","password_hash":hash_password(secrets.token_urlsafe(32)),"password_is_default":False}.items()])
+        else:
+            c.execute("INSERT OR IGNORE INTO settings VALUES('admin_username',?)",(json.dumps("root"),))
+            c.execute("INSERT OR IGNORE INTO settings VALUES('password_is_default',?)",(json.dumps(False),))
+        return
+    if "password_hash" not in current:
+        username=os.getenv("TG_HUB_ADMIN_USERNAME") or "root"
+        if not valid_username(username):raise RuntimeError("Invalid initial administrator username")
+        initial=_configured_initial_password()
+        if os.getenv("TG_HUB_ADMIN_PASSWORD") and not initial:
+            raise RuntimeError("Initial administrator password must contain at least 12 characters (max 4096); remove TG_HUB_ADMIN_PASSWORD to generate a random password")
+        password=initial or secrets.token_urlsafe(32)
+        if not initial:_publish_initial_password(password)
+        values={"admin_username":username,"password_hash":hash_password(password),"password_is_default":not bool(initial)}
+        c.executemany("INSERT OR IGNORE INTO settings VALUES(?,?)",[(k,json.dumps(v)) for k,v in values.items()])
+        _remember_checked_admin(c,values["password_hash"])
+        if initial:_remove_initial_password()
+        return
+    c.execute("INSERT OR IGNORE INTO settings VALUES('admin_username',?)",(json.dumps("root"),))
+    c.execute("INSERT OR IGNORE INTO settings VALUES('password_is_default',?)",(json.dumps(False),))
+    # Old installs used the publicly known "admin" password, even in
+    # installations that predate the default-password flag. Rotate ONLY
+    # that exact known password and revoke previously issued sessions.
+    c.execute("CREATE TABLE IF NOT EXISTS auth_security_migrations(id INTEGER PRIMARY KEY CHECK(id=1),checked_hash TEXT NOT NULL)")
+    marker=c.execute("SELECT checked_hash FROM auth_security_migrations WHERE id=1").fetchone()
+    fingerprint=hashlib.sha256(current["password_hash"].encode()).hexdigest()
+    if marker and hmac.compare_digest(marker["checked_hash"],fingerprint):
+        if not current.get("password_is_default",False):_remove_initial_password()
+        return
+    if verify_password("admin",current["password_hash"]):
+        initial=_configured_initial_password()
+        password=initial or secrets.token_urlsafe(32)
+        if not initial:_publish_initial_password(password)
+        password_hash=hash_password(password)
+        c.executemany("UPDATE settings SET value=? WHERE key=?",[(json.dumps(password_hash),"password_hash"),(json.dumps(not bool(initial)),"password_is_default")])
+        _remember_checked_admin(c,password_hash)
+        c.execute("DELETE FROM sessions")
+        if initial:_remove_initial_password()
+    else:
+        _remember_checked_admin(c,current["password_hash"])
+        if not current.get("password_is_default",False):_remove_initial_password()
+
 def valid_username(value):
     return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}",value) is not None
 def hash_password(p):
+    if not isinstance(p,str) or not 1<=len(p)<=MAX_ADMIN_PASSWORD:raise ValueError("Invalid password length")
     salt=secrets.token_hex(16)
     return salt+":"+hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
 def verify_password(p,stored):
+    if not isinstance(p,str) or not 1<=len(p)<=MAX_ADMIN_PASSWORD:return False
     try:
         salt,h=stored.split(":")
         result=hashlib.scrypt(p.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
@@ -272,10 +366,9 @@ def update_admin_profile(token,csrf,username=None,new_hash=None,new_default=Fals
         if new_hash is not None:updates.update(password_hash=new_hash,password_is_default=new_default)
         revoke="admin_username" in updates or "password_hash" in updates
         c.executemany("UPDATE settings SET value=? WHERE key=?",[(json.dumps(v),k) for k,v in updates.items()])
+        if new_hash is not None and WORKSPACE_ID=="main":_remember_checked_admin(c,new_hash)
         if revoke:c.execute("DELETE FROM sessions")
-    if new_hash is not None:
-        p=DATA/"initial-admin-password.txt"
-        if p.is_file():p.unlink(missing_ok=True)
+    if new_hash is not None:_remove_initial_password()
     return {"changed":bool(updates),"reauth":revoke}
 def new_session(expected_hash=None,expected_username=None):
     token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(24)

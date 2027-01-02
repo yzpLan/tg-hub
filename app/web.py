@@ -1,5 +1,6 @@
 import asyncio, base64, binascii, html, io, json, os, re, time, secrets, sqlite3
 from contextlib import asynccontextmanager
+from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -19,7 +20,7 @@ from app import workspaces as registry
 from .version import VERSION
 from .engine import Engine, UserError, KINDS, peer_ref, source_ref, parse_link, regex_match
 
-engine=Engine(); automation_test=AutomationTest(engine); attempts={}; history_active={}; inspect_cache={}
+engine=Engine(); automation_test=AutomationTest(engine); history_active={}; inspect_cache={}
 COOKIE_SECURE=os.getenv("TG_HUB_SECURE_COOKIE","0")=="1"
 def origin_key(value):
     try:
@@ -86,8 +87,53 @@ async def security(request,call_next):
     response.headers["Cache-Control"]="no-store, no-cache, must-revalidate"
     response.headers["X-TG-Hub-Version"]=VERSION
     return response
+class RequestBodyLimit:
+    """Bound Web request bodies before FastAPI JSON parsing (MCP has its own limit)."""
+    def __init__(self,app):self.app=app
+    async def __call__(self,scope,receive,send):
+        if scope.get("type")!="http" or scope.get("method") in ("GET","HEAD","OPTIONS"):
+            return await self.app(scope,receive,send)
+        # Profile avatars may contain up to 2.8M base64 characters; login's
+        # 4096 Unicode characters fit within 64 KiB even with JSON escaping.
+        limit=65536 if scope.get("path")=="/api/login" else 3*1024*1024
+        def error(code,detail):
+            return JSONResponse({"detail":detail},status_code=code,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
+        lengths=[v for k,v in scope.get("headers",[]) if k.lower()==b"content-length"]
+        if len(lengths)>1 or any(not re.fullmatch(rb"[0-9]{1,20}",v) for v in lengths):
+            return await error(400,"请求长度无效")(scope,receive,send)
+        if lengths and int(lengths[0])>limit:
+            return await error(413,"请求内容过大")(scope,receive,send)
+        data=bytearray()
+        try:
+            async with asyncio.timeout(20):
+                while True:
+                    message=await receive()
+                    if message["type"]=="http.disconnect":return
+                    chunk=message.get("body",b"")
+                    if len(data)+len(chunk)>limit:
+                        return await error(413,"请求内容过大")(scope,receive,send)
+                    data.extend(chunk)
+                    if not message.get("more_body",False):break
+        except TimeoutError:
+            return await error(408,"请求接收超时")(scope,receive,send)
+        buffered=bytes(data)
+        sent=False
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent=True
+                return {"type":"http.request","body":buffered,"more_body":False}
+            return await receive()
+        return await self.app(scope,replay,send)
+
+app.add_middleware(RequestBodyLimit)
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request,e):
+    if request.url.path in ("/api/login","/api/admin/profile","/api/settings","/api/account/2fa") or request.url.path.startswith("/api/workspaces/"):
+        # Pydantic's default validation response includes the rejected input.
+        # Keep submitted passwords, tokens and uploaded images out of errors.
+        return JSONResponse({"detail":"请求内容无效，请检查输入长度与格式"},status_code=422)
     if request.url.path.startswith(("/api/mcp/","/api/ai/")):
         return JSONResponse({"detail":"MCP请求内容无效"},status_code=422)
     if request.url.path.startswith("/api/automation/test/"):
@@ -116,23 +162,76 @@ def auth_session(request:Request):
 def auth(csrf=Depends(auth_session)):
     return csrf
 
+LOGIN_WINDOW=300
+LOGIN_PER_IP=8
+LOGIN_GLOBAL=120
+LOGIN_MAX_ACTIVE_PER_IP=2
+LOGIN_MAX_ACTIVE=4
+attempts={}
+_login_global=deque()
+_login_active={}
+_login_active_total=0
+
+def _reserve_login(addr):
+    # No await between observing and reserving: concurrent HTTP requests
+    # cannot pass the same stale counter then overwrite each other's failures.
+    now=time.monotonic()
+    cutoff=now-LOGIN_WINDOW
+    for host,q in list(attempts.items()):
+        while q and q[0][0]<=cutoff:q.popleft()
+        if not q:attempts.pop(host,None)
+    while _login_global and _login_global[0][0]<=cutoff:_login_global.popleft()
+    if len(attempts.get(addr,()))>=LOGIN_PER_IP or len(_login_global)>=LOGIN_GLOBAL:
+        raise HTTPException(429,"尝试过多，请五分钟后重试",headers={"Retry-After":str(LOGIN_WINDOW)})
+    global _login_active_total
+    if _login_active_total>=LOGIN_MAX_ACTIVE or _login_active.get(addr,0)>=LOGIN_MAX_ACTIVE_PER_IP:
+        raise HTTPException(429,"登录验证繁忙，请稍后重试",headers={"Retry-After":"1"})
+    ticket=(now,object())
+    attempts.setdefault(addr,deque()).append(ticket)
+    _login_global.append(ticket)
+    _login_active[addr]=_login_active.get(addr,0)+1
+    _login_active_total+=1
+    return ticket
+
+def _release_login(addr,task=None):
+    global _login_active_total
+    _login_active_total-=1
+    _login_active[addr]-=1
+    if not _login_active[addr]:_login_active.pop(addr)
+    # A disconnected HTTP caller does not cancel the password hashing thread;
+    # retrieve any eventual error and release its slot only once it has exited.
+    if task is not None and not task.cancelled():task.exception()
+
+def _successful_login(addr,ticket):
+    q=attempts.get(addr)
+    if q is not None:
+        try:q.remove(ticket)
+        except ValueError:pass
+        if not q:attempts.pop(addr,None)
+    try:_login_global.remove(ticket)
+    except ValueError:pass
+
 class Login(BaseModel):
     username:str=Field(min_length=1,max_length=32)
-    password:str=Field(min_length=1)
+    password:str=Field(min_length=1,max_length=db.MAX_ADMIN_PASSWORD)
 def session_details(csrf):
     cfg=db.admin_credentials()
     return {"csrf":csrf,"username":cfg["admin_username"],"password_is_default":cfg["password_is_default"],"timezone":shared_db.settings()["timezone"]}
 @app.post("/api/login")
 async def login(body:Login,request:Request):
-    addr=request.client.host
-    now=time.monotonic()
-    times=[x for x in attempts.get(addr,[]) if now-x<300]
-    if len(times)>=8:raise HTTPException(429,"尝试过多，请五分钟后重试")
-    cfg=db.admin_credentials()
-    ok=await asyncio.to_thread(db.verify_password,body.password,cfg["password_hash"])
+    addr=request.client.host if request.client else "unknown"
+    ticket=_reserve_login(addr)
+    try:
+        cfg=db.admin_credentials()
+        worker=asyncio.create_task(asyncio.to_thread(db.verify_password,body.password,cfg["password_hash"]))
+    except BaseException:
+        _release_login(addr)
+        raise
+    worker.add_done_callback(lambda task:_release_login(addr,task))
+    ok=await asyncio.shield(worker)
     if not (ok and secrets.compare_digest(body.username.encode(),cfg["admin_username"].encode())):
-        attempts[addr]=times+[now];raise HTTPException(401,"用户名或密码错误")
-    attempts.pop(addr,None)
+        raise HTTPException(401,"用户名或密码错误")
+    _successful_login(addr,ticket)
     created=db.new_session(cfg['password_hash'],cfg['admin_username'])
     if created is None:raise HTTPException(409,"管理员信息已变化，请重新登录")
     token,csrf=created
@@ -165,14 +264,15 @@ def process_avatar(content):
     except (ValueError,binascii.Error,OSError,Image.DecompressionBombError):raise UserError("请选择 2MB 以内的 PNG、JPEG 或 WebP 图片")
 class ProfileChange(BaseModel):
     username:str|None=Field(default=None,max_length=32)
-    password:str|None=None
+    password:str|None=Field(default=None,max_length=db.MAX_ADMIN_PASSWORD)
     avatar:str|None=Field(default=None,max_length=2800000)
 @app.post("/api/admin/profile")
 async def save_admin_profile(body:ProfileChange,request:Request,csrf=Depends(auth)):
     if body.username is not None and not db.valid_username(body.username):raise UserError("用户名仅支持字母、数字、点、下划线、横线，最多32位")
+    if body.password and body.password.strip().casefold()=="admin":raise UserError("不能使用公开的旧默认密码，请选择其他密码")
     avatar=await asyncio.to_thread(process_avatar,body.avatar) if body.avatar is not None else None
     new_hash=await asyncio.to_thread(db.hash_password,body.password) if body.password else None
-    result=db.update_admin_profile(request.cookies.get("tghub_session",""),csrf,username=body.username,new_hash=new_hash,new_default=body.password=="admin",avatar=avatar)
+    result=db.update_admin_profile(request.cookies.get("tghub_session",""),csrf,username=body.username,new_hash=new_hash,new_default=False,avatar=avatar)
     if result is None:raise HTTPException(401,"登录已失效，请重新登录")
     if result["changed"]:db.log("auth","管理员个人信息已更新")
     if result["reauth"]:

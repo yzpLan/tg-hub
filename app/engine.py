@@ -11,6 +11,7 @@ from .telethon_session import DurableSQLiteSession
 from . import db, archive_store, link_download, link_tasks, download_queue, automation_store, log_maintenance
 from .version import VERSION
 from app import workspaces as registry
+from .secure_download import SecurePart,PartError
 
 KINDS={"files","photos","videos","audios"}
 LEGACY_KINDS=KINDS|{"texts"}
@@ -1025,7 +1026,7 @@ class Engine:
     def allowed(self,event):
         cfg=db.settings()
         return bool(self.bot_status=="已连接" and event.is_private and event.sender_id in cfg["allowed_ids"] and cfg["bot_enabled"])
-    async def _bot_ai_question(self,event,question,*,direct=False,clear=False,binding=None):
+    async def _bot_ai_question(self,event,question,*,clear=False,binding=None):
         from app import ai_service,ai_store
         import sys
         subject=str(event.sender_id);actor=ai_store.actor(db.WORKSPACE_ID,"bot_ai",subject)
@@ -1110,7 +1111,7 @@ class Engine:
                 ai_service.reset(db.WORKSPACE_ID,"bot_ai",subject,db);answer="已清空 AI 会话。"
             else:
                 async def query():
-                    return await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,direct_send=direct,
+                    return await ai_service.ask(sys.modules[__package__+".web"],"bot_ai",subject,question,
                                                 request_id=("telegram_"+hashlib.sha256(f"{db.WORKSPACE_ID}|{subject}|{ref[0]}|{ref[1]}".encode()).hexdigest()[:48] if ref else secrets.token_hex(16)),telegram_ref=ref,on_started=started)
                 try:result=await query()
                 finally:
@@ -1180,8 +1181,9 @@ class Engine:
                     else:await event.reply("使用 /ai 问题 发起问答；/ai clear 清空会话。",parse_mode=None,link_preview=False)
                     return
                 if binding:await self.bot_menu.cancel_ai(binding)
-                direct=question.startswith("send ")
-                await self._bot_ai_question(event,question[5:].strip() if direct else question,direct=direct,clear=question=="clear",binding=binding);return
+                # Preserve the literal current user text. The old /ai send
+                # prefix must never upgrade a model's tool authorization.
+                await self._bot_ai_question(event,question,clear=question=="clear",binding=binding);return
             if not forwarded and await self.bot_menu.handle_message(event):return
             links=link_tasks.extract_links(event.raw_text or "")
             links=list(dict.fromkeys(links+[x.url for x in (getattr(event.message,"entities",None) or []) if isinstance(x,types.MessageEntityTextUrl) and isinstance(x.url,str)]))
@@ -1318,7 +1320,7 @@ class Engine:
             except Exception as e:db.log("download","队列异常："+type(e).__name__,"warning")
             await asyncio.sleep(1)
     async def run_job(self,j,cli):
-        jid=j["id"];kind=j["kind"];part=None
+        jid=j["id"];kind=j["kind"]
         try:
             if kind not in LEGACY_KINDS:raise UserError("未知下载类型")
             ent=await cli.get_entity(peer_ref(j["peer"]))
@@ -1327,29 +1329,29 @@ class Engine:
             if not msg or msg.id!=j["mid"] or restricted(msg,ent) or kind not in (kinds(msg) if kind=="texts" else download_kinds(msg)):raise UserError("消息或附件不可保存，请重新提交")
             name,total=meta(msg,kind);folder=db.ensure_download_kind(kind)
             if folder.resolve()!=folder or not folder.is_dir():raise UserError("目标目录无效")
-            part=folder/(".tg-"+jid+".part")
-            if part.is_symlink():raise UserError("临时文件异常")
-            if total and shutil.disk_usage(folder).free<max(0,total-(part.stat().st_size if part.exists() else 0))+64*1024**2:raise UserError("磁盘剩余空间不足")
-            db.set_job(jid,name=name,total=total,error="")
-            def active():
-                status=db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"]
-                if status!="running":raise Paused()
-            active()
-            if kind=="texts":
-                content=f"时间：{msg.date.isoformat()}\n来源：{j['peer']} / {msg.id}\n\n{msg.raw_text or ''}\n"
-                part.write_text(content,encoding="utf-8")
-            elif kind=="photos" or total<=0:
-                if part.exists():part.unlink()
-                def prog(done,size):
-                    active()
-                    if shutil.disk_usage(folder).free<64*1024**2:raise UserError("磁盘剩余空间不足")
-                    db.set_job(jid,bytes=done,total=size)
-                await cli.download_media(msg,file=str(part),progress_callback=prog)
-            else:
-                # Resume at aligned offsets, and reread the last partial block.
-                block=512*1024;offset=(part.stat().st_size//block)*block if part.exists() else 0
-                if offset>total:offset=0
-                with part.open("r+b" if part.exists() else "wb") as f:
+            with SecurePart(folder,jid) as secure:
+                f=secure.file;size_now=secure.check().st_size
+                if total and shutil.disk_usage(folder).free<max(0,total-size_now)+64*1024**2:raise UserError("磁盘剩余空间不足")
+                db.set_job(jid,name=name,total=total,error="")
+                def active():
+                    status=db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"]
+                    if status!="running":raise Paused()
+                active()
+                if kind=="texts":
+                    content=f"时间：{msg.date.isoformat()}\n来源：{j['peer']} / {msg.id}\n\n{msg.raw_text or ''}\n"
+                    f.seek(0);f.truncate(0);f.write(content.encode("utf-8"))
+                elif kind=="photos" or total<=0:
+                    f.seek(0);f.truncate(0)
+                    def prog(done,size):
+                        active()
+                        if shutil.disk_usage(folder).free<64*1024**2:raise UserError("磁盘剩余空间不足")
+                        db.set_job(jid,bytes=done,total=size)
+                    # Pass the validated open file, never a path Telethon can
+                    # reopen with a truncating mode after a symlink swap.
+                    await cli.download_media(msg,file=f,progress_callback=prog)
+                else:
+                    block=512*1024;offset=(size_now//block)*block
+                    if offset>total:offset=0
                     f.truncate(offset);f.seek(offset);done=offset
                     async for chunk in cli.iter_download(msg.media,offset=offset,request_size=block,file_size=total):
                         active()
@@ -1357,12 +1359,20 @@ class Engine:
                         f.write(chunk);done+=len(chunk)
                         if done>total:raise UserError("下载大小不匹配")
                         db.set_job(jid,bytes=done,total=total)
-                    f.flush();os.fsync(f.fileno())
-            active()
-            if not part.is_file() or (kind!="texts" and total and part.stat().st_size!=total):raise UserError("下载不完整，可重试")
-            size=part.stat().st_size;sha=await asyncio.to_thread(digest,part)
-            if db.write("UPDATE jobs SET status='finalizing',updated=? WHERE id=? AND status='running'",(db.utcnow(),jid))!=1:raise Paused()
-            dest=await asyncio.to_thread(publish,part,folder,name,sha)
+                active()
+                f.flush()
+                if kind!="texts" and total and secure.check().st_size!=total:raise UserError("下载不完整，可重试")
+                async def fd_worker(fn,*args):
+                    # Cancellation must not close/reuse FDs while the worker
+                    # thread is still hashing or publishing the same inode.
+                    worker=asyncio.create_task(asyncio.to_thread(fn,*args))
+                    try:return await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        await asyncio.gather(worker,return_exceptions=True)
+                        raise
+                size,sha=await fd_worker(secure.verify)
+                if db.write("UPDATE jobs SET status='finalizing',updated=? WHERE id=? AND status='running'",(db.utcnow(),jid))!=1:raise Paused()
+                dest=await fd_worker(secure.publish,name,size,sha)
             db.set_job(jid,status="complete",bytes=size,total=size,path=str(dest.relative_to(db.DOWNLOADS)),sha256=sha)
             if j["account"]=="bot" and self.bot_status=="已连接":
                 try:await self.bot.send_message(int(j["peer"]),f"✅ 下载完成\n{dest.name}\n大小：{size_label(size)}\n位置：{download_queue.display_path(str(dest.relative_to(db.DOWNLOADS)))}",parse_mode=None,link_preview=False)
@@ -1370,7 +1380,7 @@ class Engine:
         except Paused:pass
         except asyncio.CancelledError:raise
         except Exception as e:
-            detail=str(e) if isinstance(e,UserError) else type(e).__name__
+            detail=str(e) if isinstance(e,(UserError,PartError)) else type(e).__name__
             if isinstance(e,errors.FloodWaitError):detail=f"Telegram 限流，至少等待 {e.seconds} 秒再重试"
             if db.rows("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"] in ("running","finalizing"):db.set_job(jid,status="failed",error=detail)
             # Shared download_loop publishes the detailed terminal-state log.

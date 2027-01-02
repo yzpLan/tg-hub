@@ -61,8 +61,8 @@ async def main():
         task=asyncio.create_task(server.serve())
         try:
             while not server.started:await asyncio.sleep(.05)
-            csrf=(await req("/api/login",{"username":"root","password":"admin"}))["csrf"]
-            cfg={"base_url":"http://127.0.0.1:8798/v1","model":"qa","api_key":"synthetic-key","web_enabled":True,"role":"send","password":"admin","capabilities":sorted(set(mcp_store.default_caps("send"))|{"private_read","private_send"})}
+            csrf=(await req("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
+            cfg={"base_url":"http://127.0.0.1:8798/v1","model":"qa","api_key":"synthetic-key","web_enabled":True,"role":"send","password":"qa-test-admin","capabilities":sorted(set(mcp_store.default_caps("send"))|{"private_read","private_send"})}
             await req("/api/ai/settings",cfg)
             workspaces.claim_user("main",{"id":111,"name":"QA"});fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":111}
             cache=[{"chat":"456","title":"qa_contact","group":False},{"chat":"457","title":"other","group":False}]

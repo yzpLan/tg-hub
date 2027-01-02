@@ -55,7 +55,7 @@ try:
     page=request("/",raw=True)
     assert b'apple-touch-icon' in page and b'AGPL-3.0' in page and b'https://github.com/yzpLan/tg-hub' in page
     assert b'__TG_HUB_SOURCE_URL__' not in page
-    csrf=request("/api/login",{"username":"root","password":"admin"})["csrf"]
+    csrf=request("/api/login",{"username":"root","password":"qa-test-admin"})["csrf"]
     assert len(request("/api/workspaces"))==1
     request("/api/workspaces",{"label":"QA二"},status=403)
     wid=request("/api/workspaces",{"label":"QA二"},csrf)["id"]
@@ -175,25 +175,25 @@ try:
     legacy_third=(Path(os.environ["TG_HUB_ARCHIVES"])/".pending"/ta.db.WORKSPACE_ID)/"old.txt";legacy_third.parent.mkdir(parents=True);legacy_third.write_text("legacy third")
     delete="/api/workspaces/"+third+"/delete"
     request(delete,{"password":"wrong"},csrf,status=403)
-    request(delete,{"password":"admin"},status=403)
+    request(delete,{"password":"qa-test-admin"},status=403)
     assert td.DB.exists()
-    assert request(delete,{"password":"admin","delete_downloads":True},csrf)["ok"]
+    assert request(delete,{"password":"qa-test-admin","delete_downloads":True},csrf)["ok"]
     assert not td.DATA.exists() and legacy_third.read_text()=="legacy third" and not td.DOWNLOADS.exists()
     assert not (dr/".pending").exists() and legacy_third.exists()
     request("/w/"+third+"/api/dashboard",status=404)
     # Primary account is deletable while another remains; global auth survives.
-    assert request("/api/workspaces/main/delete",{"password":"admin"},csrf)["ok"]
+    assert request("/api/workspaces/main/delete",{"password":"qa-test-admin"},csrf)["ok"]
     assert legacy_main.read_text()=="legacy primary"
     retained=reg.download_root()/"已保留下载"/"firstuser [1001] [main]"/"files"/"existing.txt"
     assert retained.is_file()
     assert request("/api/session")["csrf"]==csrf
     request("/api/dashboard",status=404)
     assert request(path+"/sources")[0]["chat"]
-    assert request("/api/workspaces/"+wid+"/delete",{"password":"admin"},csrf,status=400)
+    assert request("/api/workspaces/"+wid+"/delete",{"password":"qa-test-admin"},csrf,status=400)
     assert len(request("/api/workspaces"))==1
     request(path+"/logout",{},csrf)
     request(path+"/dashboard",status=401)
-    csrf=request("/api/login",{"username":"root","password":"admin"})["csrf"]
+    csrf=request("/api/login",{"username":"root","password":"qa-test-admin"})["csrf"]
 finally:stop(p)
 p=start()
 try:

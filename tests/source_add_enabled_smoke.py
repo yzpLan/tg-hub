@@ -64,7 +64,7 @@ async def main():
             else:raise AssertionError("server startup")
             add={"ref":"-12345","title":"Manual","keyword":""}
             await request("/api/sources",add,status=401,auth=False)
-            csrf=(await request("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await request("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             await request("/api/sources",add,status=403,auth=False)
             # Resolver explicitly rejects protection/unjoined source; no row.
             for ref in (-12347,-12348):await request("/api/sources",{"ref":str(ref)},status=400)

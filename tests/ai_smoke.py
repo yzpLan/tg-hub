@@ -99,7 +99,7 @@ async def main():
                 if server.started:break
                 await asyncio.sleep(.05)
             else:raise AssertionError("server failed")
-            csrf=(await request("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await request("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             s=await request("/api/ai/settings")
             assert not s["web_enabled"] and not s["bot_enabled"] and not s["has_key"]
             assert s["max_output_tokens"]==0 and s["question_timeout_seconds"]==300
@@ -109,7 +109,7 @@ async def main():
             s=await request("/api/ai/settings",dict(cfg(),api_key=APIKEY))
             # A password manager inserting a username into the model API URL
             # must never replace the stored endpoint or discard its credential.
-            await request("/api/ai/settings",dict(cfg(web_role="send"),base_url="qa-browser-user",password="admin"),status=400)
+            await request("/api/ai/settings",dict(cfg(web_role="send"),base_url="qa-browser-user",password="qa-test-admin"),status=400)
             assert ai_store.provider("main")["api_key"]==APIKEY
             assert (await request("/api/ai/settings"))["base_url"]==cfg()["base_url"]
             await request("/api/ai/settings",dict(cfg(web_role="send"),password="wrong"),status=403)
@@ -220,7 +220,7 @@ async def main():
                 async def disconnect(self):pass
             fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":99999}
             await request("/api/ai/settings",cfg(web_role="send"),status=403)
-            await request("/api/ai/settings",dict(cfg(web_role="send"),password="admin"))
+            await request("/api/ai/settings",dict(cfg(web_role="send"),password="qa-test-admin"))
             s=await request("/api/ai/settings",dict(cfg(web_role="send"),max_output_tokens=4096,question_timeout_seconds=300))
             assert s["role"]=="send" and s["max_output_tokens"]==4096 and s["question_timeout_seconds"]==300
             answer=await request("/api/ai/chat",{"question":"给-123发消息：approved","request_id":"same_request_for_approval"})

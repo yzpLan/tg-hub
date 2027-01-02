@@ -60,14 +60,14 @@ with patch.object(web.engine,"manage",side_effect=idle):
         for _ in range(100):
             try:req("/healthz");break
             except OSError:time.sleep(.05)
-        csrf=req("/api/login",{"username":"root","password":"admin"})["csrf"]
+        csrf=req("/api/login",{"username":"root","password":"qa-test-admin"})["csrf"]
         req("/api/mcp/settings",{"enabled":True})
         workspaces.claim_user("main",{"id":999900,"name":"synthetic"})
         web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":999900}
         cache=[{"chat":str(k),"title":utils.get_display_name(v),"group":k<0} for k,v in fake.entities.items()]
         db.write("INSERT INTO dialog_cache(slot,owner,updated,payload) VALUES(1,?,?,?)",("999900",db.utcnow(),json.dumps(cache)))
         low=req("/api/mcp/keys",{"name":"low","role":"read"})["token"]
-        private=req("/api/mcp/keys",{"name":"granted","role":"read","capabilities":["status_read","telegram_read","archive_read","private_read"],"password":"admin"})
+        private=req("/api/mcp/keys",{"name":"granted","role":"read","capabilities":["status_read","telegram_read","archive_read","private_read"],"password":"qa-test-admin"})
         token=private["token"]
         assert "telegram_recent_messages" in {x["name"] for x in rpc(token,"tools/list")["tools"]}
         assert "私聊读取" in call(low,"telegram_recent_messages",{"chat":"701"},False)

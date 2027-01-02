@@ -24,7 +24,7 @@ async def main():
                 if service.started:break
                 await asyncio.sleep(.03)
             assert service.started
-            await get("/api/login",{"username":"root","password":"admin"})
+            await get("/api/login",{"username":"root","password":"qa-test-admin"})
             started=threading.Event();release=threading.Event()
             orig=web.query_message_page
             def slow_page(*args):

@@ -57,7 +57,7 @@ async def main():
             for _ in range(100):
                 if server.started:break
                 await asyncio.sleep(.05)
-            csrf=(await req("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await req("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             workspaces.claim_user("main",{"id":123999,"name":"QA owner"})
             fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":123999}
             rows=[{"chat":str(i),"title":"QA "+str(i),"group":False} for i in (711,712,713,714,715,716)]
@@ -72,10 +72,10 @@ async def main():
             assert "private_send" not in default
             full=sorted(set(default)|{"private_send"})
             assert "private_read" not in full
-            await req("/api/mcp/keys",{"name":"bad-low","role":"manage","capabilities":["private_send"],"password":"admin"},400)
-            await req("/api/mcp/keys",{"name":"bad-no-send","role":"send","capabilities":["private_send"],"password":"admin"},400)
+            await req("/api/mcp/keys",{"name":"bad-low","role":"manage","capabilities":["private_send"],"password":"qa-test-admin"},400)
+            await req("/api/mcp/keys",{"name":"bad-no-send","role":"send","capabilities":["private_send"],"password":"qa-test-admin"},400)
             await req("/api/mcp/keys",{"name":"bad-no-password","role":"send","capabilities":full},403)
-            key=await req("/api/mcp/keys",{"name":"QA highest","role":"send","password":"admin"})
+            key=await req("/api/mcp/keys",{"name":"QA highest","role":"send","password":"qa-test-admin"})
             token=key["token"];path="/api/mcp/keys/"+key["id"]
             assert "private_send" not in key["capabilities"]
             low=await req("/api/mcp/keys",{"name":"QA low","role":"read"})
@@ -85,7 +85,7 @@ async def main():
             assert len(fake.lookups)==before
             change={"name":"QA highest","role":"send","enabled":True,"capabilities":full}
             await req(path,change,403);await req(path,dict(change,password="wrong"),403)
-            saved=await req(path,dict(change,password="admin"))
+            saved=await req(path,dict(change,password="qa-test-admin"))
             assert "private_send" in saved["capabilities"] and "private_read" not in saved["capabilities"]
             # Ordinary edits preserve explicit grant, not expand/regrant.
             assert "private_send" in (await req(path,dict(change,name="renamed")))["capabilities"]
@@ -113,7 +113,7 @@ async def main():
             # Name resolution must not reveal or select another workspace's cache.
             wid=(await req("/api/workspaces",{"label":"QA other"}))["id"]
             await req("/w/"+wid+"/api/mcp/settings",{"enabled":True})
-            other=await req("/w/"+wid+"/api/mcp/keys",{"name":"other highest","role":"send","capabilities":full,"password":"admin"})
+            other=await req("/w/"+wid+"/api/mcp/keys",{"name":"other highest","role":"send","capabilities":full,"password":"qa-test-admin"})
             await call(other["token"],"send_message",args("QA 711","other workspace",31),False)
             assert len(fake.lookups)==before
             for i in (713,714,715,716):
@@ -144,7 +144,7 @@ async def main():
             await req(path,dict(change,capabilities=default))
             assert (await mcp_tools.execute_operation(web,claim))["status"]=="failed" and len(fake.sent)==3
             await req(path,change,403)
-            await req(path,dict(change,password="admin"))
+            await req(path,dict(change,password="qa-test-admin"))
             # Cache tied to verified connected owner, not another account.
             db.write("UPDATE dialog_cache SET owner='999999'")
             before=len(fake.lookups);await call(token,"send_message",args(711,"wrong cache owner",11),False)

@@ -42,7 +42,7 @@ for _ in range(100):
 else:raise AssertionError("server startup")
 client=Client()
 assert client.get("/api/messages/search").status_code==401
-r=client.post("/api/login",json={"username":"root","password":"admin"});assert r.status_code==200,r.text
+r=client.post("/api/login",json={"username":"root","password":"qa-test-admin"});assert r.status_code==200,r.text
 csrf={"X-CSRF-Token":r.json()["csrf"],"Origin":"http://127.0.0.1:8786"}
 with db.runtime_wal():
     assert add(1,"persisted alpha")

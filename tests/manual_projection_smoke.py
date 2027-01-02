@@ -41,7 +41,7 @@ async def main():
             await asyncio.sleep(.05)
         else:raise AssertionError("server startup")
         await request("/api/archive/flush-now",{},status=401,auth=False)
-        csrf=(await request("/api/login",{"username":"root","password":"admin"}))["csrf"]
+        csrf=(await request("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
         await request("/api/archive/flush-now",{},status=403,auth=False)
         assert (await request("/api/settings"))["archive_projection_minutes"]==5
         assert (await request("/api/archive/info"))["projection_minutes"]==5

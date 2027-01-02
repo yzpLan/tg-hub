@@ -35,7 +35,7 @@ try:
         try:req("/healthz");break
         except OSError:time.sleep(.1)
     else:raise AssertionError("server unavailable")
-    csrf=req("/api/login",{"username":"root","password":"admin"})["csrf"]
+    csrf=req("/api/login",{"username":"root","password":"qa-test-admin"})["csrf"]
     assert req("/api/mcp/settings")=={"enabled":False,"requests_per_minute":0,"keys":[]}
     key=req("/api/mcp/keys",{"name":"client","role":"read"})
     token=key["token"];kid=key["id"]
@@ -81,13 +81,13 @@ try:
     highest={"name":"client","role":"send","enabled":True,"capabilities":["archive_read","message_send"]}
     req("/api/mcp/keys/"+kid,highest,code=403)
     req("/api/mcp/keys/"+kid,dict(highest,password="wrong"),code=403)
-    req("/api/mcp/keys/"+kid,dict(highest,password="admin"))
+    req("/api/mcp/keys/"+kid,dict(highest,password="qa-test-admin"))
     assert "send_message" in names(token) and "system_status" not in names(token)
     call(token,"system_status",ok=False)
     req("/api/mcp/keys/"+kid,{"name":"client","role":"read","enabled":True,"capabilities":["message_send"]},code=400)
     req("/api/mcp/keys/"+kid+"/rotate",{},code=400)
     # Removed approval routes and no connected Telegram: no send.
-    req("/api/mcp/approvals/example/approve",{"password":"admin"},code=404)
+    req("/api/mcp/approvals/example/approve",{"password":"qa-test-admin"},code=404)
     call(token,"send_message",{"chat":"-123","text":"test","operation_id":"test_operation_123"},ok=False)
     req("/api/mcp/keys/"+kid,{"name":"client","role":"read","enabled":True})
     assert "send_message" not in names(token)

@@ -72,7 +72,7 @@ async def main():
         task=asyncio.create_task(server.serve())
         try:
             while not server.started:await asyncio.sleep(.05)
-            csrf=(await req("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await req("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             cfg={"base_url":"http://127.0.0.1:8798/v1","model":"qa","api_key":"synthetic-key","web_enabled":True,"role":"read"}
             await req("/api/ai/settings",cfg)
             async def ask(q,rid=None,prefix="",code=200):

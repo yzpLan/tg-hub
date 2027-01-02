@@ -1,5 +1,5 @@
 """Offline test: first-install defaults, credential changes, session revocation and legacy migration."""
-import os,json,sys,time,subprocess,urllib.request,urllib.error,http.cookiejar
+import os,json,sys,time,subprocess,urllib.request,urllib.error,http.cookiejar,stat
 from app import db
 # This test must run in a new isolated data directory, never against real credentials.
 assert not db.DB.exists(), "auth smoke requires a fresh database"
@@ -26,11 +26,20 @@ try:
         except OSError:time.sleep(.2)
     else:raise RuntimeError("server failed")
     assert db.admin_credentials()["admin_username"]=="root"
-    assert not (db.DATA/"initial-admin-password.txt").exists()
-    req(a,"/api/login",{"username":"not-root","password":"admin"},code=401)
-    login=req(a,"/api/login",{"username":"root","password":"admin"})
-    assert login["password_is_default"] and login["username"]=="root"
-    c=login["csrf"]; c2=req(b,"/api/login",{"username":"root","password":"admin"})["csrf"]
+    secret_file=db.DATA/"initial-admin-password.txt"
+    initial=secret_file.read_text().strip()
+    assert len(initial)>=32 and initial!="admin" and stat.S_IMODE(secret_file.stat().st_mode)==0o600
+    assert initial not in json.dumps(req(a,"/healthz"))
+    req(a,"/api/login",{"username":"root","password":"admin"},code=401)
+    req(a,"/api/login",{"username":"not-root","password":initial},code=401)
+    marker="SYNTHETIC_SECRET_"+("x"*4096)
+    e=req(a,"/api/login",{"username":"root","password":marker},code=422)
+    assert marker not in json.dumps(e)
+    e=req(a,"/api/login",{"username":"root","password":"z"*70000},code=413)
+    assert "z"*32 not in json.dumps(e)
+    login=req(a,"/api/login",{"username":"root","password":initial})
+    assert login["password_is_default"] and login["username"]=="root" and initial not in json.dumps(login)
+    c=login["csrf"]; c2=req(b,"/api/login",{"username":"root","password":initial})["csrf"]
     assert req(a,"/api/session")["password_is_default"]
     for path in ("/api/dashboard","/api/settings","/api/messages","/api/config/export","/api/account/state"):
         req(a,path)
@@ -51,8 +60,11 @@ try:
     nochange=req(a,"/api/admin/profile",{},csrf=c)
     assert not nochange["changed"] and not nochange["reauth"]
     req(a,"/api/admin/profile",{"username":"bad name"},csrf=c,code=400)
+    req(a,"/api/admin/profile",{"password":"admin"},csrf=c,code=400)
+    assert secret_file.exists()
     res=req(a,"/api/admin/profile",{"username":"new-admin","password":"x","avatar":""},csrf=c)
-    assert res["reauth"]
+    assert res["reauth"] and not secret_file.exists()
+    req(a,"/api/login",{"username":"root","password":initial},code=401)
     req(a,"/api/session",code=401);req(b,"/api/session",code=401)
     req(a,"/api/login",{"username":"root","password":"admin"},code=401)
     req(a,"/api/login",{"username":"root","password":"x"},code=401)
@@ -79,4 +91,4 @@ db.init()
 cfg=db.admin_credentials()
 assert cfg["admin_username"]=="root" and not cfg["password_is_default"]
 assert cfg["password_hash"]==before and db.verify_password("第二个密码！",before)
-print("PASS: initial root/admin, optional password warning, atomic avatar/profile save, CSRF, short and Unicode password change, revoked sessions, no credentials exported, legacy password preserved")
+print("PASS: random 0600 bootstrap, fixed default blocked, bounded redacted validation, atomic avatar/profile save, CSRF, short and Unicode password change, revoked sessions, no credentials exported, legacy password preserved")

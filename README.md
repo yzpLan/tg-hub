@@ -47,7 +47,7 @@ AI 与 MCP 默认关闭，分别按当前工作空间授权。AI 需要用户自
 
 支持 Linux amd64 / arm64，Docker + Compose 即可运行。
 
-在 Portainer 新建 Stack，粘贴以下配置，修改两个宿主机目录，并在 Stack 环境变量设置 `TG_HUB_ADMIN_PASSWORD` 为自己的强密码。
+在 Portainer 新建 Stack，粘贴下面的配置，修改两个宿主机目录后部署。
 
 ~~~yaml
 services:
@@ -62,18 +62,17 @@ services:
       - /path/to/tg-hub/downloads:/downloads
     environment:
       - TZ=Asia/Shanghai
-      - TG_HUB_ADMIN_PASSWORD=${TG_HUB_ADMIN_PASSWORD:?请设置密码}
 ~~~
 
-部署成功后访问 `http://NAS的IP:8786`，用户名为 `root`，密码为自己设置的初始密码。
+部署成功后访问 `http://NAS的IP:8786`，默认用户名为 `root`。首次启动自动生成随机强密码，在宿主机 data 目录查看 `initial-admin-password.txt`；登录后请在个人信息中修改密码，初始密码文件会自动删除。
 
-> 两个目录需要提前创建，并允许容器用户（UID 1000、GID 1001）写入。仅在可信局域网使用，不要直接向公网开放端口。初始密码仅首次安装时生效。
+> 两个目录需提前创建并允许容器用户（UID 1000、GID 1001）写入。仅在可信局域网使用，不要直接向公网开放端口。也可通过环境变量 `TG_HUB_ADMIN_PASSWORD` 指定至少 12 个字符的强密码。升级保留原有非默认密码；仍使用旧固定默认密码的实例会自动安全轮换。
 
-命令行用户可将以上内容保存为 `compose.yaml`，在同目录的 `.env` 设置初始密码，再执行 `docker compose up -d`。
+命令行用户将以上配置保存为 `compose.yaml`，执行 `docker compose up -d` 即可。
 
 更多参数、权限和 HTTPS 配置请见 [完整 Compose](compose.release.yml) 和 [环境变量示例](.env.example)。
 
-当前正式版：**1.1.7** · [镜像及架构](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) · [更新日志](CHANGELOG.md)
+当前正式版：**1.1.8** · [镜像及架构](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) · [更新日志](CHANGELOG.md)
 
 ## 首次使用
 
@@ -146,9 +145,9 @@ docker compose up -d
 ~~~sh
 docker compose build
 docker compose up -d
-python3 tools/check_release.py 1.1.7
-sh tools/run_smoke_tests.sh tg-hub:1.1.7
-sh tools/compose_smoke.sh tg-hub:1.1.7
+python3 tools/check_release.py 1.1.8
+sh tools/run_smoke_tests.sh tg-hub:1.1.8
+sh tools/compose_smoke.sh tg-hub:1.1.8
 ~~~
 
 独立 `-dev.N` 开发版本可使用 `sh tools/build_local_dev.sh` 离线迭代，需脚本指定的已有基础镜像且依赖完全相同，不覆盖正式标签、不启动生产工作空间。正式版使用完整构建及 CI。

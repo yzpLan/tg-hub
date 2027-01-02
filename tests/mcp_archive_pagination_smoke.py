@@ -36,7 +36,7 @@ try:
         try:req("/healthz");break
         except OSError:time.sleep(.1)
     else:raise AssertionError("server unavailable")
-    csrf=req("/api/login",{"username":"root","password":"admin"})["csrf"]
+    csrf=req("/api/login",{"username":"root","password":"qa-test-admin"})["csrf"]
     req("/api/mcp/settings",{"enabled":True})
     key=req("/api/mcp/keys",{"name":"qa-read","role":"read"})
     token=key["token"]
@@ -110,11 +110,11 @@ try:
     assert {r["name"] for r in jobs["items"]}>={"private-attachment.jpg","private-document.pdf","group-file.zip","local-attachment.mp4"}
     assert "/data/private" not in json.dumps(jobs) and "example.test" not in json.dumps(jobs) and "99331" not in json.dumps(jobs) and "PRIVATE ERROR BODY" not in json.dumps(jobs)
     assert len(call(token,"downloads_list",{"limit":2,"offset":4})["items"])==1
-    private_token=req("/api/mcp/keys",{"name":"qa-private-read","role":"read","capabilities":["status_read","archive_read","private_read"],"password":"admin"})["token"]
+    private_token=req("/api/mcp/keys",{"name":"qa-private-read","role":"read","capabilities":["status_read","archive_read","private_read"],"password":"qa-test-admin"})["token"]
     private_sched=call(private_token,"automation_list",{"kind":"schedule"})
     assert any(r["target"]=="99331" and r["message"]=="PRIVATE TASK BODY" for r in private_sched["items"])
     assert any(r["chat"]=="99331" for r in call(private_token,"archive_sources")["items"])
-    manage=req("/api/mcp/keys",{"name":"qa-manage","role":"manage","password":"admin"})["token"]
+    manage=req("/api/mcp/keys",{"name":"qa-manage","role":"manage","password":"qa-test-admin"})["token"]
     call(manage,"automation_pause",{"kind":"schedule","id":"qa-private"},False)
     call(manage,"download_action",{"id":"qa-job-1","action":"cancel"},False)
     assert db.rows("SELECT enabled FROM schedules WHERE id='qa-private'")[0]["enabled"]==1

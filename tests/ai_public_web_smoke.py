@@ -62,7 +62,7 @@ async def main():
             for _ in range(100):
                 if server.started:break
                 await asyncio.sleep(.03)
-            fixture.csrf=(await fixture.api("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            fixture.csrf=(await fixture.api("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             cfg={"base_url":"https://api.deepseek.com","model":"deepseek-flash","api_key":"synthetic-api-key","role":"read","web_enabled":True,"bot_enabled":True}
             await fixture.api("/api/ai/settings",cfg)
             e,b=fixture.setup(web,111,[111],70001)

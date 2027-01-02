@@ -40,7 +40,7 @@ class Client:
         except urllib.error.HTTPError as e:
             out=json.load(e);assert e.code==code,(path,e.code,code,out);return out
     def login(self,username="root"):
-        self.csrf=self.call("/api/login",{"username":username,"password":"admin"})["csrf"]
+        self.csrf=self.call("/api/login",{"username":username,"password":"qa-test-admin"})["csrf"]
     def config(self,root="",**extra):
         return self.call(root+"/api/ai/settings",{"base_url":model_base,"model":"qa","api_key":key,"web_enabled":True,"role":"read",**extra})
     def ask(self,q,rid,root="",code=200):
@@ -155,7 +155,7 @@ try:
     renamed.config()
     renamed.ask("before workspace removal","remove_workspace_1234")
     assert visible(renamed)["messages"]
-    renamed.call("/api/workspaces/main/delete",{"password":"admin","delete_downloads":False})
+    renamed.call("/api/workspaces/main/delete",{"password":"qa-test-admin","delete_downloads":False})
     assert not db.rows("SELECT id FROM ai_web_history")
     assert visible(renamed,other)["messages"]
     print("PASS real Web HTTP durable visible history, pagination, same-admin second login, workspace isolation, permission revision bounded context, pending/clear conflict, process restart interruption, explicit retry, redaction and no fake recovery")

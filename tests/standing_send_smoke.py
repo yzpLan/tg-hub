@@ -50,9 +50,7 @@ def model(cfg,messages,tools,max_tokens=1200):
     name_set={x["function"]["name"] for x in tools}
     last=messages[-1]
     if last["role"]=="user":
-        if q not in ("bot direct","bot private model"):assert "send_message" not in name_set
-        if q in ("bot direct","bot private model"):
-            assert "send_message" in name_set and len(messages)==2
+        assert "send_message" not in name_set
         tool="archive_search" if q=="after read" else "send_message"
         args={} if tool=="archive_search" else {"chat":"456" if q=="bot private model" else "-123","text":q,"operation_id":aid(q.replace(" ","_"))}
         out={"tool_calls":[{"id":"first","type":"function","function":{"name":tool,"arguments":json.dumps(args)}}]}
@@ -61,8 +59,7 @@ def model(cfg,messages,tools,max_tokens=1200):
         out={"tool_calls":[{"id":"second","type":"function","function":{"name":"send_message","arguments":json.dumps({"chat":"-123","text":"never after read","operation_id":aid(99)})}}]}
     else:
         result=json.loads(last["content"])
-        if q!="bot direct":assert "error" in result
-        else:assert result["status"]=="done"
+        assert "error" in result
         out={"content":"done"}
     return {"choices":[{"message":out}]}
 async def main():
@@ -76,7 +73,7 @@ async def main():
                 if server.started:break
                 await asyncio.sleep(.05)
             else:raise AssertionError("startup")
-            csrf=(await req("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await req("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             workspaces.claim_user("main",{"id":123999,"name":"QA"})
             fake=Fake();web.engine.user=fake;web.engine.user_status="已连接";web.engine.user_identity={"id":123999}
             await req("/api/mcp/settings",{"enabled":True})
@@ -90,7 +87,7 @@ async def main():
             assert not schedule["enabled"] and not fake.sent
             await call(token,"enable_automation",{"kind":"schedule","id":schedule["id"],"operation_id":aid(9)},False)
             keypath="/api/mcp/keys/"+kid
-            highest={"name":"roles","role":"send","enabled":True,"password":"admin","capabilities":mcp_store.default_caps("send")}
+            highest={"name":"roles","role":"send","enabled":True,"password":"qa-test-admin","capabilities":mcp_store.default_caps("send")}
             await req(keypath,highest,status=403,csrf_header=False)
             await req(keypath,highest)
             same={k:v for k,v in highest.items() if k!="password"}
@@ -126,8 +123,8 @@ async def main():
             assert not db.rows("SELECT enabled FROM schedules")[0]["enabled"]
             wid=(await req("/api/workspaces",{"label":"other"}))["id"]
             await req("/w/"+wid+keypath,highest,status=400)
-            await req(keypath+"/standing",{"targets":["-123"],"password":"admin"},status=404)
-            await req("/api/mcp/approvals/anything/approve",{"password":"admin"},status=404)
+            await req(keypath+"/standing",{"targets":["-123"],"password":"qa-test-admin"},status=404)
+            await req("/api/mcp/approvals/anything/approve",{"password":"qa-test-admin"},status=404)
             actor=mcp_store.authenticate(token)
             pending=mcp_store.reserve_direct(actor,"send",{"target":"-123","text":"revoke"},aid(5))["claim"]
             await req(keypath,{"name":"roles","role":"read","enabled":True})
@@ -137,7 +134,7 @@ async def main():
             # Shared Web/Bot policy: sensitive changes password-gated, each enabled independently.
             settings={"base_url":"https://model.example/v1","model":"test","web_enabled":True,"bot_enabled":False,"role":"send"}
             await req("/api/ai/settings",settings,status=403)
-            await req("/api/ai/settings",dict(settings,password="admin"))
+            await req("/api/ai/settings",dict(settings,password="qa-test-admin"))
             assert (await req("/api/ai/settings"))["role"]=="send"
             assert not (await req("/api/ai/settings"))["bot_enabled"]
             # Same authority / provider edits do not require repeated password.
@@ -182,7 +179,17 @@ async def main():
             settings["bot_enabled"]=True
             await req("/api/ai/settings",settings)
             e=Event("/ai normal");await web.engine.on_bot(e);assert e.replies==["done"] and len(fake.sent)==count_before_bot
-            e=Event("/ai send bot direct");await web.engine.on_bot(e);assert "发送成功" in e.replies[-1] and fake.sent[-1]==(-123,"bot direct")
+            e=Event("/ai send bot direct");await web.engine.on_bot(e)
+            assert len(fake.sent)==count_before_bot and "请明确" in e.replies[-1]
+            e=Event("/ai send to 通知群: bot direct");await web.engine.on_bot(e)
+            assert "发送成功" in e.replies[-1] and fake.sent[-1]==(-123,"bot direct")
+            ai_service.RECENT.clear()
+            e=Event("/ai 把 -124 的消息 4 转发到通知群");await web.engine.on_bot(e)
+            assert "转发成功" in e.replies[-1] and fake.sent[-1]==(-123,4)
+            db.write("UPDATE schedules SET enabled=0 WHERE name='edit'")
+            ai_service.RECENT.clear()
+            e=Event("/ai 启用定时任务 edit");await web.engine.on_bot(e)
+            assert "任务已启用" in e.replies[-1] and db.rows("SELECT enabled FROM schedules WHERE name='edit'")[0]["enabled"]
             # Personal/Bot sends require a separate grant, exact current text
             # and a recipient already in the verified account cache.
             db.write("UPDATE dialog_cache SET payload=? WHERE slot=1",(json.dumps([{"chat":"-123","title":"通知群","group":True},{"chat":"456","title":"QA个人","group":False},{"chat":"457","title":"QA机器人","group":False},{"chat":"459","title":"QA同名","group":False},{"chat":"-129","title":"QA同名","group":True}]),))
@@ -193,7 +200,7 @@ async def main():
             assert "准确" in denied["detail"] and "459" not in json.dumps(denied)
             assert len(fake.sent)==before_private
             private_read_only=dict(settings,capabilities=sorted(set(mcp_store.default_caps("send"))|{"private_read"}))
-            await req("/api/ai/settings",dict(private_read_only,password="admin"))
+            await req("/api/ai/settings",dict(private_read_only,password="qa-test-admin"))
             ai_service.RECENT.clear()
             await req("/api/ai/chat",{"question":"给456发消息：只有读取","request_id":"private_denied_read_123"},status=400)
             assert len(fake.sent)==before_private

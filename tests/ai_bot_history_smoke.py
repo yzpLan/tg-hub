@@ -84,7 +84,7 @@ async def main():
             for _ in range(100):
                 if server.started:break
                 await asyncio.sleep(.03)
-            csrf=(await api("/api/login",{"username":"root","password":"admin"}))["csrf"]
+            csrf=(await api("/api/login",{"username":"root","password":"qa-test-admin"}))["csrf"]
             cfg={"base_url":"http://127.0.0.1:9999/v1","model":"qa","api_key":"synthetic-only","role":"read","web_enabled":True,"bot_enabled":True}
             await api("/api/ai/settings",cfg)
             e,b=setup(web,111,[111,222],70001)
@@ -306,7 +306,7 @@ async def main():
             personal=FakeUser();e.user=personal;e.user_status="已连接";e.user_identity={"id":111}
             cache=[{"chat":"456","title":"qa_contact","group":False},{"chat":"457","title":"QA bot","group":False}]
             db.write("INSERT INTO dialog_cache(slot,owner,updated,payload) VALUES(1,?,?,?) ON CONFLICT(slot) DO UPDATE SET owner=excluded.owner,updated=excluded.updated,payload=excluded.payload",("111",db.utcnow(),json.dumps(cache)))
-            highest=dict(cfg,role="send",capabilities=sorted(set(mcp_store.default_caps("send"))|{"private_read","private_send"}),password="admin")
+            highest=dict(cfg,role="send",capabilities=sorted(set(mcp_store.default_caps("send"))|{"private_read","private_send"}),password="qa-test-admin")
             await api("/api/ai/settings",highest)
             ai_service.RECENT.clear()
             await e.on_bot(Event(b,"/ai qa_contact 的历史聊天记录"))
