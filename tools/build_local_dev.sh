@@ -5,11 +5,11 @@ set -eu
 cd "$(dirname "$0")/.."
 version="$(python3 tools/check_release.py)"
 case "$version" in *-dev.*) ;; *) echo "Only a local -dev build is allowed" >&2; exit 1;; esac
-base=ghcr.io/yzplan/tg-hub:1.1.4
+base=ghcr.io/yzplan/tg-hub:1.1.5
 docker image inspect "$base" >/dev/null
 docker run --rm --network none --entrypoint cat "$base" /opt/tg-hub/requirements.txt | cmp - requirements.txt
 docker build --pull=false --network none --build-arg LOCAL_BASE="$base" --build-arg VERSION="$version" -t "tg-hub:$version" -f - . <<'DOCKER'
-ARG LOCAL_BASE=ghcr.io/yzplan/tg-hub:1.1.4
+ARG LOCAL_BASE=ghcr.io/yzplan/tg-hub:1.1.5
 FROM ${LOCAL_BASE}
 ARG VERSION
 ENV TG_HUB_SOURCE_REVISION=local-dev

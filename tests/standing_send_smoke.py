@@ -182,7 +182,7 @@ async def main():
             settings["bot_enabled"]=True
             await req("/api/ai/settings",settings)
             e=Event("/ai normal");await web.engine.on_bot(e);assert e.replies==["done"] and len(fake.sent)==count_before_bot
-            e=Event("/ai send bot direct");await web.engine.on_bot(e);assert e.replies==["done"] and fake.sent[-1]==(-123,"bot direct")
+            e=Event("/ai send bot direct");await web.engine.on_bot(e);assert "发送成功" in e.replies[-1] and fake.sent[-1]==(-123,"bot direct")
             # Personal/Bot sends require a separate grant, exact current text
             # and a recipient already in the verified account cache.
             db.write("UPDATE dialog_cache SET payload=? WHERE slot=1",(json.dumps([{"chat":"-123","title":"通知群","group":True},{"chat":"456","title":"QA个人","group":False},{"chat":"457","title":"QA机器人","group":False},{"chat":"459","title":"QA同名","group":False},{"chat":"-129","title":"QA同名","group":True}]),))

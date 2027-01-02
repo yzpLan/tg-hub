@@ -41,7 +41,7 @@ class Model(BaseHTTPRequestHandler):
             out["content"]="archive result"
         elif q=="botquery":
             assert "local timezone is Asia/Shanghai" in messages[0]["content"]
-            assert "archive_source_add" in tools and "send_message" not in tools
+            assert "archive_search" in tools and "archive_source_add" not in tools and "send_message" not in tools
             out["content"]="bot result"
         elif q=="denied" and last["role"]=="user":
             assert "send_message" not in tools

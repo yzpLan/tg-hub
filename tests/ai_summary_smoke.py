@@ -157,7 +157,7 @@ async def main():
             assert len(seen[q])==46==len(set(seen[q]))
             assert not db.rows("SELECT mid FROM archive_records WHERE mid=9004",visible=False) # read summary never drains the pending buffer
             assert "46/46" in first["answer"] and "https://t.me/c/9999999999/2" not in first["answer"]
-            q="总结最近三天 4K影视群 和 XP Chat 有哪些更新"
+            q="完整总结最近三天 4K影视群 和 XP Chat 有哪些更新"
             rid="summary_request_123456"
             ai_service.RECENT.clear();pending=asyncio.create_task(req("/api/ai/chat",{"question":q,"request_id":rid}))
             progress_seen=False
@@ -173,12 +173,12 @@ async def main():
             assert progress_seen and multiresult["request_id"]==rid and not (await req("/api/ai/progress"))["active"]
             assert multiresult["coverage"]["processed"]==271==multiresult["coverage"]["total"]
             assert len(seen[q])==271==len(set(seen[q])) and "merge" in stages[q]
-            q="总结最近3天全部归档群有什么值得关注"
+            q="完整总结最近3天全部归档群有什么值得关注"
             allresult=await ask(q);assert allresult["coverage"]["processed"]==271 and len(set(seen[q]))==271
             # Time-of-day range and empty known source.
             q="总结今天 4K影视群 00:00 到 00:10 有什么更新"
             r=await ask(q);assert r["coverage"]["processed"]==9
-            q="看下今天空群有什么消息";r=await ask(q);assert r["coverage"]["processed"]==r["coverage"]["total"]==0 and "没有" in r["answer"] and q not in calls
+            q="看下今天空群有什么消息";r=await ask(q);assert r["coverage"]["processed"]==r["coverage"]["total"]==0 and "没有" in r["answer"] and not seen.get(q)
             q="总结今天 4K影视群 部分结果";r=await ask(q)
             assert 0<r["coverage"]["processed"]<r["coverage"]["total"] and "部分结果" in r["answer"]
             q="总结今天 4K影视群 首批限流";r=await ask(q)
@@ -229,10 +229,10 @@ async def main():
             from types import SimpleNamespace
             q="总结最近3天全部归档群超时保护"
             started=time.monotonic()
-            def simulated_clock():return time.monotonic()+(25 if calls.get(q,0) else 0)
+            def simulated_clock():return time.monotonic()+(25 if "batch" in stages.get(q,[]) else 0)
             with patch.object(ai_service,"time",SimpleNamespace(monotonic=simulated_clock)):
                 r=await ask(q)
-            assert 0<r["coverage"]["processed"]<271 and "部分结果" in r["answer"] and len(budgets[q])<=2
+            assert 0<r["coverage"]["processed"]<271 and "部分结果" in r["answer"] and len(budgets[q])<=3
             assert time.monotonic()-started<10 and budgets[q][0]==4096 and budgets[q][-1]==8192
             await req("/api/ai/settings",dict(config(),max_output_tokens=0,question_timeout_seconds=300))
             # Shared MCP query can navigate exact full pages without sampling.
@@ -276,6 +276,7 @@ async def main():
             changed=archive_summary.recognize(ctx,"那XP Chat呢",today,("4K影视群","看今天的"))
             assert changed["refs"]==[chat2] and changed["range"]==today.date().isoformat()
             assert archive_summary.recognize(ctx,"另一个群呢",today,("4K影视群","看今天的")) is None
+            assert archive_summary.recognize(ctx,"那你觉得这个房子怎么样",today,("4K影视群","看今天的")) is None
             # A separate workspace with a like-named source returns only its own record.
             wid=(await req("/api/workspaces",{"label":"other QA"}))["id"];other=multi.instances[wid]
             await req("/w/"+wid+"/api/ai/settings",config());seed(other,[(chat1,"4K影视群")],1,1)
@@ -365,7 +366,7 @@ async def main():
                     return datetime(2027,1,5,16,30,tzinfo=timezone.utc).astimezone(tz)
             with patch.object(ai_service,"datetime",LaterDatetime):
                 q="看看群里有啥新消息";r=await ask(q,path)
-                assert r["coverage"]["processed"]==r["coverage"]["total"]==0 and q not in calls and "没有可读取" in r["answer"]
+                assert r["coverage"]["processed"]==r["coverage"]["total"]==0 and not seen.get(q) and "没有可读取" in r["answer"]
             print("PASS exact user query, 271 complete multi-group 3-day records, hierarchical merge, all groups, date/time, live overlay dedup, hidden/private/protected, partial/429, duplicate/round budget fallback, progress, MCP pages, workspace isolation")
         finally:server.should_exit=True;await task
 try:asyncio.run(main())

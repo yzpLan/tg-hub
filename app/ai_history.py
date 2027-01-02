@@ -69,6 +69,31 @@ def _state(c,wid,owner):
 def state(storage,wid,owner):
     with storage.read_snapshot() as c:return _state(c,wid,owner)
 
+def trusted_context(value):
+    if not isinstance(value,dict):return {}
+    if value.get("workflow") not in ("overview","archive_digest","schedule_replies","telegram_query","archive_query"):return {}
+    result={"workflow":value["workflow"],"state":value.get("state") if value.get("state") in ("queried","partial","empty","scope","failed") else "queried"}
+    for key,pattern,n in (("refs",r"-?[1-9]\d{0,18}",300),("task_ids",r"[A-Za-z0-9_-]{1,64}",50),("topics",r"[a-z_]{1,32}",12)):
+        rows=value.get(key)
+        if isinstance(rows,list):result[key]=list(dict.fromkeys(x for x in rows[:n] if isinstance(x,str) and re.fullmatch(pattern,x)))
+    for key in ("start","end"):
+        stamp=value.get(key)
+        if isinstance(stamp,str) and len(stamp)<=40 and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T[0-9:.+-]+)?",stamp):result[key]=stamp
+    if value.get("mode") in ("highlights","full"):result["mode"]=value["mode"]
+    if type(value.get("all_sources")) is bool:result["all_sources"]=value["all_sources"]
+    # New explicit provenance marker, never inferred from legacy refs alone.
+    target=value.get("reply_target")
+    if result["workflow"]=="telegram_query" and result["state"]=="queried" and isinstance(target,str) and result.get("refs")==[target] and re.fullmatch(r"-?[1-9]\d{0,18}",target):result["reply_target"]=target
+    return result
+
+def latest_context(storage,actor,turn_id,source="web",telegram_owner_id=""):
+    rows=storage.rows("""SELECT status,response_meta FROM ai_web_history
+        WHERE owner=? AND actor_id=? AND actor_revision=? AND id<? AND source=? AND telegram_owner_id=? ORDER BY id DESC LIMIT 1""",
+        (_record_owner(source,telegram_owner_id),actor["id"],actor["revision"],turn_id,source,telegram_owner_id))
+    if not rows or rows[0]["status"]!="completed":return {}
+    try:return trusted_context(json.loads(rows[0]["response_meta"]).get("trusted_context"))
+    except (ValueError,TypeError,AttributeError):return {}
+
 def _meta(response):
     result={}
     if type(response.get("tool_calls")) is int:result["tool_calls"]=response["tool_calls"]
@@ -77,6 +102,12 @@ def _meta(response):
     cover=response.get("coverage")
     if isinstance(cover,dict):
         result["coverage"]={k:v for k,v in cover.items() if k in ("processed","total","model_calls") and type(v) is int and v>=0}
+    usage=response.get("usage")
+    if isinstance(usage,dict) and usage.get("usage_status") in ("not_used","complete","partial","unknown"):
+        keys=("model_calls","usage_reported_calls","usage_complete_calls","elapsed_ms","model_elapsed_ms","prompt_tokens","completion_tokens","total_tokens","tool_search","tool_fetch","tool_image_search")
+        result["usage"]={"usage_status":usage["usage_status"],**{k:usage[k] for k in keys if k in usage and (usage[k] is None or type(usage[k]) is int and usage[k]>=0)}}
+    context=trusted_context(response.get("trusted_context"))
+    if context:result["trusted_context"]=context
     return result
 
 def start(storage,request_id,actor,question,source="web",telegram_owner_id=""):
@@ -137,7 +168,7 @@ def page(storage,before=None,limit=30,active_request_id=None,owner=""):
     if before is not None:
         where+=" AND id<?";args.append(int(before))
     with storage.read_snapshot() as c:
-        rows=[dict(r) for r in c.execute("SELECT id,request_id,question,answer,status,source FROM ai_web_history WHERE "+where+" ORDER BY id DESC LIMIT ?",(*args,limit+1))]
+        rows=[dict(r) for r in c.execute("SELECT id,request_id,question,answer,status,source,response_meta FROM ai_web_history WHERE "+where+" ORDER BY id DESC LIMIT ?",(*args,limit+1))]
         state=_state(c,storage.WORKSPACE_ID,owner)
     more=len(rows)>limit;rows=rows[:limit]
     messages=[]
@@ -149,7 +180,9 @@ def page(storage,before=None,limit=30,active_request_id=None,owner=""):
         if status=="pending":answer="正在处理…"
         elif status=="interrupted":answer="上次问答未完成，执行结果可能未确认，请核实后重新提问。"
         elif status=="failed" and not answer:answer="AI 问答未完成，请稍后重试。"
-        messages.extend(({"role":"user","content":row["question"],**meta},{"role":"assistant","content":answer,**meta}))
+        try:usage=_meta(json.loads(row["response_meta"])).get("usage")
+        except (ValueError,TypeError,AttributeError):usage=None
+        messages.extend(({"role":"user","content":row["question"],**meta},{"role":"assistant","content":answer,**meta,**({"usage":usage} if usage is not None else {})}))
     return {"messages":messages,"next_before":rows[-1]["id"] if more and rows else None,"has_more":more,**state}
 
 def clear(storage,source="web",telegram_owner_id=""):

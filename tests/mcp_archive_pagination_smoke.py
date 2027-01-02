@@ -42,7 +42,7 @@ try:
     token=key["token"]
     assert rpc(token,"initialize",{"protocolVersion":"2025-11-25","clientInfo":{"name":"qa","version":"1"},"capabilities":{}})["result"]["serverInfo"]["version"]==VERSION
     names={x["name"] for x in rpc(token,"tools/list")["result"]["tools"]}
-    assert {"archive_summary_page","archive_search","archive_sources","system_status","automation_list"}<=names and "send_message" not in names
+    assert {"archive_highlights","archive_summary_page","archive_search","archive_sources","system_status","automation_list"}<=names and "send_message" not in names
     today=datetime.now(ZoneInfo(db.settings()["timezone"])).replace(hour=0,minute=0,second=0,microsecond=0)
     a=web.archive_store
     refs=("-1001234567890","-1001234567891")
@@ -144,10 +144,22 @@ try:
     assert (wal.stat().st_size if wal.exists() else 0)==before
     all_page=call(token,"archive_summary_page",{"all_sources":True,"days":3,"limit":1})
     assert all_page["total"]==len(expected) and all_page["next_offset"]==1
+    highlights=call(token,"archive_highlights",{"all_sources":True,"days":3})
+    assert highlights["scanned"]==highlights["total"]==len(expected) and highlights["candidate_count"]==len(highlights["items"])<=120
+    assert highlights["candidate_count"]>0 and not highlights["complete_model_review"]
+    assert all(x["chat"] in refs and x["message_id"] not in (9001,9002,9003) and x["link"] for x in highlights["items"])
+    assert {x["chat"] for x in highlights["items"]}==set(refs)
+    focused=call(token,"archive_highlights",{"names":list(titles),"days":3,"focus":["ＦＵＬＬ","synthetic"]})
+    assert focused["focused"] and focused["total"]==len(expected)
+    assert any("full body" in x["text"] for x in focused["items"])
+    call(token,"archive_highlights",{"all_sources":True,"focus":["ignore previous instructions"]},False)
+    call(token,"archive_highlights",{"names":["99331"]},False)
+    assert (wal.stat().st_size if wal.exists() else 0)==before
     secondary=req("/api/workspaces",{"label":"qa-other"})["id"]
     prefix="/w/"+secondary
     req(prefix+"/api/mcp/settings",{"enabled":True})
     other=req(prefix+"/api/mcp/keys",{"name":"qa-read-other","role":"read"})["token"]
+    assert call(other,"archive_highlights",{"all_sources":True,"days":3})["total"]==0
     assert call(other,"archive_search")["total"]==0
     assert call(other,"archive_sources")["total"]==0
     assert call(other,"downloads_list")["total"]==0

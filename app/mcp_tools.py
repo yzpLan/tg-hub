@@ -4,7 +4,8 @@ An actor adapter supplies an authoritative, live permission lookup; the model ca
 """
 import asyncio,hashlib,json,re,secrets,time
 from contextlib import asynccontextmanager
-from datetime import date,datetime,timezone
+from datetime import date,datetime,timezone,timedelta
+from zoneinfo import ZoneInfo
 from typing import Literal
 from urllib.parse import urlsplit
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
@@ -31,23 +32,33 @@ class ArchiveSearch(Page):
     end:str=Field(default="",max_length=10)
     scope:Literal["all","live","history"]="all"
     sort:Literal["asc","desc"]="desc"
-class ArchiveSummaryPage(Args):
+class ArchiveScope(Args):
     names:list[str]=Field(default_factory=list,max_length=300,description="Exact local archive conversation names or numeric IDs; multiple names allowed.")
     all_sources:bool=False
     start:str=Field(default="",max_length=10,description="Local YYYY-MM-DD start; omit for recent days.")
     end:str=Field(default="",max_length=10,description="Local YYYY-MM-DD inclusive end.")
     days:int=Field(default=1,ge=1,le=365,description="Recent days including today, when no explicit dates are supplied.")
+class ArchiveSummaryPage(ArchiveScope):
     limit:int=Field(default=50,ge=1,le=100)
     offset:int=Field(default=0,ge=0,le=10000000)
 class ChatList(Page):
     query:str=Field(default="",max_length=100)
+class ReadChat(Args):
+    chat:str=Field(min_length=1,max_length=300,description="Numeric Telegram peer ID or unique exact cached display name in the current personal account. Private chats require private_read.")
+class ReadMessage(ReadChat):
+    message_id:int=Field(ge=1,le=2147483647)
+class TelegramRecent(ReadChat):
+    start:str=Field(default="",max_length=40,description="Inclusive ISO local date/time or timestamp with offset; default recent 24 hours.")
+    end:str=Field(default="",max_length=40,description="Exclusive ISO timestamp (date-only includes that day); default now.")
+    limit:int=Field(default=20,ge=1,le=50)
+    before_id:int=Field(default=0,ge=0,le=2147483647,description="Optional continuation from next_before_id.")
 class TelegramSearch(Args):
     query:str=Field(min_length=1,max_length=200)
-    chat:str=Field(default="",max_length=32)
+    chat:str=Field(default="",max_length=300,description="Optional numeric ID or exact cached display name.")
     limit:int=Field(default=15,ge=1,le=30)
-class ContextArgs(Message):
+class ContextArgs(ReadMessage):
     radius:int=Field(default=3,ge=0,le=10)
-class Replies(Message):
+class Replies(ReadMessage):
     limit:int=Field(default=15,ge=1,le=30)
 class Logs(Page):
     group:Literal["all","system","forward","schedule","download"]="all"
@@ -160,15 +171,16 @@ def group_id(value):
 
 def read_id(ctx,value,cap):
     if re.fullmatch(r"-[1-9]\d{0,18}",value):return value
-    if re.fullmatch(r"[1-9]\d{0,18}",value) and ctx.private():
+    if re.fullmatch(r"[1-9]\d{0,18}",value):
+        if not ctx.private():raise ToolError("当前权限仅允许群组/频道；私聊读取需明确授权")
         ctx.guard(cap);return value
-    raise ToolError("当前权限仅允许群组/频道；私聊读取需明确授权")
+    raise ToolError("会话参数无效，请使用准确数字会话ID")
 
 def is_group(ent):
     return isinstance(ent,(types.Chat,types.Channel)) and not any(getattr(ent,k,False) for k in ("left","kicked","noforwards","restricted","deactivated","min"))
 
 def is_private(ent):
-    return isinstance(ent,types.User) and not getattr(ent,"deleted",False) and not getattr(ent,"restricted",False)
+    return isinstance(ent,types.User) and not any(getattr(ent,k,False) for k in ("deleted","restricted","noforwards","min","left","kicked","deactivated"))
 
 def cached_private(ctx):
     return {str(x.get("chat")) for x in ctx.module.engine.cached_dialogs().get("items",[]) if not x.get("group") and re.fullmatch(r"[1-9]\d{0,18}",str(x.get("chat","")))}
@@ -220,6 +232,22 @@ async def archive_summary_page(ctx,a):
         return archive_summary.page(ctx,p,a.offset,a.limit)
     return await asyncio.to_thread(query)
 
+class ArchiveHighlights(ArchiveScope):
+    focus:list[str]=Field(default_factory=list,max_length=12,description="Optional short literal topic terms or synonyms in descending relevance; no query syntax. Does not alter scope or permissions.")
+
+@tool("archive_highlights","archive_read",ArchiveHighlights,"Scan authorized local archive records and return ranked, deduplicated noteworthy candidates; optional focus terms emphasize the requested topics while preserving unrelated notable items (up to 120 and 48KiB, may include excerpts). No external model or Telegram network call. Candidate selection is not factual verification or a full reading. Use archive_summary_page with next_offset for complete messages.")
+async def archive_highlights(ctx,a):
+    from app import archive_summary
+    def query():
+        p=archive_summary.plan(ctx,names=a.names,all_sources=a.all_sources,start=a.start,end=a.end,days=a.days)
+        try:focus=archive_summary.normalize_focus(a.focus)
+        except ValueError:raise ToolError("主题词无效，请使用简短字面词语") from None
+        data=archive_summary.highlight_snapshot(ctx,p,force=True,focus=focus)
+        items=[row for batch in data.pop("batches") for row in batch]
+        data.pop("partial_reason",None);data.pop("highlights",None)
+        return {**data,"items":items,"candidate_count":len(items),"complete_model_review":False,"selection":"Local ranking and exact-text deduplication; may omit relevant messages or include excerpts. Use archive_summary_page for complete records."}
+    return await asyncio.to_thread(query)
+
 @tool("archive_get_message","archive_read",Message,"Get one exact local archived message and reply context.")
 async def archive_get_message(ctx,a):
     return local_page(ctx,a.chat,limit=1,mid=a.message_id)
@@ -265,12 +293,34 @@ def check_client(ctx,cli,cap):
     if e.user is not cli or e.user_status!="已连接" or not row or not e.user_identity or str(e.user_identity.get("id"))!=row["user_id"]:
         raise ToolError("Telegram账号状态已变化")
 
+def _read_target(ctx,value,cap):
+    value=value.strip();ctx.guard(cap)
+    if re.fullmatch(r"-?[1-9]\d{0,18}",value):
+        return read_id(ctx,value,cap)
+    name=value.casefold()
+    if not name or name.startswith(("@","http://","https://","t.me/","telegram.me/")) or re.fullmatch(r"[-+]?\d+",name):
+        raise ToolError("请使用现有会话的准确显示名称或数字ID")
+    matches={r["chat"]:r for r in _verified_send_dialogs(ctx.module) if r["title"].strip().casefold()==name}
+    # Unapproved private matches are not disclosed, including collisions.
+    if len(matches)!=1:raise ToolError("准确会话名称未找到或不唯一，请使用已授权的数字会话ID")
+    row=next(iter(matches.values()))
+    if not row["group"] and not ctx.private():raise ToolError("准确会话名称未找到或不唯一，请使用已授权的数字会话ID")
+    return read_id(ctx,row["chat"],cap)
+
+def _check_read_target(ctx,cli,chat,cap):
+    check_client(ctx,cli,cap)
+    if not chat.startswith("-"):
+        if not ctx.private():raise ToolError("私聊读取权限已撤销")
+        if chat not in cached_private(ctx):raise ToolError("私聊不在当前账号已缓存的会话中")
+    if blocked(ctx,chat):raise ToolError("会话不可访问或受保护")
+
 async def entity(ctx,cli,chat,cap,*,private=False):
-    chat=read_id(ctx,chat,cap) if private else group_id(chat)
+    chat=_read_target(ctx,chat,cap) if private else group_id(chat)
     if not chat.startswith("-") and chat not in cached_private(ctx):
         raise ToolError("私聊仅限当前账号已缓存的会话")
     ent=await asyncio.wait_for(cli.get_entity(peer_ref(chat)),12)
-    check_client(ctx,cli,cap)
+    if private:_check_read_target(ctx,cli,chat,cap)
+    else:check_client(ctx,cli,cap)
     if str(utils.get_peer_id(ent))!=chat or blocked(ctx,chat):raise ToolError("会话不可访问或受保护")
     if not is_group(ent) and not (private and ctx.private() and is_private(ent)):
         raise ToolError("会话受限、未加入或未授权私聊")
@@ -351,7 +401,7 @@ def message_item(msg,ent):
     return {"chat":chat,"title":safe_text(utils.get_display_name(ent),150),"message_id":msg.id,
             "date":stamp.isoformat() if stamp else None,"sender_id":str(getattr(msg,"sender_id","") or ""),
             "text":safe_text(getattr(msg,"raw_text",None) or getattr(msg,"message","")),
-            "reply_id":getattr(msg,"reply_to_msg_id",None),"attachments":attachments,"untrusted_content":True}
+            "outgoing":bool(getattr(msg,"out",False)),"reply_id":getattr(msg,"reply_to_msg_id",None),"attachments":attachments,"untrusted_content":True}
 
 async def exact_message(ctx,cli,ent,mid,cap):
     msg=await asyncio.wait_for(cli.get_messages(ent,ids=mid),12);check_client(ctx,cli,cap)
@@ -369,8 +419,7 @@ async def telegram_search(ctx,a):
             async for msg in cli.iter_messages(ent,search=a.query,limit=a.limit):
                 item=message_item(msg,ent)
                 if item:items.append(item)
-            check_client(ctx,cli,"telegram_read")
-            if not a.chat.startswith("-") and not ctx.private():raise ToolError("私聊读取权限已撤销")
+            _check_read_target(ctx,cli,str(utils.get_peer_id(ent)),"telegram_read")
         else:
             # Use explicit Telegram global filters so unapproved DMs are never
             # fetched. Do not join, mark read, or request protected contents.
@@ -400,6 +449,42 @@ async def telegram_search(ctx,a):
         if any(not x["chat"].startswith("-") for x in items) and not ctx.private():raise ToolError("私聊读取权限已撤销")
     return {"items":items[:a.limit],"limited":True,"untrusted_content":True}
 
+def _recent_range(ctx,start,end):
+    tz=ZoneInfo(ctx.module.db.settings()["timezone"]);now=datetime.now(timezone.utc)
+    def parse(value,default,is_end):
+        if not value:return default
+        try:
+            stamp=datetime.fromisoformat(value.replace("Z","+00:00"))
+            if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=tz)
+            if len(value)==10 and is_end:stamp+=timedelta(days=1)
+            return stamp.astimezone(timezone.utc)
+        except (ValueError,OverflowError):raise ToolError("日期无效，请使用 ISO 日期或时间") from None
+    requested_hi=parse(end,now,True);lo=parse(start,min(requested_hi,now)-timedelta(hours=24),False)
+    hi=min(requested_hi,now)
+    if lo>=now:raise ToolError("查询开始时间尚未到达，不能读取未来消息")
+    if lo>=hi or hi-lo>timedelta(days=31):raise ToolError("请输入有效的日期范围（单次最多31天，可分段查询）")
+    return lo,hi
+
+@tool("telegram_recent_messages","telegram_read",TelegramRecent,"Read recent messages and replies in one exact already-known authorized Telegram conversation, without requiring a keyword. Use for checking a scheduled bot's actual reply (outgoing send success is not check-in success). Private chats require explicit private_read and verified current-account cache. No join, mark-read, download or sending; results bounded with date range and continuation.",network=True)
+async def telegram_recent_messages(ctx,a):
+    lo,hi=_recent_range(ctx,a.start,a.end)
+    async with tg_scope(ctx) as cli:
+        ent=await entity(ctx,cli,a.chat,"telegram_read",private=True);chat=str(utils.get_peer_id(ent))
+        items=[];scanned=0;next_id=None
+        async for msg in cli.iter_messages(ent,limit=a.limit,offset_date=hi,offset_id=a.before_id):
+            stamp=getattr(msg,"date",None)
+            if stamp is None:continue
+            if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
+            if stamp<lo:break
+            if stamp>=hi or (a.before_id and msg.id>=a.before_id):continue
+            scanned+=1;next_id=msg.id
+            item=message_item(msg,ent)
+            if item:items.append(item)
+            if scanned>=a.limit:break
+        _check_read_target(ctx,cli,chat,"telegram_read")
+        return {"chat":chat,"items":items,"start":lo.isoformat(),"end":hi.isoformat(),"scanned":scanned,
+                "limited":scanned>=a.limit,"next_before_id":next_id if scanned>=a.limit else None,"untrusted_content":True}
+
 @tool("telegram_message_context","telegram_read",ContextArgs,"Read an exact Telegram message and bounded neighboring messages, with attachment metadata; no download or read receipt.",network=True)
 async def telegram_message_context(ctx,a):
     async with tg_scope(ctx) as cli:
@@ -412,13 +497,12 @@ async def telegram_message_context(ctx,a):
         reply=getattr(target,"reply_to_msg_id",None)
         parent=None
         peer=getattr(getattr(target,"reply_to",None),"reply_to_peer_id",None)
-        if reply and (peer is None or str(utils.get_peer_id(peer))==a.chat):
+        if reply and (peer is None or str(utils.get_peer_id(peer))==str(utils.get_peer_id(ent))):
             try:
                 p=await asyncio.wait_for(cli.get_messages(ent,ids=reply),12);parent=message_item(p,ent)
             except errors.FloodWaitError:raise
             except Exception:parent=None
-        check_client(ctx,cli,"telegram_read")
-        if not a.chat.startswith("-") and not ctx.private():raise ToolError("私聊读取权限已撤销")
+        _check_read_target(ctx,cli,str(utils.get_peer_id(ent)),"telegram_read")
         return {"target":item,"context":items,"reply_parent":parent,"untrusted_content":True}
 
 @tool("telegram_message_replies","telegram_read",Replies,"List bounded replies to one visible Telegram message in the same chat, excluding protected or private content unless authorized.",network=True)
@@ -430,8 +514,7 @@ async def telegram_message_replies(ctx,a):
         async for msg in cli.iter_messages(ent,reply_to=a.message_id,limit=a.limit):
             item=message_item(msg,ent)
             if item and getattr(msg,"reply_to_msg_id",None)==a.message_id:items.append(item)
-        check_client(ctx,cli,"telegram_read")
-        if not a.chat.startswith("-") and not ctx.private():raise ToolError("私聊读取权限已撤销")
+        _check_read_target(ctx,cli,str(utils.get_peer_id(ent)),"telegram_read")
         return {"items":items,"limited":True,"untrusted_content":True}
 
 
@@ -444,17 +527,21 @@ def _metadata_peer(value,allow_private):
     private=bool(re.fullmatch(r"[1-9]\d{0,18}",value))
     return (group or (private and allow_private),"group" if group else "private" if private else "unknown")
 
-@tool("archive_sources","archive_read",Page,"List configured archive source metadata, status, counts and retention. Private source identifiers, titles and details are redacted unless authorized.")
+class SourceList(Page):
+    group_only:bool=False
+
+@tool("archive_sources","archive_read",SourceList,"List configured archive source metadata, status, counts and retention. Private source identifiers, titles and details are redacted unless authorized.")
 async def archive_sources(ctx,a):
     fields=("chat","title","enabled","keyword","retention_days","live_count","pending_messages","last_capture","status","last_checked_at","last_ingest_lag_ms","last_error")
     snapshot=await asyncio.to_thread(ctx.module.source_snapshot)
+    if a.group_only:snapshot=[r for r in snapshot if _metadata_peer(r["chat"],False)[1]=="group"]
     allow_private=ctx.private();rows=[]
     for r in snapshot[a.offset:a.offset+a.limit]:
         item={k:safe_text(r.get(k),200) if isinstance(r.get(k),str) else r.get(k) for k in fields}
         visible,kind=_metadata_peer(r["chat"],allow_private)
         if not visible:item.update(chat=None,title=None,keyword=None,last_error=None)
         item.update(chat_type=kind,chat_redacted=not visible);rows.append(item)
-    return {"items":rows,"total":len(snapshot)}
+    return {"items":rows,"total":len(snapshot),"group_only":a.group_only}
 
 @tool("archive_history_tasks","archive_read",HistoryList,"List existing history-sync task metadata and status, including private tasks with identifiers, titles and details redacted unless authorized.")
 async def archive_history_tasks(ctx,a):
@@ -806,6 +893,17 @@ def fingerprint(msg):
           getattr(getattr(msg,"document",None),"id",None),getattr(getattr(msg,"photo",None),"id",None)]
     return hashlib.sha256(json.dumps(data,ensure_ascii=False).encode()).hexdigest()
 
+def _send_receipt(module,msg,verb):
+    mid=getattr(msg,"id",None)
+    if type(mid) is not int or mid<=0:raise ToolError("Telegram未返回有效消息ID")
+    stamp=getattr(msg,"date",None)
+    when="Telegram未返回可核实发送时间"
+    if isinstance(stamp,datetime):
+        if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=timezone.utc)
+        if stamp.astimezone(timezone.utc)<=datetime.now(timezone.utc)+timedelta(seconds=5):
+            when=stamp.astimezone(ZoneInfo(module.db.settings()["timezone"])).strftime("%Y-%m-%d %H:%M:%S")
+    return verb+"成功 · 消息 "+str(mid)+" · "+when
+
 async def execute_operation(module,claim):
     def auth():
         return mcp_store.operation_guard(claim)
@@ -818,7 +916,7 @@ async def execute_operation(module,claim):
                 if re.fullmatch(r"[1-9]\d{0,18}",p["target"]):_private_send_guard(ctx,p["target"])
                 check_client(ctx,cli,"message_send");attempted=True
                 msg=await asyncio.wait_for(cli.send_message(dest,p["text"],parse_mode=None,link_preview=False),20)
-                result="发送成功 · 消息 "+str(msg.id)
+                result=_send_receipt(module,msg,"发送")
             elif claim["action"]=="forward":
                 src=await entity(ctx,cli,p["source"],"message_send")
                 dest=await entity(ctx,cli,p["target"],"message_send")
@@ -826,7 +924,7 @@ async def execute_operation(module,claim):
                 if fingerprint(msg)!=p["fingerprint"]:raise ToolError("原消息已变化，请重新发起操作")
                 check_client(ctx,cli,"message_send");attempted=True
                 msg=await asyncio.wait_for(cli.forward_messages(dest,msg),20)
-                result="转发成功 · 消息 "+str(msg.id)
+                result=_send_receipt(module,msg,"转发")
             elif claim["action"]=="enable":
                 kind=p["kind"];rid=p["id"];row=_automation_row(ctx,kind,rid)
                 if {**row,"enabled":0}!=p["snapshot"]:raise ToolError("规则配置已变化，请重新发起操作")
