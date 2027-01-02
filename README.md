@@ -9,7 +9,7 @@
     <a href="https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub"><img src="https://img.shields.io/badge/Platform-amd64%20%7C%20arm64-7c3aed" alt="amd64 与 arm64"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="AGPL-3.0"></a>
   </p>
-  <p><a href="#快速部署">快速部署</a> · <a href="#核心功能">核心功能</a> · <a href="docs/AI.md">AI 助手</a> · <a href="docs/MCP.md">MCP 接入</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://github.com/yzpLan/tg-hub/issues">问题反馈</a></p>
+  <p><a href="#快速部署">快速部署</a> · <a href="#核心功能">核心功能</a> · <a href="#界面预览">界面预览</a> · <a href="docs/AI.md">AI 助手</a> · <a href="docs/MCP.md">MCP 接入</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://github.com/yzpLan/tg-hub/issues">问题反馈</a></p>
 </div>
 
 ---
@@ -42,6 +42,22 @@ TG Hub 面向 NAS、家庭服务器和个人 Telegram 用户。它把聊天归�
 大范围消息可以先在本地筛选、去重，再由模型分析候选；如需完整回顾，也可明确要求逐条总结。AI 会提供实际扫描和分析范围，重点速览可能遗漏。支持网页快捷命令和 Bot 的 `/ai`、`/model` 入口。
 
 AI 与 MCP 默认关闭，分别按当前工作空间授权。AI 需要用户自己的兼容 API，问题及本轮查询结果会发送给所选模型服务商。消息发送档需明确授予，建议从只读开始。详见 [AI 配置与数据说明](docs/AI.md) 和 [MCP 接入与权限说明](docs/MCP.md)。
+
+## 界面预览
+
+以下是 TG Hub 1.1.9 的实际界面截图，使用虚构演示数据；AI 回答为功能展示，并非在线查询结果。
+
+### 仪表盘
+
+![TG Hub 仪表盘：归档、下载、自动化及存储概况](docs/screenshots/dashboard.png)
+
+### 聊天归档
+
+![TG Hub 聊天归档：筛选、检索、消息引用与导出](docs/screenshots/chat-archive.png)
+
+### AI 助手
+
+![TG Hub AI 助手：自然语言重点速览及多模型切换](docs/screenshots/ai-assistant.png)
 
 ## 快速部署
 
