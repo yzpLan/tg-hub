@@ -23,14 +23,12 @@ TG Hub 面向 NAS、家庭服务器和个人 Telegram 用户。它把聊天归�
 
 ## 核心功能
 
-| 功能 | 能做什么 |
-| --- | --- |
-| 💬 聊天归档 | 实时采集群组、频道及有权限的会话；关键词过滤、保留期限、历史补采、筛选和导出。 |
-| 📥 下载中心 | 转发附件给机器人，或提交 Telegram 消息链接、公开 HTTP/HTTPS 文件直链；分类保存、进度与队列管理。 |
-| ⏱️ 自动化 | 按规则转发消息，Cron 定时发送，支持关键词、正则表达式、命令前缀和单次测试。 |
-| 🤖 AI 助手 | 网页与 Telegram Bot 均可问答、查任务、找消息、分析群聊；可保存和切换多个兼容模型。 |
-| 🔌 MCP 接入 | 将已授权的查询、任务管理及消息发送工具提供给支持 Streamable HTTP + Bearer 的 AI 客户端。 |
-| 🖥️ 工作台 | 多账号切换、实时状态、分类日志、桌面/手机布局、深浅主题及数据维护。 |
+- 💬 **聊天归档**：实时采集群组、频道及有权限的会话，支持过滤、历史补采和导出。
+- 📥 **下载中心**：转发附件或提交文件链接，自动分类保存，支持下载队列。
+- ⏱️ **自动化**：规则转发、Cron 定时发送、关键词过滤和单次测试。
+- 🤖 **AI 助手**：网页和 Telegram Bot 问答、查询任务、分析群聊，支持多模型切换。
+- 🔌 **MCP 接入**：支持外部 AI 客户端按权限查询数据、管理任务和发送消息。
+- 🖥️ **管理工作台**：多账号、实时状态、分类日志、深浅主题和手机适配。
 
 ### 从自然语言开始
 
@@ -47,53 +45,35 @@ AI 与 MCP 默认关闭，分别按当前工作空间授权。AI 需要用户自
 
 ## 快速部署
 
-**安装要求：** Docker Engine + Docker Compose；支持 Linux amd64 和 arm64。已有 Portainer、群晖、飞牛或其他 NAS 的 Docker 环境即可尝试，不需要安装 Python。
+支持 Linux amd64 / arm64，Docker + Compose 即可运行。
 
-### 方式一：Portainer / Docker Compose（推荐）
-
-在 Portainer 中新增 Stack，粘贴下面的 Compose。在 Stack 环境变量中设置 `TG_HUB_ADMIN_PASSWORD` 为自己的强密码，再部署。数据和下载先使用 Docker 持久卷，无须提前创建宿主机目录。
+在 Portainer 新建 Stack，粘贴以下配置，修改两个宿主机目录，并在 Stack 环境变量设置 `TG_HUB_ADMIN_PASSWORD` 为自己的强密码。
 
 ~~~yaml
 services:
   tg-hub:
     image: ghcr.io/yzplan/tg-hub:latest
-    restart: unless-stopped
+    container_name: tg-hub
+    restart: always
     ports:
-      - "${TG_HUB_BIND:-127.0.0.1}:8786:8786"
-    environment:
-      TZ: Asia/Shanghai
-      TG_HUB_ADMIN_PASSWORD: "${TG_HUB_ADMIN_PASSWORD:?Set a strong password first}"
-      TG_HUB_DATA: /data
-      TG_HUB_DOWNLOADS: /downloads
+      - "8786:8786"
     volumes:
-      - tg_hub_data:/data
-      - tg_hub_downloads:/downloads
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-
-volumes:
-  tg_hub_data:
-  tg_hub_downloads:
+      - /path/to/tg-hub/data:/data
+      - /path/to/tg-hub/downloads:/downloads
+    environment:
+      - TZ=Asia/Shanghai
+      - TG_HUB_ADMIN_PASSWORD=${TG_HUB_ADMIN_PASSWORD:?请设置密码}
 ~~~
 
-- **本机访问：** 打开 `http://127.0.0.1:8786`，管理员用户名为 `root`，密码为上面设置的密码。
-- **可信局域网访问：** 将 `TG_HUB_BIND` 设为 NAS 的实际私有 IP，再通过 `http://NAS的IP:8786` 访问；不要直接向公网开放 8786。
-- **固定保存位置：** 如果希望将下载直接放到 NAS 指定目录，推荐使用仓库提供的 [完整 Compose](compose.release.yml) 与 [环境变量示例](.env.example)，将环境变量中的两个挂载目录设置为宿主机绝对路径，并设置具有写入权限的 PUID / PGID。
+部署成功后访问 `http://NAS的IP:8786`，用户名为 `root`，密码为自己设置的初始密码。
 
-### 方式二：命令行
+> 两个目录需要提前创建，并允许容器用户（UID 1000、GID 1001）写入。仅在可信局域网使用，不要直接向公网开放端口。初始密码仅首次安装时生效。
 
-将上面的内容保存为 `compose.yaml`，在同目录创建 `.env`，填写 `TG_HUB_ADMIN_PASSWORD=你的强密码`，需要局域网访问时再填写 NAS 的真实私有 IP 作为 `TG_HUB_BIND`。保护 .env，不将密码提交到 Git。
+命令行用户可将以上内容保存为 `compose.yaml`，在同目录的 `.env` 设置初始密码，再执行 `docker compose up -d`。
 
-~~~bash
-docker compose pull
-docker compose up -d
-~~~
+更多参数、权限和 HTTPS 配置请见 [完整 Compose](compose.release.yml) 和 [环境变量示例](.env.example)。
 
-当前正式版：**1.1.7**。默认使用 `ghcr.io/yzplan/tg-hub:latest` 正式通道；如需锁定版本，改用 `ghcr.io/yzplan/tg-hub:1.1.7`。预发布 `:beta` 不建议日常使用。镜像实际架构及版本见 [GHCR](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub)。
-
-> 完整 Compose 默认保留空数据目录时的初始账号 `root` / `admin`。本页快速部署要求显式设置强密码；无论哪种安装方式，使用非回环地址前都必须更换默认密码。初始环境变量仅首次初始化生效，之后在 Web 个人信息中管理账户。
+当前正式版：**1.1.7** · [镜像及架构](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) · [更新日志](CHANGELOG.md)
 
 ## 首次使用
 
@@ -106,10 +86,8 @@ docker compose up -d
 
 ## 数据、更新与备份
 
-| 容器目录 | 保存内容 |
-| --- | --- |
-| `/data` | SQLite 数据库、会话、配置、聊天归档及任务运行记录 |
-| `/downloads` | 文件、图片、视频、音频，按 Telegram 账号分类保存 |
+- `/data`：数据库、会话、配置、归档及任务记录。
+- `/downloads`：按账号分类保存文件、图片、视频和音频。
 
 ### 更新
 
@@ -143,7 +121,7 @@ docker compose up -d
 
 ## 安全与使用边界
 
-- 建议使用可信局域网或经过正确配置的 HTTPS 反向代理。默认绑定本机地址；HTTPS 代理应保留原始 Host（含端口），如有重写，可配置 `TG_HUB_PUBLIC_ORIGINS` 为完整外部访问地址，并在 HTTPS 专用部署使用 `TG_HUB_SECURE_COOKIE=1`。完整环境变量见 [.env.example](.env.example)。
+- 建议使用可信局域网或经过正确配置的 HTTPS 反向代理。完整 Compose 默认绑定本机地址；HTTPS 代理应保留原始 Host（含端口），如有重写，可配置 `TG_HUB_PUBLIC_ORIGINS` 为完整外部访问地址，并在 HTTPS 专用部署使用 `TG_HUB_SECURE_COOKIE=1`。完整环境变量见 [.env.example](.env.example)。
 - 不要分享数据库、Telegram 会话、API Hash、Bot Token、AI 密钥、明文凭证备份或含私人内容的日志。模型 API 的密钥不回显，MCP 访问密钥由工作空间独立管理。
 - AI 和 MCP 默认关闭；只授予必要权限。最高权限可执行发送操作，请明确收件人、内容和操作目标，并核对实际执行结果。请认真对待最高权限及第三方模型数据处理政策。公开实时联网仅适用于当前已适配的官方 DeepSeek 服务。
 - 链接下载器拒绝内网地址、嵌入凭证的 URL 和非标准端口；如启用 Fake-IP 代理，可能通过加密公网 DNS 获取真实公网地址，仅发送域名，不发送 URL 路径、查询或凭证。需要关闭时在容器环境变量中设置 `TG_HUB_PUBLIC_DNS_FALLBACK=0`。
@@ -153,14 +131,12 @@ docker compose up -d
 
 ## 项目文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [AI 助手](docs/AI.md) | 模型配置、Web / Bot、多模型切换、权限、数据与调用预算 |
-| [MCP 接入](docs/MCP.md) | 客户端对接、三档权限、工具及发送防重 |
-| [存储性能](docs/PERFORMANCE.md) | 持久化机制及优化对照 |
-| [功能验收](docs/ACCEPTANCE.md) | 功能回归与验收 |
-| [更新日志](CHANGELOG.md) | 版本功能、升级兼容 |
-| [发布流程](docs/RELEASE.md) | 镜像、正式/测试通道与 CI |
+- [AI 助手](docs/AI.md)：模型配置、Web / Bot、多模型切换、权限、数据与调用预算
+- [MCP 接入](docs/MCP.md)：客户端对接、三档权限、工具及发送防重
+- [存储性能](docs/PERFORMANCE.md)：持久化机制及优化对照
+- [功能验收](docs/ACCEPTANCE.md)：功能回归与验收
+- [更新日志](CHANGELOG.md)：版本功能、升级兼容
+- [发布流程](docs/RELEASE.md)：镜像、正式/测试通道与 CI
 
 <details>
 <summary>源码构建与开发测试</summary>
