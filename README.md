@@ -163,4 +163,10 @@ TG Hub 使用 [AGPL-3.0 许可证](LICENSE)，现有功能不设付费门槛。�
 
 如果 TG Hub 对你有帮助，欢迎 ⭐ **Star**、分享、[反馈问题](https://github.com/yzpLan/tg-hub/issues) 或提交代码，一起让项目变得更好。
 
+如果愿意，也可以扫码请作者喝杯咖啡 ☕。打赏完全自愿，不影响任何项目功能或更新。
+
+<div align="center">
+  <img src="docs/images/donate.jpg" width="480" alt="TG Hub 项目自愿支持收款码">
+</div>
+
 Copyright © 2026 yzpLan.
