@@ -63,7 +63,7 @@ AI 与 MCP 默认关闭，分别按当前工作空间授权。AI 需要用户自
 
 支持 Linux amd64 / arm64，Docker + Compose 即可运行。
 
-在 Portainer 新建 Stack，粘贴下面的配置，修改两个宿主机目录后部署。
+以下两种部署方式任选其一，使用同一份 Compose 配置。先将两个宿主机目录替换为实际路径，提前创建目录并允许容器用户（UID 1000、GID 1001）写入。
 
 ~~~yaml
 services:
@@ -80,14 +80,28 @@ services:
       - TZ=Asia/Shanghai
 ~~~
 
-部署成功后访问 `http://NAS的IP:8786`，默认用户名为 `root`。首次登录密码二选一：
+### 方式一：Portainer（图形界面）
+
+新建 Stack，粘贴上面的 Compose 配置，点击 Deploy the stack 即可。
+
+### 方式二：Docker Compose（命令行）
+
+在服务器上新建部署目录，将上面的配置保存为 `compose.yaml`，然后在该目录执行：
+
+~~~bash
+docker compose up -d
+~~~
+
+无需安装 Portainer。
+
+### 首次登录
+
+部署成功后访问 `http://服务器IP:8786`，默认用户名为 `root`。首次登录密码二选一：
 
 - **自己设置**：在 Compose 的 environment 中添加 `TG_HUB_ADMIN_PASSWORD=你自己的密码`，首次安装直接使用指定密码，不生成文件。
-- **不设置**：系统自动生成随机密码，在宿主机 data 目录打开 `initial-admin-password.txt`；也可在 Portainer 的容器 Console 执行 `cat /data/initial-admin-password.txt`。密码不会显示在日志里，第一次修改密码后文件自动删除。
+- **不设置**：系统自动生成随机密码，在宿主机 data 目录打开 `initial-admin-password.txt`；也可用命令 `docker exec tg-hub cat /data/initial-admin-password.txt` 查看（Portainer 用户可在容器 Console 执行 `cat /data/initial-admin-password.txt`）。密码不会显示在日志里，第一次修改密码后文件自动删除。
 
-> 两个目录需提前创建并允许容器用户（UID 1000、GID 1001）写入。仅在可信局域网使用，不要直接向公网开放端口。自设密码不要求最少长度或字符组合，但不能使用旧固定默认密码 `admin`，建议选用强密码。升级保留原有非默认密码；仍使用旧固定默认密码的实例会自动安全轮换。
-
-命令行用户将以上配置保存为 `compose.yaml`，执行 `docker compose up -d` 即可。
+> 仅在可信局域网使用，不要直接向公网开放端口。自设密码不要求最少长度或字符组合，但不能使用旧固定默认密码 `admin`，建议选用强密码。升级保留原有非默认密码；仍使用旧固定默认密码的实例会自动安全轮换。
 
 更多参数、权限和 HTTPS 配置请见 [完整 Compose](compose.release.yml) 和 [环境变量示例](.env.example)。
 
