@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from datetime import datetime,timezone,timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
-from app import ai_store,ai_history,mcp_store,mcp_tools,ai_workflows,ai_public_web
+from app import ai_store,ai_history,mcp_store,mcp_tools,ai_workflows,ai_public_web,ai_commands
 
 class AIError(Exception):pass
 MAX_ROUNDS=24
@@ -182,13 +182,24 @@ def _response_problem(response,content,calls,*,no_tools=False):
         return "模型未返回正文（finish_reason="+reason+"）",True
     return "",False
 
-def _reasoning_frame(response,frame):
+def _reasoning_frame(response,frame,cfg=None):
     # Some compatible providers require their own reasoning field to be returned
     # unchanged when continuing tool calls. Keep only in the in-flight request;
     # no chat history, log, user answer or cross-provider transfer.
     try:reason=response["choices"][0]["message"].get("reasoning_content")
     except (KeyError,IndexError,TypeError,AttributeError):reason=None
     if isinstance(reason,str) and reason:frame["reasoning_content"]=reason
+    # Google requires opaque thought signatures on the original tool call.
+    # Only return the exact provider-owned extension during this request to
+    # the same configured endpoint; never persist or expose it as chat text.
+    if cfg and cfg.get("base_url","").rstrip("/")=="https://generativelanguage.googleapis.com/v1beta/openai":
+        try:raw=response["choices"][0]["message"]["tool_calls"]
+        except (KeyError,IndexError,TypeError,AttributeError):raw=[]
+        by_id={x.get("id"):x for x in raw if isinstance(x,dict)}
+        for call in frame.get("tool_calls",[]):
+            try:sig=by_id[call["id"]]["extra_content"]["google"]["thought_signature"]
+            except (KeyError,TypeError,AttributeError):continue
+            if isinstance(sig,str) and sig:call["extra_content"]={"google":{"thought_signature":sig}}
     return frame
 
 def _prune():
@@ -233,7 +244,7 @@ def _active_meta(wid,owner):
 def history_state(wid,subject,storage):
     if not ai_history.authorized(storage,wid,subject):raise AIError("登录已失效")
     owner=ai_history.telegram_owner(wid)
-    return {**ai_history.state(storage,wid,owner),**_active_meta(wid,owner)}
+    return {**ai_history.state(storage,wid,owner),**_active_meta(wid,owner),**ai_store.model_menu(wid)}
 
 def history(wid,kind,subject,storage=None,before=None,limit=30):
     actor=ai_store.actor(wid,kind,subject)
@@ -246,7 +257,7 @@ def history(wid,kind,subject,storage=None,before=None,limit=30):
         result=ai_history.page(storage,before,limit,active["active_request_id"],owner)
         for message in result["messages"]:
             if message["source"]=="telegram" and message["role"]=="user":message["sender_name"]=display_name
-        return {**result,"enabled":bool(actor),"display_name":display_name,**active,
+        return {**result,"enabled":bool(actor),"display_name":display_name,**active,**ai_store.model_menu(wid),"commands":ai_commands.catalog() if actor else [],
                 "role":actor["role"] if actor else "read","capabilities":actor["capabilities"] if actor else [],
                 "can_send":bool(actor and actor["role"]=="send" and "message_send" in actor["capabilities"] and not actor.get("reauthorize_required"))}
     if not actor:return {"enabled":False,"messages":[]}
@@ -277,6 +288,10 @@ def _list_models(cfg):
         raise AIError(f"无法获取模型列表（HTTP {e.code}），可手动填写模型") from None
     except AIError:raise
     except Exception:raise AIError("无法获取模型列表，请检查 API 地址或手动填写模型") from None
+
+def activate_model(wid,ident):
+    if wid in WEB_ACTIVE or any(k[0]==wid for k in BUSY):raise AIError("当前问答正在进行，请完成后再切换模型")
+    return ai_store.activate(wid,ident)
 
 async def list_models(wid,body):
     cfg=ai_store.draft_provider(wid,body)
@@ -760,7 +775,11 @@ async def _ask_impl(module,kind,subject,question,*,direct_send=False,request_id=
         old=ai_history.context(storage,actor,turn,MAX_HISTORY//2,CONTEXT_LIMIT,source,owner)
         scope_questions=ai_history.recent_questions(storage,actor,turn,source,owner,MAX_SCOPE_QUESTIONS)
         trusted=ai_history.latest_context(storage,actor,turn,source,owner)
-        response=await _ask_core(module,kind,subject,question,direct_send=direct_send,request_id=rid if matched_bot else request_id,old_override=old,scope_override=scope_questions,trusted_override=trusted)
+        current_question=ai_commands.expand(question) if kind=="web_ai" else question
+        if kind=="web_ai":
+            scope_questions=tuple(ai_commands.expand(q) for q in scope_questions)
+            old=[{**m,"content":ai_commands.expand(m["content"])} if m["role"]=="user" else m for m in old]
+        response=await _ask_core(module,kind,subject,current_question,direct_send=direct_send,request_id=rid if matched_bot else request_id,old_override=old,scope_override=scope_questions,trusted_override=trusted)
         answer=_history_text(response["answer"],cfg)
         response={**response,"answer":answer,**_usage_meta()}
         saved=persist("completed",answer,response)
@@ -1367,11 +1386,11 @@ async def _ask_core(module,kind,subject,question,*,direct_send=False,request_id=
                 except (ValueError,TypeError):args=None
                 if args=={}:return await public_answer()
                 return retain("联网查询参数无效，未发送任何公开检索请求。",called)
-            if public_allowed and not evidence and not called and not any(c["function"]["name"]==ai_public_web.NAME for c in calls):
-                return await public_answer()
+            # A model-selected authorized local read must not be replaced by
+            # web search just because the current sentence contains "update".
             # Public searches are independent of Telegram reads and mutations.
             if public_requested and not evidence and any(c["function"]["name"]==ai_public_web.NAME for c in calls):return retain("请单独提出公开联网问题，不要与其他工具操作混用。",called)
-            conversation.append(_reasoning_frame(response,{"role":"assistant","content":safe_output(content,cfg,1000) or None,"tool_calls":calls}))
+            conversation.append(_reasoning_frame(response,{"role":"assistant","content":safe_output(content,cfg,1000) or None,"tool_calls":calls},cfg))
             new_calls=0
             for call in calls:
                 spec=call["function"];name=spec["name"]

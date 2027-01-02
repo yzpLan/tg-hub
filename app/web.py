@@ -1150,6 +1150,7 @@ async def verify_mcp_admin(request,password):
 from app import ai_store,ai_service
 class AISettingsInput(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
+    profile_id:str|None=Field(default=None,pattern=r"^(?:new|[0-9a-f]{16})$")
     max_output_tokens:int|None=Field(default=None,ge=0,le=16384)
     question_timeout_seconds:int|None=Field(default=None,ge=30,le=900)
     base_url:str=Field(default="",max_length=512)
@@ -1162,11 +1163,13 @@ class AISettingsInput(BaseModel):
     password:str|None=Field(default=None,max_length=4096)
 class AIProviderDraft(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
+    profile_id:str|None=Field(default=None,pattern=r"^(?:new|[0-9a-f]{16})$")
     base_url:str=Field(default="",max_length=512)
     model:str=Field(default="",max_length=200)
     api_key:str|None=Field(default=None,max_length=2048)
 class AIQuestion(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
+    profile_id:str|None=Field(default=None,pattern=r"^[0-9a-f]{16}$")
     question:str=Field(min_length=1,max_length=3000)
     direct_send:bool=False  # Legacy client flag is ignored for Web authorization.
     request_id:str|None=Field(default=None,min_length=16,max_length=64,pattern=r"^[A-Za-z0-9_-]+$")
@@ -1179,6 +1182,42 @@ async def ai_settings(csrf=Depends(auth)):
 async def ai_settings_save(body:AISettingsInput,request:Request,csrf=Depends(auth)):
     if body.password:await verify_mcp_admin(request,body.password)
     return mcp_admin(ai_store.save,db.WORKSPACE_ID,body.model_dump(exclude={"password"},exclude_none=True),authorized_highest=bool(body.password))
+
+class AIProfileSave(AIProviderDraft):
+    profile_id:str=Field(pattern=r"^(?:new|[0-9a-f]{16})$")
+    max_output_tokens:int=Field(default=0,ge=0,le=16384)
+    question_timeout_seconds:int=Field(default=300,ge=30,le=900)
+
+class AIPolicyInput(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    web_enabled:bool=False
+    bot_enabled:bool=False
+    role:Literal["read","manage","send"]="read"
+    capabilities:list[str]|None=Field(default=None,max_length=10)
+    password:str|None=Field(default=None,max_length=4096)
+
+@app.post("/api/ai/profile/save")
+async def ai_profile_save(body:AIProfileSave,csrf=Depends(auth)):
+    if db.WORKSPACE_ID in ai_service.WEB_ACTIVE or any(k[0]==db.WORKSPACE_ID for k in ai_service.BUSY):raise HTTPException(400,"当前问答正在进行，请完成后再保存模型")
+    return mcp_admin(ai_store.save_profile,db.WORKSPACE_ID,body.model_dump())
+
+@app.post("/api/ai/policy")
+async def ai_policy_save(body:AIPolicyInput,request:Request,csrf=Depends(auth)):
+    if body.password:await verify_mcp_admin(request,body.password)
+    return mcp_admin(ai_store.save_policy,db.WORKSPACE_ID,body.model_dump(exclude={"password"},exclude_none=True),authorized_highest=bool(body.password))
+
+class AIProfileInput(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    profile_id:str=Field(pattern=r"^[0-9a-f]{16}$")
+
+@app.post("/api/ai/profile/activate")
+async def ai_profile_activate(body:AIProfileInput,csrf=Depends(auth)):
+    try:return ai_service.activate_model(db.WORKSPACE_ID,body.profile_id)
+    except (ai_service.AIError,mcp_store.AccessError) as e:raise HTTPException(400,str(e)) from None
+
+@app.post("/api/ai/profile/delete")
+async def ai_profile_delete(body:AIProfileInput,csrf=Depends(auth)):
+    return mcp_admin(ai_store.delete_profile,db.WORKSPACE_ID,body.profile_id)
 
 @app.post("/api/ai/models")
 async def ai_models(body:AIProviderDraft,csrf=Depends(auth)):
@@ -1213,6 +1252,8 @@ async def ai_progress(request:Request,request_id:str|None=None,csrf=Depends(auth
 async def ai_chat(body:AIQuestion,request:Request,csrf=Depends(auth)):
     import sys
     try:
+        if body.profile_id is not None and ai_store.model_menu(db.WORKSPACE_ID)["active_profile"]!=body.profile_id:
+            raise ai_service.AIError("当前模型已在其他入口切换，请重新确认模型后发送")
         response=await ai_service.ask(sys.modules[__name__],"web_ai",ai_store.web_subject(request.cookies.get("tghub_session","")),body.question,request_id=body.request_id)
         return {**response,"request_id":body.request_id}
     except (ai_service.AIError,mcp_store.AccessError) as e:raise HTTPException(400,str(e)) from None

@@ -10,7 +10,7 @@ from telethon import Button, functions, types, utils, errors
 from app import mcp_tools as tools, mcp_store, workspaces
 
 COMMANDS=[
-    ("ai","AI 问答"),("start","TG Hub 主菜单"),("sources","采集来源"),
+    ("ai","AI 问答"),("model","切换 AI 模型"),("start","TG Hub 主菜单"),("sources","采集来源"),
     ("schedules","定时任务"),("forwarding","转发规则"),("downloads","下载任务"),
     ("history","历史同步"),("status","运行状态"),("logs","运行日志"),
     ("cancel","取消当前操作"),
@@ -372,6 +372,17 @@ class BotMenu:
         # is untouched, and non-reply text never becomes an AI question.
         return text,binding,self._detach_ai(binding)
 
+    def model_owner(self,event,binding):
+        self.guard(event,binding)
+        row=workspaces.get(self.db.WORKSPACE_ID)
+        if not row or str(row.get("user_id") or "")!=str(binding[1]):
+            raise MenuError("仅当前工作空间的账号本人可切换 AI 模型")
+    async def model_menu(self,event,binding):
+        from app import ai_store
+        self.model_owner(event,binding)
+        data=ai_store.model_menu(self.db.WORKSPACE_ID)
+        choices=[[self.button(("✓ " if x["id"]==data["active_profile"] else "")+self.safe(x["model"],50),"select_model",profile_id=x["id"])] for x in data["profiles"]]
+        await self.reply(event,binding,"切换 AI 模型（网页和机器人共用）" if choices else "请先在网页系统设置中添加 AI 模型。",choices+[self.home_button()],temporary=True)
     async def home(self,event,binding):
         self.cancel(binding)
         rows=[]
@@ -390,10 +401,10 @@ class BotMenu:
             if cmd=="start" and self.engine.bot is None and getattr(event,"client",None) is None:
                 await event.reply("TG Hub 已连接。发送文件、图片、视频、音频，或粘贴下载链接。确认后保存到 NAS。",parse_mode=None,link_preview=False)
                 return True
-            return cmd in MENUS or cmd in ("start","menu","cancel","input")
+            return cmd in MENUS or cmd in ("start","menu","cancel","input","model")
         self.prune()
         try:
-            if cmd in ("start","menu","cancel",*MENUS):
+            if cmd in ("start","menu","cancel","model",*MENUS):
                 cancelled_ai=self._detach_ai(binding) if cmd=="cancel" else []
                 epoch=await self.switch(binding,"home" if cmd in ("start","menu") else cmd,force=True,command_event=event if match and not (match[3] or "").strip() else None)
                 await self._delete_temp(binding,cancelled_ai)
@@ -403,6 +414,8 @@ class BotMenu:
                     if getattr(self,"registration_failed",False):self.registration_key=None
                     await self.register(explicit=True)
                 await self.home(event,binding);return True
+            if cmd=="model":
+                self.cancel(binding);await self.model_menu(event,binding);return True
             if cmd in MENUS:
                 self.cancel(binding)
                 await self.page(event,binding,cmd,0);return True
@@ -800,6 +813,12 @@ class BotMenu:
             epoch=await self.switch(binding,"home")
             if self.temp_groups.get(binding,{}).get("epoch")==epoch:await self.home(event,binding)
         elif action=="ai":await self.ai_intro(event,binding)
+        elif action=="select_model":
+            from app import ai_service
+            self.model_owner(event,binding)
+            try:ai_service.activate_model(self.db.WORKSPACE_ID,args["profile_id"])
+            except (ai_service.AIError,mcp_store.AccessError) as exc:raise MenuError(str(exc)) from None
+            await self.model_menu(event,binding)
         elif action=="page":
             epoch=await self.switch(binding,args["section"])
             if self.temp_groups.get(binding,{}).get("epoch")==epoch:self.cancel(binding);await self.page(event,binding,**args)

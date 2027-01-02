@@ -79,6 +79,7 @@ def init(c):
     migrate_private_send(c)
 
 def purge(c,wid):
+    c.execute("DELETE FROM ai_profiles WHERE workspace=?",(wid,))
     c.execute("DELETE FROM ai_services WHERE workspace=?",(wid,))
     c.execute("DELETE FROM mcp_approvals WHERE workspace=?",(wid,))
     c.execute("DELETE FROM mcp_keys WHERE workspace=?",(wid,))

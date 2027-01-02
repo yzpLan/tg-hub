@@ -192,7 +192,7 @@ function navigate(p,sub=null,write=true,recordEntry=undefined,jobStatus=""){
  if(p==="downloads")downloadEntryFilter=jobStatus;
  routeReady=true;
  const route=p==="archive"?p+"/"+archiveTab:p==="logs"?p+"/"+logTab:p;stateSet("route",route);if(write&&location.hash!=="#"+route)history.pushState(null,"","#"+route);
- abortRouteReads();stopAiView();page=p;closeUnifiedSelect(false);closeArchiveStream();clearInterval(timer);refreshVersion++;const n=refreshVersion;$("#title").textContent=pages.find(x=>x[0]===p)[2];document.querySelectorAll(".nav-btn").forEach(b=>{b.classList.toggle("active",b.dataset.page===p);if(b.dataset.page===p)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")});$("#main").innerHTML=routeShell(p);window.scrollTo(0,0);render(p).catch(e=>routeFailure(n,p,e))
+ abortRouteReads();stopAiView();page=p;$("#main").classList.toggle("ai-chat-page",p==="ai");closeUnifiedSelect(false);closeArchiveStream();clearInterval(timer);refreshVersion++;const n=refreshVersion;$("#title").textContent=pages.find(x=>x[0]===p)[2];document.querySelectorAll(".nav-btn").forEach(b=>{b.classList.toggle("active",b.dataset.page===p);if(b.dataset.page===p)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")});$("#main").innerHTML=routeShell(p);window.scrollTo(0,0);render(p).catch(e=>routeFailure(n,p,e))
 }
 function onRouteChanged(){if(!csrf)return;const [p,sub]=readRoute();if(p!==page||(p==="archive"&&sub!==archiveTab)||(p==="logs"&&sub!==logTab))navigate(p,sub,false)}
 window.addEventListener("popstate",onRouteChanged);window.addEventListener("hashchange",onRouteChanged);
@@ -716,98 +716,95 @@ async function renderMcpSettings(n){
  }
  if(!s.keys.length)box.querySelector("#mcp-key-list").textContent="暂无访问密钥";
 }
-const aiProviders=[["DeepSeek","https://api.deepseek.com"],["OpenAI","https://api.openai.com/v1"],["通义千问（百炼）","https://dashscope.aliyuncs.com/compatible-mode/v1"],["硅基流动","https://api.siliconflow.cn/v1"]];
+const aiProviders=[
+ ["DeepSeek","https://api.deepseek.com"],["OpenAI","https://api.openai.com/v1"],["Google Gemini","https://generativelanguage.googleapis.com/v1beta/openai"],["Claude（兼容测试）","https://api.anthropic.com/v1"],["Grok","https://api.grok.com/v1"],
+ ["通义千问（百炼）","https://dashscope.aliyuncs.com/compatible-mode/v1"],["Kimi（月之暗面）","https://api.moonshot.cn/v1"],["智谱 GLM","https://open.bigmodel.cn/api/paas/v4"],["MiniMax","https://api.minimax.cn/v1"],["豆包（火山方舟）","https://ark.cn-beijing.volces.com/api/v3"],["百度千帆","https://qianfan.baidubce.com/v2"],["腾讯云 TokenHub","https://tokenhub.tencentmaas.com/v1"],["硅基流动","https://api.siliconflow.cn/v1"],["OpenRouter","https://openrouter.ai/api/v1"],["Groq","https://api.groq.com/openai/v1"]
+];
 function aiEndpoint(v){try{const u=new URL(v.trim());return u.origin+u.pathname.replace(/\/+$/,"").replace(/\/chat\/completions$/,"")}catch{return v.trim()}}
+function aiProviderLabel(url){
+ const preset=aiProviders.find(([,v])=>aiEndpoint(v)===aiEndpoint(url));if(preset)return preset[0];
+ try{return new URL(url).hostname}catch{return "自定义"}
+}
 async function renderAiSettings(n){
- const api=routeReader(n);
- const s=await api("/ai/settings");if(n!==refreshVersion||!$("#ai-settings"))return;
- const box=$("#ai-settings");
- box.innerHTML='<p class="hint">网页 AI 与 Telegram Bot AI 共用当前工作空间的模型及权限，可独立开启。问题和查询结果将发送到所配置的模型服务。HTTP 会明文发送密钥及数据，外网请使用 HTTPS。网页 AI 会话保存在当前工作空间，可手动清空；机器人会话仍仅短期保存在内存中。</p>'+(s.migration_notice?'<div class="info-strip">'+esc(s.migration_notice)+'</div>':"")+'<form id="ai-settings-form" autocomplete="off"><label class="field">模型服务商<select id="ai-provider"><option value="">自定义（OpenAI 兼容）</option>'+aiProviders.map(([name,url])=>'<option value="'+esc(url)+'">'+esc(name)+'</option>').join("")+'</select></label>'+'<label class="field">API 基础地址<input name="base_url" type="url" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" value="'+esc(s.base_url)+'" placeholder="https://api.example.com/v1"></label>'+'<label class="field">API 密钥<input type="password" name="api_key" autocomplete="new-password" autocapitalize="none" spellcheck="false" placeholder="可留空（无认证的自建 API）"></label><p class="hint" id="ai-key-status"></p><div class="toolbar"><button type="button" id="ai-models">查询模型</button><span class="hint" id="ai-model-status">按需查询服务商可用模型</span></div><label class="field">模型选择<select id="ai-model-select"><option value="">手动填写模型</option></select></label>'+'<label class="field">模型名称<input name="model" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" value="'+esc(s.model)+'" placeholder="选择或手动填写模型"></label>'+'<details id="ai-advanced" class="ai-advanced"><summary>高级设置（可选）</summary><label class="field">单次模型响应最大输出 Token<input type="number" name="max_output_tokens" min="0" max="16384" step="1" value="'+esc(Number(s.max_output_tokens)>0?s.max_output_tokens:"")+'" placeholder="自动（留空或 0）"></label><p class="hint">留空或 0 为自动；手动范围 256–16384，建议自动或 8192。此项限制每一次模型响应，而不是整次问答的累计输出。</p><label class="field">单次问答总超时（秒）<input type="number" name="question_timeout_seconds" min="30" max="900" step="1" required value="'+esc(s.question_timeout_seconds??300)+'"></label><p class="hint">默认 300 秒，范围 30–900 秒；多个群组的大批量总结建议 600 秒。</p></details><div class="ai-entry-options"><label class="square-check"><input type="checkbox" name="web_enabled" '+(s.web_enabled?'checked':'')+'><span>启用网页 AI</span></label><label class="square-check"><input type="checkbox" name="bot_enabled" '+(s.bot_enabled?'checked':'')+'><span>启用 Telegram Bot AI（授权用户私聊 /ai）</span></label></div>'+roleFields(s.role,s.capabilities,"ai-shared",{inlinePassword:false})+'<p class="hint">两入口共用此权限。最高权限可在明确请求中直接发送、转发或启用任务，请谨慎授予。</p><div class="toolbar"><button type="submit" class="primary">保存 AI 设置</button><button type="button" id="ai-test">测试模型连接</button></div></form>';
- const selection=bindRole(box,"ai-shared",s.role,s.capabilities,{saved:s,entries:["web_enabled","bot_enabled"]});
- const f=box.querySelector("form"), provider=box.querySelector("#ai-provider"), modelSelect=box.querySelector("#ai-model-select"), modelStatus=box.querySelector("#ai-model-status");
- const base=f.elements.base_url,key=f.elements.api_key,model=f.elements.model;
- const advanced=box.querySelector("#ai-advanced"),output=f.elements.max_output_tokens,deadline=f.elements.question_timeout_seconds;
- function validateOutput(){
-   const value=Number(output.value);
-   output.setCustomValidity(output.value!==""&&value!==0&&value<256?"请输入 0（自动）或 256–16384 的整数":"");
+ const api=routeReader(n),s=await api("/ai/settings");if(n!==refreshVersion||!$("#ai-settings"))return;
+ const box=$("#ai-settings"),profiles=Array.isArray(s.profiles)?s.profiles:[];
+ box.innerHTML='<p class="hint">在此管理模型。网页 AI 和机器人 /model 共用当前选中的模型和权限；问题及查询结果发送给所选模型服务。</p>'+(s.migration_notice?'<div class="info-strip">'+esc(s.migration_notice)+'</div>':"")+
+ '<div class="ai-profile-heading"><h3>模型管理</h3><button id="ai-profile-add" class="primary" type="button">新增模型</button></div><div id="ai-profile-list" class="ai-profile-list"></div>'+
+ '<form id="ai-settings-form" autocomplete="off"><h3>AI 启用与权限</h3><div class="ai-entry-options"><label class="square-check"><input type="checkbox" name="web_enabled" '+(s.web_enabled?'checked':'')+'><span>启用网页 AI</span></label><label class="square-check"><input type="checkbox" name="bot_enabled" '+(s.bot_enabled?'checked':'')+'><span>启用 Telegram Bot AI（授权用户私聊 /ai）</span></label></div>'+
+ roleFields(s.role,s.capabilities,"ai-shared",{inlinePassword:false})+'<p class="hint">两入口共用此权限。最高权限可在明确请求中直接发送、转发或启用任务，请谨慎授予。</p><div class="toolbar"><button type="submit" class="primary">保存 AI 设置</button></div></form>';
+ const current=()=>n===refreshVersion&&box.isConnected;
+ const refresh=async(message)=>{if(!current())return;await renderAiSettings(n);toast(message)};
+ function editor(profile){
+   if(!current())return;
+   const k=profile||{base_url:"",model:"",has_key:false,max_output_tokens:0,question_timeout_seconds:300},ident=profile?profile.id:"new";
+   const modal=archiveModal(profile?"编辑模型配置":"新增模型配置",
+     (profile?'<p class="hint">正在编辑 '+esc(k.model)+'。保存只修改这一项；如需同时保留不同模型，请使用新增模型。</p>':'<p class="hint">新增独立模型，保存不会替换或切换已有模型。</p>')+
+     '<label class="field">模型服务商<select id="ai-provider"><option value="">自定义（OpenAI 兼容）</option>'+aiProviders.map(([name,url])=>'<option value="'+esc(url)+'">'+esc(name)+'</option>').join("")+'</select></label>'+
+     '<label class="field">API 基础地址<input name="base_url" type="url" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" required value="'+esc(k.base_url)+'" placeholder="https://api.example.com/v1"></label>'+
+     '<label class="field">API 密钥<input type="password" name="api_key" autocomplete="new-password" autocapitalize="none" spellcheck="false"></label><p class="hint" id="ai-key-status"></p>'+
+     '<div class="toolbar"><button type="button" id="ai-models">查询模型</button><span class="hint" id="ai-model-status">按需查询服务商可用模型</span></div><label class="field">模型选择<select id="ai-model-select"><option value="">手动填写模型</option></select></label>'+
+     '<label class="field">模型名称<input name="model" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required value="'+esc(k.model)+'" placeholder="选择或手动填写模型"></label>'+
+     '<details id="ai-advanced" class="ai-advanced"><summary>高级设置（可选）</summary><label class="field">单次模型响应最大输出 Token<input type="number" name="max_output_tokens" min="0" max="16384" step="1" value="'+esc(Number(k.max_output_tokens)>0?k.max_output_tokens:"")+'" placeholder="自动（留空或 0）"></label><p class="hint">留空或 0 为自动；手动范围 256–16384。</p><label class="field">单次问答总超时（秒）<input type="number" name="question_timeout_seconds" min="30" max="900" step="1" required value="'+esc(k.question_timeout_seconds??300)+'"></label></details>'+
+     '<div class="toolbar"><button id="ai-test" type="button">测试模型连接</button></div>',profile?"保存修改":"添加模型",async d=>{
+       if(!current())throw Error("工作空间已切换，请重新打开");
+       await api("/ai/profile/save",{profile_id:ident,base_url:d.base_url,api_key:d.api_key||null,model:d.model,max_output_tokens:Number(d.max_output_tokens||0),question_timeout_seconds:Number(d.question_timeout_seconds)});
+       await refresh(profile?"模型配置已保存":"新模型已添加");
+     });
+   const form=modal.querySelector("form");form.id="ai-model-form";form.autocomplete="off";
+   const provider=modal.querySelector("#ai-provider"),modelSelect=modal.querySelector("#ai-model-select"),status=modal.querySelector("#ai-model-status"),base=form.elements.base_url,key=form.elements.api_key,model=form.elements.model,output=form.elements.max_output_tokens,deadline=form.elements.question_timeout_seconds,advanced=modal.querySelector("#ai-advanced");
+   let revision=0;
+   const matchingPreset=()=>aiProviders.find(([,url])=>aiEndpoint(url)===aiEndpoint(base.value))?.[1]||"";
+   function keyStatus(){const same=Boolean(k.has_key&&aiEndpoint(base.value)===aiEndpoint(k.base_url));key.placeholder=same?"已保存 · 留空保持":"可留空（无认证的自建 API）";modal.querySelector("#ai-key-status").textContent=same?"此模型已保存密钥，输入新密钥可替换。":"不会沿用其他模型或地址的密钥。"}
+   function resetModels(){revision++;modelSelect.replaceChildren(new Option("手动填写模型",""));status.textContent="按需查询服务商可用模型"}
+   function validateOutput(){const v=Number(output.value);output.setCustomValidity(output.value!==""&&v!==0&&v<256?"请输入 0（自动）或 256–16384 的整数":"")}
+   output.addEventListener("input",validateOutput);validateOutput();for(const el of [output,deadline])el.addEventListener("invalid",()=>{advanced.open=true});
+   provider.value=matchingPreset();keyStatus();
+   provider.onchange=()=>{if(provider.value){base.value=provider.value;key.value="";model.value="";resetModels();keyStatus()}else base.focus()};
+   base.oninput=()=>{provider.value=matchingPreset();key.value="";resetModels();keyStatus()};
+   key.oninput=resetModels;modelSelect.onchange=()=>{if(modelSelect.value)model.value=modelSelect.value;else model.focus()};
+   model.oninput=()=>{modelSelect.value=[...modelSelect.options].some(x=>x.value===model.value)?model.value:""};
+   const draft=()=>({profile_id:ident,base_url:base.value,api_key:key.value||null,model:model.value});
+   modal.querySelector("#ai-models").onclick=async e=>{
+     const b=e.currentTarget,rev=revision;b.disabled=true;status.textContent="查询中…";
+     try{if(!base.value.trim())throw Error("请先填写 API 地址");const result=await api("/ai/models",draft());if(rev!==revision||!modal.open||!current())return;
+       modelSelect.replaceChildren(new Option("手动填写模型",""),...result.models.map(v=>new Option(v,v)));if(model.value&&result.models.includes(model.value))modelSelect.value=model.value;
+       status.textContent="已获取 "+result.models.length+" 个模型"+(result.truncated?"（部分结果）":"")+"，请选择或手动填写";
+     }catch(err){if(rev===revision&&modal.open&&current()){status.textContent=err.message;toast(err.message)}}finally{b.disabled=false}
+   };
+   modal.querySelector("#ai-test").onclick=async e=>{const b=e.currentTarget;b.disabled=true;b.textContent="测试中…";try{if(!base.value.trim())throw Error("请先填写 API 地址");const result=await api("/ai/test",draft());if(modal.open&&current())toast("模型连接成功："+result.model)}catch(err){if(modal.open&&current())toast(err.message)}finally{b.disabled=false;b.textContent="测试模型连接"}};
  }
- output.addEventListener("input",validateOutput);
- validateOutput();
- // Native validation must be able to focus invalid controls even if folded.
- for(const control of [output,deadline])control.addEventListener("invalid",()=>{advanced.open=true});
- let revision=0,authorizationDraft=null;
- const matchingPreset=()=>aiProviders.find(([,url])=>aiEndpoint(url)===aiEndpoint(base.value))?.[1]||"";
- function keyStatus(){const same=s.has_key&&aiEndpoint(base.value)===aiEndpoint(s.base_url);key.placeholder=same?"已保存 · 留空保持":"可留空（无认证的自建 API）";box.querySelector("#ai-key-status").textContent=same?"当前地址已保存密钥，输入新密钥可替换。":"当前地址未设置密钥；不会沿用其他地址的密钥。"}
- function resetModels(){revision++;modelSelect.replaceChildren(new Option("手动填写模型",""));modelStatus.textContent="按需查询服务商可用模型"}
- function restoreAuthorizationDraft(){
-   const d=authorizationDraft;if(!d||!f.isConnected||n!==refreshVersion)return;
-   base.value=d.base_url;key.value=d.api_key;model.value=d.model;provider.value=d.provider;modelSelect.value=d.modelSelect;keyStatus();
+ box.querySelector("#ai-profile-add").onclick=()=>editor(null);
+ const list=box.querySelector("#ai-profile-list");
+ for(const profile of profiles){
+   const active=profile.id===s.active_profile,row=document.createElement("div");row.className="ai-profile-row";
+   row.innerHTML='<div class="ai-profile-info"><strong>'+esc(profile.model.replace(/^models\//,""))+'</strong>'+(active?'<span class="badge ok">当前</span>':"")+'<span class="hint">'+esc(aiProviderLabel(profile.base_url))+' · '+(profile.has_key?"已保存密钥":"无密钥")+'</span></div><div class="ai-profile-row-actions"><button type="button" data-ai-use '+(active?'disabled':'')+'>设为当前</button><button type="button" data-ai-edit>编辑</button><button type="button" data-ai-delete class="danger" '+(active?'disabled title="请先在 AI 助手切换到其他模型"':"")+'>删除</button></div>';
+   row.querySelector("[data-ai-use]").onclick=async e=>{const b=e.currentTarget;b.disabled=true;try{await api("/ai/profile/activate",{profile_id:profile.id});await refresh("已切换："+profile.model)}catch(err){toast(err.message);b.disabled=false}};
+   row.querySelector("[data-ai-edit]").onclick=()=>editor(profile);
+   row.querySelector("[data-ai-delete]").onclick=()=>archiveModal("删除模型配置",'<p>确认删除 '+esc(profile.model)+' 及其已保存密钥？不影响聊天记录。</p>',"确认删除",async()=>{if(!current())throw Error("工作空间已切换");await api("/ai/profile/delete",{profile_id:profile.id});await refresh("模型已删除")},true);
+   list.append(row)
  }
- provider.value=matchingPreset();keyStatus();
- provider.onchange=()=>{if(authorizationDraft){restoreAuthorizationDraft();return}if(provider.value){base.value=provider.value;key.value="";model.value="";resetModels();keyStatus()}else{base.focus()}};
- base.oninput=()=>{if(authorizationDraft){restoreAuthorizationDraft();return}provider.value=matchingPreset();key.value="";resetModels();keyStatus()};
- key.oninput=()=>{if(authorizationDraft){restoreAuthorizationDraft();return}resetModels()};
- modelSelect.onchange=()=>{if(authorizationDraft){restoreAuthorizationDraft();return}if(modelSelect.value)model.value=modelSelect.value;else model.focus()};
- model.oninput=()=>{if(authorizationDraft){restoreAuthorizationDraft();return}modelSelect.value=[...modelSelect.options].some(x=>x.value===model.value)?model.value:""};
- const draft=()=>({base_url:base.value,api_key:key.value||null,model:model.value});
- box.querySelector("#ai-models").onclick=async e=>{
-   const button=e.currentTarget,rev=revision;button.disabled=true;modelStatus.textContent="查询中…";
-   try{if(!base.value.trim())throw new Error("请先填写 API 地址");const r=await api("/ai/models",draft());if(rev!==revision||n!==refreshVersion)return;
-     modelSelect.replaceChildren(new Option("手动填写模型",""),...r.models.map(v=>new Option(v,v)));
-     if(model.value&&r.models.includes(model.value))modelSelect.value=model.value;
-     modelStatus.textContent="已获取 "+r.models.length+" 个模型"+(r.truncated?"（部分结果）":"")+"，请选择或手动填写";
-   }catch(err){if(rev===revision&&n===refreshVersion){modelStatus.textContent=err.message;toast(err.message)}}finally{button.disabled=false}
- };
- function aiSettingsCurrent(){return n===refreshVersion&&f.isConnected}
- async function showSaved(){
-   if(!aiSettingsCurrent())return;
-   key.value="";toast("AI 设置已保存");
-   try{await renderAiSettings(n)}catch(err){if(n===refreshVersion)toast("已保存，刷新失败："+err.message)}
- }
+ if(!profiles.length)list.innerHTML='<p class="hint">暂无模型，请先新增。</p>';
+ const f=box.querySelector("#ai-settings-form"),selection=bindRole(box,"ai-shared",s.role,s.capabilities,{saved:s,entries:["web_enabled","bot_enabled"]});
+ let authorizationDraft=null;
  function authorizeAiSettings(payload,submit){
-   if(!aiSettingsCurrent()||authorizationDraft)return;
-   // Capture the user's exact draft before iOS password autofill starts.
-   // No draft or password is written to localStorage or logs.
-   let frozen={...payload,capabilities:[...payload.capabilities]},committed=false,inFlight=false;
-   const wid=workspaceId;
-   authorizationDraft={base_url:base.value,api_key:key.value,model:model.value,provider:provider.value,modelSelect:modelSelect.value};
-   submit.disabled=true;
-   const dialog=archiveModal("验证管理员密码",'<p>新增最高权限需要验证管理员密码。</p><label class="field">管理员密码<input type="password" name="admin_password" autocomplete="current-password" required autofocus></label>',"确认保存",async d=>{
-     if(!aiSettingsCurrent()||workspaceId!==wid||!dialog.open||!frozen)throw Error("工作空间已切换，请重新打开设置");
-     const passwordInput=dialog.querySelector('input[name="admin_password"]'),cancelButtons=dialog.querySelectorAll("[data-modal-close]");
-     inFlight=true;cancelButtons.forEach(b=>b.disabled=true);restoreAuthorizationDraft();
-     try{
-       await api("/ai/settings",{...frozen,password:d.admin_password});
-       committed=true;authorizationDraft=null;frozen=null;await showSaved();
-     }finally{
-       inFlight=false;passwordInput.value="";cancelButtons.forEach(b=>b.disabled=false);
-       if(!committed){restoreAuthorizationDraft();passwordInput.focus()}
-     }
+   if(!current()||authorizationDraft)return;
+   authorizationDraft={...payload,capabilities:[...payload.capabilities]};submit.disabled=true;let inFlight=false;
+   const modal=archiveModal("验证管理员密码",'<p>新增最高权限需要验证管理员密码。</p><label class="field">管理员密码<input type="password" name="admin_password" autocomplete="current-password" required autofocus></label>',"确认保存",async d=>{
+      if(!current()||!authorizationDraft)throw Error("工作空间已切换，请重新打开设置");
+      inFlight=true;const input=modal.querySelector('input[name="admin_password"]'),cancel=modal.querySelectorAll("[data-modal-close]");cancel.forEach(b=>b.disabled=true);
+      try{await api("/ai/policy",{...authorizationDraft,password:d.admin_password});await refresh("AI 设置已保存")}
+      finally{inFlight=false;input.value="";cancel.forEach(b=>b.disabled=false)}
    });
-   const modalForm=dialog.querySelector("form");modalForm.autocomplete="off";
-   dialog.addEventListener("cancel",e=>{if(inFlight)e.preventDefault()});
-   dialog.addEventListener("close",()=>{
-     modalForm.reset();
-     if(!committed)restoreAuthorizationDraft();
-     authorizationDraft=null;frozen=null;submit.disabled=false;
-   },{once:true});
+   modal.querySelector("form").autocomplete="off";modal.addEventListener("cancel",e=>{if(inFlight)e.preventDefault()});modal.addEventListener("close",()=>{authorizationDraft=null;submit.disabled=false},{once:true});
  }
  f.onsubmit=async e=>{
-   e.preventDefault();if(!aiSettingsCurrent())return;const submit=f.querySelector("button[type=submit]");if(submit.disabled||authorizationDraft)return;
-   const d=formData(f),payload={base_url:d.base_url,model:d.model,api_key:d.api_key||null,web_enabled:d.web_enabled,bot_enabled:d.bot_enabled,role:d.role,capabilities:selection(),max_output_tokens:Number(d.max_output_tokens||0),question_timeout_seconds:Number(d.question_timeout_seconds)};
+   e.preventDefault();if(!current())return;const submit=f.querySelector("button[type=submit]");if(submit.disabled||authorizationDraft)return;
+   const d=formData(f),payload={web_enabled:d.web_enabled,bot_enabled:d.bot_enabled,role:d.role,capabilities:selection()};
    if(selection.needsPassword()){authorizeAiSettings(payload,submit);return}
-   submit.disabled=true;
-   try{await api("/ai/settings",payload);await showSaved()}
-   catch(err){
-     if(aiSettingsCurrent()&&err.message.includes("新增最高权限")){submit.disabled=false;authorizeAiSettings(payload,submit)}
-     else if(aiSettingsCurrent())toast(err.message)
-   }finally{if(!authorizationDraft)submit.disabled=false}
- };
-
- box.querySelector("#ai-test").onclick=async e=>{
-   const b=e.target;b.disabled=true;b.textContent="测试中…";
-   try{if(!base.value.trim())throw new Error("请先填写 API 地址");const r=await api("/ai/test",draft());toast("模型连接成功："+r.model)}catch(err){toast(err.message)}finally{b.disabled=false;b.textContent="测试模型连接"}
- };
+   submit.disabled=true;try{await api("/ai/policy",payload);await refresh("AI 设置已保存")}
+   catch(err){if(current()&&err.message.includes("新增最高权限")){submit.disabled=false;authorizeAiSettings(payload,submit)}else if(current())toast(err.message)}
+   finally{if(!authorizationDraft)submit.disabled=false}
+ }
 }
 
 // Safe, limited Markdown: all input enters the DOM as text, never raw HTML.
@@ -847,8 +844,40 @@ async function aiChat(n){
  if(aiClearPromise){try{await aiClearPromise}catch{}if(n!==refreshVersion)return}
  const s=await api("/ai/chat");if(n!==refreshVersion)return;
  const disabled=!s.enabled;
- put(n,card("AI 助手",'<p class="hint">问答及查询结果会发送给已配置的模型服务。</p>'+(disabled?'<div class="info-strip">当前网页 AI 未启用，已保存的历史会话仍可查看或清空。 <button class="text-button" data-go="settings">前往系统设置</button></div>':"")+'<div id="ai-history-tools" class="ai-history-tools hidden"><button type="button" id="ai-history-more">加载更早会话</button><span id="ai-history-status" class="hint" role="status"></span></div><div id="ai-chat-list" role="log" aria-live="polite"></div><form id="ai-question-form"><label class="field">你的问题<textarea name="question" rows="3" maxlength="3000" required placeholder="例如：最近一周有哪些工具更新？" '+(disabled?"disabled":"")+'></textarea></label><p class="hint ai-keyboard-hint">Enter 发送 · Shift + Enter 换行</p><div class="toolbar ai-chat-toolbar"><button id="ai-clear" type="button">清空会话</button><span class="hint" id="ai-busy"></span><button type="submit" class="primary" '+(disabled?"disabled":"")+'>发送</button></div></form>'));
- const list=$("#ai-chat-list"),f=$("#ai-question-form"),clear=$("#ai-clear"),submit=f.querySelector("button[type=submit]"),question=f.elements.question,more=$("#ai-history-more");
+ put(n,card("AI 助手",'<p class="hint">问答及查询结果会发送给已配置的模型服务。</p>'+(disabled?'<div class="info-strip">当前网页 AI 未启用，已保存的历史会话仍可查看或清空。 <button class="text-button" data-go="settings">前往系统设置</button></div>':"")+'<div id="ai-scroll" class="ai-scroll"><div id="ai-history-tools" class="ai-history-tools hidden"><button type="button" id="ai-history-more">加载更早会话</button><span id="ai-history-status" class="hint" role="status"></span></div><div id="ai-chat-list" role="log" aria-live="polite"></div></div><form id="ai-question-form"><label class="field">你的问题<textarea name="question" rows="2" maxlength="3000" required aria-controls="ai-slash-menu" placeholder="输入问题，或输入 / 查看命令" '+(disabled?"disabled":"")+'></textarea></label><div id="ai-slash-menu" class="ai-slash-menu hidden" role="listbox" aria-label="快捷命令"></div><div class="ai-composer-hints"><p class="hint ai-keyboard-hint">Enter 发送 · Shift + Enter 换行</p><span class="hint" id="ai-busy" role="status"></span></div><div class="toolbar ai-chat-toolbar"><button id="ai-clear" type="button">清空会话</button><div class="ai-model-bar hidden" id="ai-chat-model-bar"><select id="ai-chat-model" aria-label="当前模型"></select></div><button type="submit" class="primary" '+(disabled?"disabled":"")+'>发送</button></div></form>'));
+ const list=$("#ai-chat-list"),scroller=$("#ai-scroll"),f=$("#ai-question-form"),clear=$("#ai-clear"),submit=f.querySelector("button[type=submit]"),question=f.elements.question,more=$("#ai-history-more");
+ const modelSelect=$("#ai-chat-model"),modelBar=$("#ai-chat-model-bar"),slashMenu=$("#ai-slash-menu");
+ const commands=(Array.isArray(s.commands)?s.commands:[]).filter(x=>x&&/^[a-z]+$/.test(x.name)&&typeof x.label==="string");
+ let activeProfile=s.active_profile||"",switchingModel=false,modelSignature="",slashItems=[],slashIndex=0;
+ function paintModels(data){
+   if(!Array.isArray(data.profiles)||typeof data.active_profile!=="string")return;
+   activeProfile=data.active_profile;
+   const models=data.profiles.filter(x=>x&&/^[0-9a-f]{16}$/.test(x.id));
+   const sig=JSON.stringify(models.map(x=>[x.id,x.model,x.provider||x.base_url]));
+   if(sig!==modelSignature){
+     modelSignature=sig;modelSelect.replaceChildren(...models.map(x=>{let host=x.provider||"";try{if(!host&&x.base_url)host=new URL(x.base_url).hostname}catch{}const service=aiProviders.find(([,url])=>new URL(url).hostname===host)?.[0]||host;return new Option(String(x.model||"")+(service?" · "+service:""),x.id)}));
+   }
+   modelSelect.value=activeProfile;modelBar.classList.toggle("hidden",!models.length||disabled);
+ }
+ function hideSlash(){slashItems=[];slashMenu.classList.add("hidden");question.setAttribute("aria-expanded","false");question.removeAttribute("aria-activedescendant")}
+ function chooseSlash(item){if(!item)return;question.value="/"+item.name+(item.argument?" ":"");question.focus({preventScroll:true});question.setSelectionRange(question.value.length,question.value.length);hideSlash()}
+ function highlightSlash(){
+   const options=[...slashMenu.querySelectorAll("button")];options.forEach((b,i)=>b.setAttribute("aria-selected",String(i===slashIndex)));
+   const selected=options[slashIndex];if(selected){question.setAttribute("aria-activedescendant",selected.id);selected.scrollIntoView({block:"nearest"})}
+ }
+ function refreshSlash(){
+   const m=/^\/([a-z]*)$/i.exec(question.value);
+   if(!m||disabled||switchingModel){hideSlash();return}
+   slashItems=commands.filter(x=>x.name.startsWith(m[1].toLowerCase()));
+   if(!slashItems.length){hideSlash();return}
+   slashIndex=0;slashMenu.replaceChildren(...slashItems.map((item,i)=>{
+     const b=document.createElement("button");b.type="button";b.id="ai-slash-"+i;b.className="ai-slash-option";b.setAttribute("role","option");b.tabIndex=-1;
+     const name=document.createElement("strong");name.textContent="/"+item.name;const desc=document.createElement("span");desc.textContent=item.label;b.append(name,desc);
+     b.addEventListener("mousedown",e=>e.preventDefault());b.onclick=()=>chooseSlash(item);return b;
+   }));slashMenu.classList.remove("hidden");question.setAttribute("aria-expanded","true");highlightSlash();
+ }
+ paintModels(s);
+ question.addEventListener("input",refreshSlash);question.addEventListener("blur",()=>{setTimeout(()=>{if(document.activeElement!==question&&!slashMenu.contains(document.activeElement))hideSlash()},180)});
  const entries=new Map(),questions=new Map();
  let nextBefore=null,hasMore=false,olderLoading=false,clearing=false,viewRecord=null,legacySequence=0,olderLoaded=false,historyRevision=s.revision,historyChecking=false,historyStateUnavailable=false,clearWebRevision=s.clear_web_revision,clearTelegramRevision=s.clear_telegram_revision,telegramScope=s.telegram_scope;
  const isCurrent=()=>n===refreshVersion;
@@ -857,9 +886,9 @@ async function aiChat(n){
  function requestMessage(messages,id,role){return messages.find(m=>requestId(m)===id&&m.role===role)}
  function cleanStatus(value){return ["completed","failed","pending","interrupted"].includes(value)?value:"completed"}
  function setBusy(){
-   const busy=Boolean(clearing||viewRecord&&!viewRecord.done);
-   submit.disabled=disabled||busy;clear.disabled=busy||(!entries.size&&!hasMore);more.disabled=olderLoading||clearing;
-   $("#ai-busy").textContent=clearing?"正在清空…":busy?"处理中…":"";
+   const busy=Boolean(clearing||switchingModel||viewRecord&&!viewRecord.done);
+   modelSelect.disabled=disabled||busy;submit.disabled=disabled||busy;clear.disabled=busy||(!entries.size&&!hasMore);more.disabled=olderLoading||clearing;
+   $("#ai-busy").textContent=clearing?"正在清空…":switchingModel?"正在切换…":busy?"处理中…":"";
  }
  function cursorFrom(response){
    const before=response.next_before;
@@ -936,16 +965,18 @@ async function aiChat(n){
    }
    return webChanged||telegramChanged;
  }
+ const nearBottom=()=>scroller.scrollHeight-scroller.clientHeight-scroller.scrollTop<100;
+ const bottom=()=>{scroller.scrollTop=scroller.scrollHeight};
  function mergeMessages(messages,prepend=false){
    const values=(Array.isArray(messages)?messages:[]).filter(m=>m&&["user","assistant"].includes(m.role));
    // Record questions first, even when a response appears before it.
    for(const m of values)if(m.role==="user"&&requestId(m))questions.set(requestId(m),String(m.content??""));
-   const anchor=prepend?list.firstElementChild:null,top=anchor?.getBoundingClientRect().top;
+   const follow=nearBottom(),anchor=prepend?list.firstElementChild:null,top=anchor?.getBoundingClientRect().top;
    const fragment=document.createDocumentFragment();for(const m of values)ensureEntry(m,fragment);
    if(prepend){
      list.insertBefore(fragment,list.firstChild);
-     if(anchor&&Number.isFinite(top))window.scrollBy(0,anchor.getBoundingClientRect().top-top);
-   }else list.append(fragment);
+     if(anchor&&Number.isFinite(top))scroller.scrollTop+=anchor.getBoundingClientRect().top-top;
+   }else{list.append(fragment);if(follow)bottom()}
  }
  mergeMessages(s.messages);cursorFrom(s);
  more.onclick=async()=>{
@@ -961,11 +992,16 @@ async function aiChat(n){
    }catch(err){if(isCurrent()&&err.name!=="AbortError")$("#ai-history-status").textContent=err.message||"加载失败，请重试"}
    finally{olderLoading=false;if(isCurrent())more.disabled=clearing}
  };
- list.lastElementChild?.scrollIntoView({block:"nearest"});
+ bottom();
  let composing=false,compositionEnded=0;
  question.addEventListener("compositionstart",()=>{composing=true});
  question.addEventListener("compositionend",()=>{composing=false;compositionEnded=performance.now()});
  question.addEventListener("keydown",e=>{
+   if(!composing&&!e.isComposing&&e.keyCode!==229&&slashItems.length){
+     if(e.key==="Escape"){e.preventDefault();e.stopPropagation();hideSlash();return}
+     if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();slashIndex=(slashIndex+(e.key==="ArrowDown"?1:slashItems.length-1))%slashItems.length;highlightSlash();return}
+     if((e.key==="Enter"||e.key==="Tab")&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey){e.preventDefault();chooseSlash(slashItems[slashIndex]);return}
+   }
    if(e.key!=="Enter"||e.shiftKey||e.altKey||e.ctrlKey||e.metaKey)return;
    if(composing||e.isComposing||e.keyCode===229||(compositionEnded&&performance.now()-compositionEnded<80))return;
    e.preventDefault();
@@ -996,7 +1032,7 @@ async function aiChat(n){
    const pending=ensureEntry({...meta,role:"assistant",content:"正在处理…",status:"pending"});
    pending.el.classList.add("ai-pending");pending.el.setAttribute("aria-busy","true");
    pending.body.innerHTML='<div class="ai-progress-title"><span class="ai-progress-spinner" aria-hidden="true"></span><strong>正在处理…</strong></div><div class="ai-progress-detail"><span class="ai-progress-stage"></span><span class="ai-progress-count hidden"></span><span class="ai-progress-elapsed"></span></div>';
-   pending.el.scrollIntoView({block:"nearest"});
+   bottom();
    const stage=pending.body.querySelector(".ai-progress-stage"),count=pending.body.querySelector(".ai-progress-count"),elapsed=pending.body.querySelector(".ai-progress-elapsed");
    let pollTimer=null,clockTimer=null,stopped=false;
    setBusy();
@@ -1014,10 +1050,11 @@ async function aiChat(n){
      if(stopped||!isCurrent()||!record.done)return;
      cleanup();aiViewCleanup=null;
      const status=record.status||(record.error?"failed":"completed");
+     const follow=nearBottom();
      renderEntry(user,{...meta,turn_id:record.turnId,role:"user",content:record.question,status});
      renderEntry(pending,{...meta,turn_id:record.turnId,role:"assistant",content:record.error||record.answer,status});
      if(record.error&&record.source!=="telegram"&&!disabled&&!question.value){question.value=record.question;aiRetry={id:record.id,question:record.question}}
-     viewRecord=null;if(aiRequestState===record)aiRequestState=null;setBusy();if(!disabled)question.focus();
+     viewRecord=null;if(aiRequestState===record)aiRequestState=null;setBusy();if(follow)bottom();if(!disabled&&matchMedia("(pointer:fine)").matches)question.focus({preventScroll:true});
    }
    async function poll(){
      if(stopped||!isCurrent()||record.done)return;
@@ -1077,6 +1114,7 @@ async function aiChat(n){
      const state=await api("/ai/history-state");
      if(!isCurrent()||viewRecord||clearing)return;
      if(typeof state.revision!=="string"){historyStateUnavailable=true;return}
+     if(!switchingModel)paintModels(state);
      if(state.revision===historyRevision&&!applyHistoryScope(state))return;
      const snapshot=await api("/ai/chat");
      if(!isCurrent()||viewRecord||clearing)return;
@@ -1088,13 +1126,22 @@ async function aiChat(n){
    finally{historyChecking=false}
  }
  timer=setInterval(checkHistory,8000);
+ modelSelect.onchange=async()=>{
+   if(switchingModel||disabled||viewRecord&&!viewRecord.done)return;
+   const id=modelSelect.value;if(!id||id===activeProfile)return;
+   switchingModel=true;hideSlash();setBusy();
+   try{const r=await api("/ai/profile/activate",{profile_id:id});if(!isCurrent())return;paintModels(r);toast("已切换："+(r.model||"模型"))}
+   catch(err){if(isCurrent()){modelSelect.value=activeProfile;toast(err.message)}}
+   finally{switchingModel=false;if(isCurrent())setBusy()}
+ };
  f.onsubmit=async e=>{
    e.preventDefault();if(!isCurrent()||submit.disabled||aiRequestState&&!aiRequestState.done)return;const q=question.value.trim();if(!q)return;
-   const id=aiRetry?.question===q?aiRetry.id:Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");aiRetry={question:q,id};
+   if(q==="/"||q.toLowerCase()==="/search"){refreshSlash();toast(q==="/search"?"请在 /search 后填写关键词":"请选择快捷命令");return}
+   hideSlash();const id=aiRetry?.question===q?aiRetry.id:Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");aiRetry={question:q,id};
    const record={id,question:q,started:performance.now(),stage:"正在提交请求",done:false,notify:null};aiRequestState=record;
    question.value="";attach(record);
    try{
-     const r=await api("/ai/chat",{question:q,request_id:id});if(aiRequestState!==record)return;
+     const r=await api("/ai/chat",{question:q,request_id:id,...(activeProfile?{profile_id:activeProfile}:{})});if(aiRequestState!==record)return;
      if(r.request_id&&r.request_id!==id)throw Error("响应与当前请求不一致，请重新确认");
      record.turnId=r.turn_id;record.status=r.status||"completed";
      if(!["uncertain","executing"].includes(r.operation_status))aiRetry=null;

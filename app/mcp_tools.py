@@ -79,6 +79,9 @@ class HistoryStart(Chat):
     limit:int=Field(default=500,ge=1,le=1000)
 class TaskID(Args):
     id:str=Field(min_length=1,max_length=64,pattern=r"^[A-Za-z0-9_-]+$")
+class DownloadsPage(Page):
+    query:str=Field(default="",max_length=200,description="Filter by literal filename or software name; omit for all records.")
+    include_location:bool=Field(default=False,description="Only when user asks where a downloaded file was saved. Returns validated workspace download display paths and file state, never credentials or contents.")
 class DownloadInspect(Args):
     url:str=Field(min_length=1,max_length=2048)
 class DownloadEnqueue(Args):
@@ -693,12 +696,14 @@ def _prune_preview():
 def safe_job(row):
     return {k:_safe_log(row.get(k)) if k=="error" else safe_text(row.get(k),180) if k=="name" else row.get(k) for k in ("id","kind","name","status","bytes","total","created","updated","error")}
 
-@tool("downloads_list","status_read",Page,"List all bounded workspace download task metadata/status (including private/Bot tasks). No raw files, paths, peer IDs, URLs or source credentials; errors are generic diagnostic status only.")
+@tool("downloads_list","status_read",DownloadsPage,"List workspace download task metadata/status, optionally filter by filename. Use include_location=true when asked for a completed file's location or existence. No file contents, arbitrary paths, peer IDs, URLs or source credentials.")
 async def downloads_list(ctx,a):
     db=ctx.module.db
+    condition=" WHERE instr(lower(name),lower(?))>0" if a.query.strip() else ""
+    params=(a.query.strip(),) if condition else ()
     with db.read_snapshot() as c:
-        total=c.execute("SELECT count(*) FROM jobs").fetchone()[0]
-        rows=[dict(r) for r in c.execute("SELECT * FROM jobs ORDER BY created DESC,id LIMIT ? OFFSET ?",(a.limit,a.offset))]
+        total=c.execute("SELECT count(*) FROM jobs"+condition,params).fetchone()[0]
+        rows=[dict(r) for r in c.execute("SELECT * FROM jobs"+condition+" ORDER BY created DESC,id LIMIT ? OFFSET ?",(*params,a.limit,a.offset))]
     items=[]
     for r in rows:
         item=safe_job(r)
@@ -711,6 +716,18 @@ async def downloads_list(ctx,a):
         # Raw download errors may contain source URLs, credentials, paths
         # or peer identifiers; list metadata reports only a generic failure.
         item["error"]="下载失败" if r.get("status")=="failed" else None
+        if a.include_location and r.get("status")=="complete":
+            queue=ctx.module.download_queue
+            path=queue._saved_path(r)
+            state=db.saved_file_state(r) if path else "unavailable"
+            item["file_state"]=state
+            if path and state in ("present","missing"):
+                # Reuse the same workspace-scoped display root as the authenticated UI.
+                # Do not expose malformed, inaccessible or credential-like paths.
+                label=queue.display_path(path)
+                if safe_text(label,len(label))==label and not re.search(r"[\x00-\x1f\x7f]|https?://",label,re.I):
+                    item["display_path"]=label
+                    item["directory_label"]=queue.display_root()[1]
         items.append(item)
     return {"items":items,"total":total}
 

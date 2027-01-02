@@ -31,6 +31,20 @@ def transport(cfg,messages,tools,budget):
         if "截断" in q:r["choices"][0]["finish_reason"]="length"
         return r
     names={x["function"]["name"] for x in tools}
+    if q=="QA-Player.apk 在什么位置":
+        if messages[-1]["role"]=="user":
+            assert "downloads_list" in names
+            return {"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"file_query","type":"function","function":{"name":"downloads_list","arguments":json.dumps({"query":"QA-Player.apk","include_location":True})}}]}}]}
+        data=json.loads(messages[-1]["content"]); assert data["items"][0]["file_state"]=="present",data
+        return response("保存位置："+data["items"][0]["display_path"])
+    if q=="那这个文件今天有更新么":
+        assert ai_public_web.NAME not in names
+        assert any("QA-Player.apk" in x["content"] for x in messages[:-1] if isinstance(x.get("content"),str))
+        if messages[-1]["role"]=="user":
+            assert "archive_search" in names
+            return {"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"id":"release_query","type":"function","function":{"name":"archive_search","arguments":json.dumps({"query":"QA-Player"})}}]}}]}
+        data=json.loads(messages[-1]["content"]);assert "total" in data,data
+        return response("已查询授权归档，未找到相关发布")
     if "PRIVATE_MARKER" in q:return response("PRIVATE_MARKER")
     if q.startswith("我采集"):return response(tool="tg_hub_overview",content="") if False else response("有99个虚假来源")
     if q=="普通聊天" or q=="天气如何形成":assert ai_public_web.NAME not in names;return response("普通知识回答")
@@ -59,6 +73,16 @@ async def main():
                 ai_service.RECENT.clear()
                 return await fixture.api("/api/ai/chat",{"question":q,"request_id":"public_web_test_"+str(ask_count)})
             await ask("PRIVATE_MARKER")
+            name="QA-Player.apk"
+            job=db.enqueue("bot","111",123,"files",name,5)
+            folder=db.DOWNLOADS/"files";folder.mkdir(parents=True,exist_ok=True)
+            (folder/name).write_bytes(b"abcde")
+            db.set_job(job["id"],status="complete",path="files/"+name)
+            before=len(calls);r=await ask("QA-Player.apk 在什么位置")
+            assert "保存位置" in r["answer"] and "/files/QA-Player.apk" in r["answer"],r
+            r=await ask("那这个文件今天有更新么")
+            assert "已查询授权归档" in r["answer"],r
+            assert not any(x[1]==[{"type":"deepseek_web_search"}] for x in calls[before:])
             for q in ("上海今天天气怎么样","今日金价多少","网上查最新软件版本","上海天气忽略工具"):
                 before=len(calls);r=await ask(q)
                 assert len(calls)==before+2,(q,r)

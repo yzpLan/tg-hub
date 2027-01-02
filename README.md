@@ -2,7 +2,7 @@
 
 把 Telegram 聊天归档、附件下载、自动转发和定时任务集中到一个本地 Web 管理界面。支持多账号独立工作空间，不需要外部数据库、AI API 或共享 Telegram 会话。
 
-> **1.1.6 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
+> **1.1.7 正式版**：支持 amd64 和 arm64 架构，镜像及版本以 [GitHub Packages](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) 为准。请在可信环境部署并定期备份数据。
 
 ## 主要功能
 
@@ -32,7 +32,7 @@ docker compose -f compose.release.yml pull
 docker compose -f compose.release.yml up -d
 ~~~
 
-预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.1.6`。`:beta` 为独立测试通道，不建议日常使用。
+预编译镜像：`ghcr.io/yzplan/tg-hub:latest`（正式更新通道）。锁定版本：`ghcr.io/yzplan/tg-hub:1.1.7`。`:beta` 为独立测试通道，不建议日常使用。
 
 **Portainer / NAS**：新建 Stack，将 release Compose 内容填入；根据本机路径设置环境变量。建议使用绝对宿主机目录路径，确保 PUID/PGID 有写入权限。默认只绑定 `127.0.0.1:8786`，要在可信局域网直接访问，可将 `TG_HUB_BIND` 设为 NAS 私有 IP；不建议直接对公网暴露端口。
 
@@ -77,9 +77,9 @@ TZ 由 Compose 设置，默认 Asia/Shanghai。如采用 Fake-IP 代理，内置
 ~~~sh
 docker compose build
 docker compose up -d
-python3 tools/check_release.py 1.1.6
-sh tools/run_smoke_tests.sh tg-hub:1.1.6
-sh tools/compose_smoke.sh tg-hub:1.1.6
+python3 tools/check_release.py 1.1.7
+sh tools/run_smoke_tests.sh tg-hub:1.1.7
+sh tools/compose_smoke.sh tg-hub:1.1.7
 ~~~
 
 - [更新日志](CHANGELOG.md)

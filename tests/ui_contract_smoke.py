@@ -48,6 +48,9 @@ async def main():
     assert '/ai/history-state' in system_js and 'clear_telegram_revision' in system_js and 'telegram_scope' in system_js
     assert 'm.source!=="telegram"' in system_js and 'files_calculating' in system_js and 'history_saved===false' in system_js
     assert 'ai-progress-title' in system_js and 'ai-pending' in system_js
+    assert 'id="ai-scroll"' in system_js and 'scroller.scrollTop' in system_js and 'ai-chat-page' in system_js
+    assert 'window.scrollBy(0,anchor' not in system_js
+    assert '#main.ai-chat-page' in (static/"style.css").read_text()
     assert 'capability-grid' not in system_js and '自定义能力' not in system_js
     assert 'const mcpRoles={read:"查询",manage:"查询＋任务管理",send:"查询＋任务管理＋消息发送"}' in system_js
     assert 'const selection=()=>[...mcpPreset[select.value]]' in system_js
@@ -55,7 +58,11 @@ async def main():
     assert 'roleFields(s.role,s.capabilities,"ai-shared",{inlinePassword:false})' in system_js
     assert 'id="ai-settings-form" autocomplete="off"' in system_js and 'name="base_url" type="url" autocomplete="off"' in system_js
     assert 'function authorizeAiSettings' in system_js and 'name="admin_password" autocomplete="current-password"' in system_js
-    assert 'restoreAuthorizationDraft()' in system_js and 'workspaceId!==wid' in system_js
+    assert 'authorizationDraft={...payload,capabilities:[...payload.capabilities]}' in system_js and '/ai/policy' in system_js
+    assert '/ai/profile/save' in system_js and 'data-ai-use' in system_js and 'data-ai-edit' in system_js
+    assert 'id="ai-profile-select"' not in system_js and 'id="ai-profile-add"' in system_js
+    assert system_js.index('id="ai-clear"')<system_js.index('id="ai-chat-model-bar"')
+    assert 'class="ai-composer-hints"' in system_js and 'class="toolbar ai-chat-toolbar"><button id="ai-clear"' in system_js
     assert 'capability-grid' not in (static/"style.css").read_text()
     layout=(static/"index.html").read_text()
     sidebar=layout[layout.index('<aside'):layout.index('</aside>')]

@@ -84,6 +84,24 @@ async def main():
     await call("download_enqueue",{"preview_id":preview["preview_id"],"kinds":["photos"]},False)
     await call("download_action",{"id":jobs["jobs"][0]["id"],"action":"cancel"})
     assert (await call("downloads_list"))["total"]==1
+    import os
+    name="qa-literal_%.apk"
+    job=db.enqueue("bot","456",321,"files",name,5)
+    folder=db.DOWNLOADS/"files";folder.mkdir(parents=True,exist_ok=True)
+    (folder/name).write_bytes(b"abcde")
+    db.set_job(job["id"],status="complete",path="files/"+name)
+    normal=await call("downloads_list",{"query":name})
+    assert normal["total"]==1 and "display_path" not in normal["items"][0]
+    located=await call("downloads_list",{"query":name,"include_location":True})
+    assert located["total"]==1 and located["items"][0]["file_state"]=="present"
+    assert located["items"][0]["display_path"].endswith("/files/"+name)
+    (folder/name).unlink()
+    located=await call("downloads_list",{"query":name,"include_location":True})
+    assert located["items"][0]["file_state"]=="missing"
+    db.set_job(job["id"],status="complete",path="../outside")
+    located=await call("downloads_list",{"query":name,"include_location":True})
+    assert located["items"][0]["file_state"]=="unavailable" and "display_path" not in located["items"][0]
+    assert (await call("downloads_list",{"query":"unrelated"}))["total"]==0
     s=await call("automation_save_schedule",{"name":"one","target":"-124","message":"test","cron":"0 10 * * *"})
     assert not s["enabled"] and not fake.sent
     a=await call("enable_automation",{"id":s["id"],"kind":"schedule","operation_id":"enable_automation_123"})

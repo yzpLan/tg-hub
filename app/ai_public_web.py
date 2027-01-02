@@ -21,9 +21,13 @@ def public_intent(question):
 def explicit_web(question):
     return bool(re.search(r"联网|网络搜索|网上|上网|互联网|web search|search the web",question,re.I))
 
+# A deictic follow-up is not a self-contained public search. The model can
+# resolve it from authorized conversation history for local reads, or ask.
+_REFERENCE=re.compile(r"这个|那个|该文件|该软件|该应用|该版本|它(?:的|有|呢|今天|现在)|刚才|前面|上面|上述|上一条|\b(?:this|that|it|those|these)\b",re.I)
+
 def eligible(question,cfg):
     """Only search the actual current short public question (never history)."""
-    if not public_intent(question) or len(question)>300 or _PRIVATE.search(question):return False
+    if not public_intent(question) or len(question)>300 or _PRIVATE.search(question) or _REFERENCE.search(question):return False
     # Do not accept pasted multiline content, explicit URLs, query strings,
     # personal handles, long identifiers or quoted/embedded instructions.
     if "\\" in question or re.search(r"[\r\n@<>\x00-\x1f]|://|www\.|[a-z0-9.-]+\.[a-z]{2,}/|(?:[A-Za-z0-9_-]{24,})|\d{7,}|[“”「」『』]|(?:https?|ftp)\s*:",question,re.I):return False
