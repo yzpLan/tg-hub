@@ -219,9 +219,10 @@ def _configured_initial_password():
     # Only installation/known old default migration uses this value. A saved
     # non-default password is never reset by an environment variable.
     v=os.getenv("TG_HUB_ADMIN_PASSWORD") or ""
-    strong=12<=len(v)<=MAX_ADMIN_PASSWORD and len(set(v))>=4 and v.casefold() not in {
-        "admin","administrator","password","admin123456","admin12345678","password1234","password123456","123456789012"}
-    return v if strong else ""
+    # Explicit custom credentials have no minimum length or character-class
+    # complexity policy. Keep the old fixed bootstrap secret forbidden and
+    # the same generous technical request-size bound used by login.
+    return v if 1<=len(v)<=MAX_ADMIN_PASSWORD and v.strip().casefold()!="admin" else ""
 
 def _publish_initial_password(value):
     # Never log/return the bootstrap secret. Write a 0600 temporary file on
@@ -281,7 +282,7 @@ def _init_administrator(c):
         if not valid_username(username):raise RuntimeError("Invalid initial administrator username")
         initial=_configured_initial_password()
         if os.getenv("TG_HUB_ADMIN_PASSWORD") and not initial:
-            raise RuntimeError("Initial administrator password must contain at least 12 characters (max 4096); remove TG_HUB_ADMIN_PASSWORD to generate a random password")
+            raise RuntimeError("Initial administrator password cannot use the old fixed default admin or exceed the technical input limit; remove TG_HUB_ADMIN_PASSWORD to generate a random password")
         password=initial or secrets.token_urlsafe(32)
         if not initial:_publish_initial_password(password)
         values={"admin_username":username,"password_hash":hash_password(password),"password_is_default":not bool(initial)}

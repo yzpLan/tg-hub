@@ -64,15 +64,18 @@ services:
       - TZ=Asia/Shanghai
 ~~~
 
-部署成功后访问 `http://NAS的IP:8786`，默认用户名为 `root`。首次启动自动生成随机强密码，在宿主机 data 目录查看 `initial-admin-password.txt`；登录后请在个人信息中修改密码，初始密码文件会自动删除。
+部署成功后访问 `http://NAS的IP:8786`，默认用户名为 `root`。首次登录密码二选一：
 
-> 两个目录需提前创建并允许容器用户（UID 1000、GID 1001）写入。仅在可信局域网使用，不要直接向公网开放端口。也可通过环境变量 `TG_HUB_ADMIN_PASSWORD` 指定至少 12 个字符的强密码。升级保留原有非默认密码；仍使用旧固定默认密码的实例会自动安全轮换。
+- **自己设置**：在 Compose 的 environment 中添加 `TG_HUB_ADMIN_PASSWORD=你自己的密码`，首次安装直接使用指定密码，不生成文件。
+- **不设置**：系统自动生成随机密码，在宿主机 data 目录打开 `initial-admin-password.txt`；也可在 Portainer 的容器 Console 执行 `cat /data/initial-admin-password.txt`。密码不会显示在日志里，第一次修改密码后文件自动删除。
+
+> 两个目录需提前创建并允许容器用户（UID 1000、GID 1001）写入。仅在可信局域网使用，不要直接向公网开放端口。自设密码不要求最少长度或字符组合，但不能使用旧固定默认密码 `admin`，建议选用强密码。升级保留原有非默认密码；仍使用旧固定默认密码的实例会自动安全轮换。
 
 命令行用户将以上配置保存为 `compose.yaml`，执行 `docker compose up -d` 即可。
 
 更多参数、权限和 HTTPS 配置请见 [完整 Compose](compose.release.yml) 和 [环境变量示例](.env.example)。
 
-当前正式版：**1.1.8** · [镜像及架构](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) · [更新日志](CHANGELOG.md)
+当前正式版：**1.1.9** · [镜像及架构](https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub) · [更新日志](CHANGELOG.md)
 
 ## 首次使用
 
@@ -145,9 +148,9 @@ docker compose up -d
 ~~~sh
 docker compose build
 docker compose up -d
-python3 tools/check_release.py 1.1.8
-sh tools/run_smoke_tests.sh tg-hub:1.1.8
-sh tools/compose_smoke.sh tg-hub:1.1.8
+python3 tools/check_release.py 1.1.9
+sh tools/run_smoke_tests.sh tg-hub:1.1.9
+sh tools/compose_smoke.sh tg-hub:1.1.9
 ~~~
 
 独立 `-dev.N` 开发版本可使用 `sh tools/build_local_dev.sh` 离线迭代，需脚本指定的已有基础镜像且依赖完全相同，不覆盖正式标签、不启动生产工作空间。正式版使用完整构建及 CI。

@@ -49,12 +49,31 @@ with tempfile.TemporaryDirectory(prefix="tghub-auth-legacy-") as folder:
 with tempfile.TemporaryDirectory(prefix="tghub-auth-fresh-") as folder:
     with patch.dict(os.environ,{"TG_HUB_ADMIN_PASSWORD":"admin"}):
         try:isolated_db(folder)
-        except RuntimeError as e:assert "at least 12" in str(e)
+        except RuntimeError as e:assert "old fixed default" in str(e)
         else:raise AssertionError("known default allowed on fresh install")
     with patch.dict(os.environ,{"TG_HUB_ADMIN_PASSWORD":"qa-test-admin"}):
         isolated_db(folder)
         assert db.verify_password("qa-test-admin",db.admin_credentials()["password_hash"])
         assert not (db.DATA/db.INITIAL_PASSWORD_FILE).exists()
+
+# Explicit custom credentials have no minimum length or character-type policy.
+# The fixed public default and the existing technical input bound still apply.
+for custom in ("7","aaaa","密码","1234","simple"):
+    with tempfile.TemporaryDirectory(prefix="tghub-auth-custom-") as folder:
+        with patch.dict(os.environ,{"TG_HUB_ADMIN_PASSWORD":custom}):
+            isolated_db(folder)
+            saved=db.admin_credentials()
+            assert not saved["password_is_default"] and db.verify_password(custom,saved["password_hash"])
+            assert not (db.DATA/db.INITIAL_PASSWORD_FILE).exists()
+        with patch.dict(os.environ,{"TG_HUB_ADMIN_PASSWORD":"other"}):
+            db.init(storage=False)
+            assert db.admin_credentials()==saved
+for forbidden in ("ADMIN"," admin ","x"*(db.MAX_ADMIN_PASSWORD+1)):
+    with tempfile.TemporaryDirectory(prefix="tghub-auth-blocked-") as folder:
+        with patch.dict(os.environ,{"TG_HUB_ADMIN_PASSWORD":forbidden}):
+            try:isolated_db(folder)
+            except RuntimeError as e:assert "old fixed default" in str(e)
+            else:raise AssertionError("unsafe default or oversized input accepted")
 
 def request(ip):
     return Request({"type":"http","method":"POST","scheme":"https","path":"/api/login","root_path":"",
