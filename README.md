@@ -8,8 +8,9 @@
     <a href="https://github.com/yzpLan/tg-hub/actions/workflows/images.yml"><img src="https://github.com/yzpLan/tg-hub/actions/workflows/images.yml/badge.svg?branch=stable" alt="构建与测试"></a>
     <a href="https://github.com/yzpLan/tg-hub/pkgs/container/tg-hub"><img src="https://img.shields.io/badge/Platform-amd64%20%7C%20arm64-7c3aed" alt="amd64 与 arm64"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="AGPL-3.0"></a>
+    <a href="https://t.me/yzplan_tghub"><img src="https://img.shields.io/badge/Telegram-交流群-26A5E4?logo=telegram&logoColor=white" alt="Telegram 交流群"></a>
   </p>
-  <p><a href="#快速部署">快速部署</a> · <a href="#核心功能">核心功能</a> · <a href="#界面预览">界面预览</a> · <a href="docs/AI.md">AI 助手</a> · <a href="docs/MCP.md">MCP 接入</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://github.com/yzpLan/tg-hub/issues">问题反馈</a></p>
+  <p><a href="#快速部署">快速部署</a> · <a href="#核心功能">核心功能</a> · <a href="#界面预览">界面预览</a> · <a href="docs/AI.md">AI 助手</a> · <a href="docs/MCP.md">MCP 接入</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="https://github.com/yzpLan/tg-hub/issues">问题反馈</a> · <a href="https://t.me/yzplan_tghub">Telegram 交流群</a></p>
 </div>
 
 ---
@@ -202,6 +203,10 @@ sh tools/compose_smoke.sh tg-hub:1.1.9
 ## 开源与支持
 
 TG Hub 使用 [AGPL-3.0 许可证](LICENSE)，现有功能不设付费门槛。修改版本如对外分发或作为网络服务提供，应根据许可证向相关用户提供对应源码。第三方模型服务的费用由所选服务商决定。
+
+### 用户交流
+
+欢迎加入 [TG Hub 交流群](https://t.me/yzplan_tghub)，交流使用经验、安装问题、功能建议及版本更新。可复现的 Bug 建议同时提交 [GitHub Issues](https://github.com/yzpLan/tg-hub/issues)，便于跟踪处理。请勿公开分享账号凭证、密钥或私人聊天内容。
 
 ### 支持项目
 
